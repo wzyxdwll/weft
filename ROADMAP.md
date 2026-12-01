@@ -39,7 +39,7 @@ Baseline `8924eee` passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI for M0–
 - [x] The compiler checks module and style cycles and lowers each node to a `ResolvedStyle`. CLI and LSP share file-qualified diagnostics. The LSP host offers visible module styles.
 - [x] The two-file counter passes headless layout and paint-command tests and interactive Windows GPU validation. The example sources control normal, hover, text and border styling.
 
-The CLI also exposes versioned JSON diagnostics and initial-frame snapshots with per-node geometry, paint colors and style sources.
+The CLI also exposes versioned JSON diagnostics and initial-frame snapshots with per-node geometry, paint colors and style sources. Windows, Ubuntu, macOS and Rust 1.89 CI passed on `8fc4bd5`. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839)
 
 ### M2b — State-Preserving Hot Reload (`weft dev`) ✅
 
@@ -48,7 +48,9 @@ The CLI also exposes versioned JSON diagnostics and initial-frame snapshots with
 - [x] A successful frame submission installs the candidate component and hit map together. Compatible states keep their values. Syntax, semantic, initialization and frame errors keep the displayed component interactive.
 - [x] Automated tests cover field renames, type changes, deletion, cleanup and clicks during skipped submissions. The two-file counter passed the edit, invalid-save and repair sequence in a Windows GPU window.
 
-The warm desktop counter target is under 100 ms from saving a style to submitting the updated frame. The functional tests do not measure this interval.
+The same four CI jobs passed on the M2b implementation at `b35aeb7`. [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
+
+The warm two-file counter target is under 100 ms from saving a style to submitting the updated frame. On Windows x64 with a GTX 1660 SUPER using Vulkan, 80 saves gave P50 19.51 ms and P95 40.02 ms. [Measurement conditions and samples](docs/rfcs/0003-hot-reload-state-identity.md#warm-save-to-submit-timing)
 
 ### M3 — Language Expressiveness, Core Input/Scroll, Themes & Host Async Bridge
 - [ ] **Component Composition & Slots**: Child `component` invocation, `prop` passing, and default/named **`slot`** forwarding

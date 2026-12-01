@@ -52,7 +52,7 @@ The compiler resolves definitions in dependency order using an explicit stack an
 
 The frame builder measures labels at their natural size, then uses the width Taffy assigns to the padded content box. If a narrower box changes an auto-height label's measured height, the builder runs layout once more before publishing the display list and hit targets. Vello clips each text run to its content rectangle, including labels with a fixed height.
 
-The M0–M1 baseline passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. The styled counter and its live edit/recovery path have interactive GPU coverage on Windows x64.
+The style and hot-reload implementations passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. The two-file counter and its live edit/recovery path also have native GPU coverage on Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
 
 ### Development reloads
 

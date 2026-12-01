@@ -39,3 +39,17 @@ Existing `.wf` syntax, IR, runtime scheduling and `run` semantics continue to wo
 - During candidate text measurement, publish a newer valid or invalid revision and verify the superseded component never reaches the presenter. Check the first submitted hover color with unchanged and moved buttons, a DPI change and a skipped submission.
 - Exercise the real filesystem with transitive dependencies, same-length edits, atomic saves, missing imports, deletion/recreation, graph changes and bounded reads. Repeated unchanged polls produce no new result.
 - Run the workspace validation matrix and exercise the counter in a native GPU window with live style edits and recovery from an invalid save.
+
+At `b35aeb7` a Windows Vulkan smoke test drove the runner's pointer and click handlers from inside an isolated process and inspected seven successful native frame submissions. The first frame after a valid edit painted the new hover color with the count at 1. A subsequent invalid save produced a file diagnostic. The counter advanced to 2 during the error, retained 2 through repair, and reached 3 with a doubled value of 6 on the next click.
+
+### Warm save-to-submit timing
+
+On 2026-12-01 the two-file counter at `b35aeb7` was measured on Windows 11 Pro 25H2 (build 26200.9974), Intel Core i7-13700K and GeForce GTX 1660 SUPER using Vulkan driver 610.88. The instrumented release build used Rust 1.100.1 for x86-64 MSVC. The window was 560 × 380 physical pixels at scale 1.0.
+
+| Warm samples | Minimum | P50 | P95 | Maximum | Under 100 ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 80 | 1.24 ms | 19.51 ms | 40.02 ms | 42.64 ms | 80 |
+
+The writer changed the card background to a unique color on each save. It flushed a sibling file on NTFS, closed it and atomically replaced `styles.wf`. Two readings of the same monotonic clock bracketed the interval from the return of the rename to the first return of the native presenter with `FrameStatus::Rendered` and the matching candidate color. This includes the watcher, compilation, migration, layout and GPU submission. The endpoint precedes confirmation of physical display. The desktop showed a lock screen before sampling.
+
+After eight warm-up saves, the writer varied its delay from 0 to 39 ms relative to the polling cycle. Each save waited for the preceding generation to submit. The CSV includes the requested delay, the observed time from the last poll start to the save (`save_phase_ms`), and the save-to-submit duration. Sorting the 80 durations gives the 40th and 76th observations for nearest-rank P50 and P95. These measurements establish the result for this host, backend and workload. [Warm samples](../benchmarks/counter-reload-windows-vulkan.csv)

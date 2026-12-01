@@ -35,7 +35,7 @@ The counter's view and click actions live in [app.wf](examples/counter/app.wf). 
 **Current scope**
 
 - The four elements are `Column`, `Row`, `Text` and `Button`. Each redraw reads resolved styles and reactive values and rebuilds the layout tree and display list.
-- The M0–M1 baseline (`8924eee`) passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Interactive GPU validation runs locally on Windows x64.
+- The M2a and M2b implementations passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Native GPU validation runs locally on Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
 - In `weft dev`, click +1 and change the card background in `styles.wf`. The window repaints with the current count. An invalid save prints a file diagnostic and the buttons keep working. M3 covers themes, component composition, input and scrolling. See the [roadmap](ROADMAP.md).
 
 ## Headless debugging

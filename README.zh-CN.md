@@ -35,7 +35,7 @@ cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 **当前范围**
 
 - 支持 `Column`、`Row`、`Text`、`Button`。每次重绘读取已拍平的样式和响应式值，重建 Taffy 布局树和显示列表。
-- M0–M1 基线（`8924eee`）已通过 Windows、Ubuntu、macOS 及 Rust 1.89 MSRV CI。GPU 窗口交互在 Windows x64 本地验证。
+- M2a 与 M2b 的实现均已通过 Windows、Ubuntu、macOS 及 Rust 1.89 MSRV CI。原生 GPU 在 Windows x64 本地验证。[M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
 - 在 `weft dev` 中点击 +1，再修改 `styles.wf` 的卡片背景，窗口会带着当前计数重绘。保存无效样式时，终端会报告文件位置，按钮仍可操作。M3 规划主题、组件组合、输入和滚动。详见[路线图](ROADMAP.zh-CN.md)。
 
 ## 无头调试

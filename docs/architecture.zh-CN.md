@@ -52,7 +52,7 @@ weft-syntax ◄── weft-compiler ◄────── weft-lsp
 
 构帧时先测量标签的自然尺寸，再取 Taffy 分配的盒宽，扣除水平内边距得到内容宽度。如果宽度变窄、换行改变了自动高度，构帧器会再计算一次布局，然后发布显示列表和命中区域。Vello 将文字裁剪在内容矩形内，固定高度的标签同样遵循此规则。
 
-M0–M1 基线已通过 Windows、Ubuntu、macOS 和 Rust 1.89 MSRV CI。样式计数器及热重载错误恢复路径均已在 Windows x64 本地验证 GPU 交互。
+样式系统和热重载实现均已通过 Windows、Ubuntu、macOS 和 Rust 1.89 MSRV CI。双文件计数器及编辑出错后的恢复路径另有 Windows x64 原生 GPU 验证。[M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
 
 ### 开发期热重载
 

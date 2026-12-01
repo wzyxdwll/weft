@@ -15,7 +15,7 @@ Shared engineering guidelines for human and AI contributors working in the **Wef
 - **Implemented CLI commands**: `weft ast`, `weft check`, `weft ir`, `weft run`, `weft dev` and `weft snapshot` take a `.wf` entry path. `check --format json` emits file-indexed diagnostics. The headless snapshot supports node, viewport and style-source queries. See the [output contract](docs/architecture.md#machine-readable-debug-output).
 - **Implemented `.wf` elements**: `Column`, `Row`, `Text`, `Button` (single source of truth: `weft_compiler::SUPPORTED_ELEMENTS`).
 - **Implemented styling and modules**. Three hex color forms, leading style modifiers, local/public styles, ordered `use:` inheritance and explicit cross-file style imports follow [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md).
-- **Verification**. Baseline `8924eee` passed Windows, Ubuntu and macOS CI and the Rust 1.89 MSRV job. GPU interaction is smoke-tested on Windows x64. CI exercises headless frame construction.
+- **Verification**. The M2a implementation (`8fc4bd5`) and M2b implementation (`b35aeb7`) passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. CI exercises headless frame construction. Native GPU validation uses Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
 - **Hot reload**. The dev host watches the bounded import graph and migrates compatible typed states at frame submission. Source and evaluation errors keep the current generation interactive. See [RFC 0003](docs/rfcs/0003-hot-reload-state-identity.md).
 - **Planned capabilities** include `if`/`for`, `TextInput`, `ScrollView`, component composition, theme tokens, CSS Grid exposure, LSP transport, AOT codegen and mobile backends.
 

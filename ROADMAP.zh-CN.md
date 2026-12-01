@@ -39,7 +39,7 @@ M0–M1 基线 `8924eee` 已通过 Windows、Ubuntu、macOS 和 Rust 1.89 MSRV C
 - [x] 编译器检测模块和样式环，将每个节点拍平为 `ResolvedStyle`。CLI 和 LSP 共用带文件来源的诊断，LSP 提供当前模块可见的样式名。
 - [x] 双文件计数器通过无头布局、绘制指令及 Windows GPU 交互验证。常态、悬停、文字和边框样式由示例源码控制。
 
-CLI 同时提供带版本号的 JSON 诊断和初始帧快照，可按节点查询几何、绘制颜色和样式来源。
+CLI 同时提供带版本号的 JSON 诊断和初始帧快照，可按节点查询几何、绘制颜色和样式来源。提交 `8fc4bd5` 已通过 Windows、Ubuntu、macOS 和 Rust 1.89 CI。[M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839)
 
 ### M2b — 保状态热重载（`weft dev`）✅
 
@@ -48,7 +48,9 @@ CLI 同时提供带版本号的 JSON 诊断和初始帧快照，可按节点查�
 - [x] 帧提交成功时一起替换组件及命中区域，保留兼容状态。出现语法、语义、初始化或构帧错误时，当前显示的组件继续响应输入。
 - [x] 自动化测试覆盖字段改名、类型变化、删除、资源释放及跳过帧提交时的点击。双文件计数器已在 Windows GPU 窗口验证改样式、保存无效内容、修复的完整过程。
 
-在已预热的桌面计数器上，从保存样式到提交更新帧的目标为 100 ms 以内。本轮功能测试未测量该区间。
+M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
+
+双文件计数器预热后，从保存样式到提交更新帧的目标为 100 ms 以内。在 Windows x64、GTX 1660 SUPER、Vulkan 上测得 80 次保存的 P50 为 19.51 ms，P95 为 40.02 ms。[测量条件与原始样本](docs/rfcs/0003-hot-reload-state-identity.md#warm-save-to-submit-timing)
 
 ### M3 — 语言表达力、基础输入/滚动、主题与宿主异步桥接
 - [ ] **组件组合与插槽**：子 `component` 调用、`prop` 传递、默认与具名**插槽（`slot`）**
