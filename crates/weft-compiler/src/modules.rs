@@ -66,6 +66,11 @@ impl FileResolver {
         &self.entry
     }
 
+    /// Absolute canonical identity of the entry selected when this resolver was created.
+    pub fn entry_path(&self) -> PathBuf {
+        self.root.join(&self.entry)
+    }
+
     pub fn read_entry(&self) -> io::Result<String> {
         let mut remaining = FILE_BYTES;
         read_source(self, self.entry(), &mut remaining)

@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-> **实验性原型 · M0–M2a**　桌面 GPU 计数器使用双文件 `.wf` 程序。编译器解析样式继承和模块导入，运行时用 Signals、Taffy 和 Vello 更新窗口。
+> **实验性原型 · M0–M2b**　桌面 GPU 计数器使用双文件 `.wf` 程序。编译器解析样式继承和模块导入，运行时用 Signals、Taffy 和 Vello 更新窗口。
 
 **Weft** 是一个采用 **MIT OR Apache-2.0** 彻底开源的项目，使用 **Rust** 构建 **GPU 优先的声明式 UI 框架** 与专属 **`.wf` UI 语言**，长期面向桌面生产力工具、数据密集型软件与多端跨平台应用。
 
@@ -19,6 +19,9 @@ cargo test --workspace --locked
 # 启动原生 GPU 窗口（已在 Windows x64 实测交互运行）
 cargo run --locked -p weft-cli -- run examples/counter/app.wf
 
+# 在运行窗口中监听入口和导入的样式
+cargo run --locked -p weft-cli -- dev examples/counter/app.wf
+
 # 运行语法 + 语义诊断（类型检查、环依赖、未定义名称、禁止修改 derived）
 cargo run --locked -p weft-cli -- check examples/counter/app.wf
 
@@ -32,8 +35,8 @@ cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 **当前范围**
 
 - 支持 `Column`、`Row`、`Text`、`Button`。每次重绘读取已拍平的样式和响应式值，重建 Taffy 布局树和显示列表。
-- M0–M1 基线（`8924eee`）已通过 Windows、Ubuntu、macOS 及 Rust 1.89 MSRV CI。GPU 窗口交互在 Windows x64 本地验证。
-- M2b 规划热重载，M3 规划主题、组件组合、输入和滚动。详见[路线图](ROADMAP.zh-CN.md)。
+- M2a 与 M2b 的实现均已通过 Windows、Ubuntu、macOS 及 Rust 1.89 MSRV CI。原生 GPU 在 Windows x64 本地验证。[M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
+- 在 `weft dev` 中点击 +1，再修改 `styles.wf` 的卡片背景，窗口会带着当前计数重绘。保存无效样式时，终端会报告文件位置，按钮仍可操作。M3 规划主题、组件组合、输入和滚动。详见[路线图](ROADMAP.zh-CN.md)。
 
 ## 无头调试
 
@@ -60,7 +63,7 @@ cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf --node 'view[
 3. **面向三大高要求场景演进**：按清晰分层逐步支撑桌面生产力工具、数据密集型软件（虚拟化表格与图表）及多端应用（Windows / macOS / Linux，以及后续 Android / iOS）。
 
 ### 长期目标 *（待验证目标，非当前实测数据）*
-- 开发期 `<100ms` 保状态热重载（`weft dev`）。
+- 在已预热的桌面计数器上，`weft dev` 从保存样式到提交更新帧的目标为 `<100ms`。
 - 发布期 AOT 编译后目标达到基准应用冷启动 `<50ms`、常驻内存 `<30MB` 与稳定 120Hz 帧率（将在 AOT 与性能剖析器落地后，按明确硬件、GPU 后端、负载与分位数口径实测公布）。
 
 ---

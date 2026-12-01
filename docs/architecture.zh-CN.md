@@ -6,7 +6,7 @@
 
 ---
 
-## 一、当前已实现架构（M0–M2a 原型）
+## 一、当前已实现架构（M0–M2b 原型）
 
 ### 真实运行时数据流（现状）
 
@@ -52,7 +52,13 @@ weft-syntax ◄── weft-compiler ◄────── weft-lsp
 
 构帧时先测量标签的自然尺寸，再取 Taffy 分配的盒宽，扣除水平内边距得到内容宽度。如果宽度变窄、换行改变了自动高度，构帧器会再计算一次布局，然后发布显示列表和命中区域。Vello 将文字裁剪在内容矩形内，固定高度的标签同样遵循此规则。
 
-M0–M1 基线已通过 Windows、Ubuntu、macOS 和 Rust 1.89 MSRV CI。M2a 的原生 GPU 交互在 Windows x64 本地验证。
+样式系统和热重载实现均已通过 Windows、Ubuntu、macOS 和 Rust 1.89 MSRV CI。双文件计数器及编辑出错后的恢复路径另有 Windows x64 原生 GPU 验证。[M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
+
+### 开发期热重载
+
+后台线程比较入口、已解析的导入路径、编译器限额内读取的文件内容及 I/O 结果。发现变更后，它使用与 `check` 相同的解析器重新编译，通过只保留最新结果的队列唤醒窗口线程。只要当前源码仍引用某个缺失文件，创建该文件就能触发重试。
+
+窗口线程以兼容状态的当前值构建新的响应式图。GPU 帧提交成功时，组件和命中区域一起生效。跳过帧提交后，下一次尝试会纳入这段时间的点击。候选版本的第一帧按新布局和 DPI 对物理指针做命中测试。如果排版期间收到了更新的修订，交给渲染器前会丢弃过时的候选帧。如果候选版本失败，终端报告诊断，原有组件继续处理输入。详见 [RFC 0003](rfcs/0003-hot-reload-state-identity.md)。
 
 ### 机器可读调试输出
 
@@ -71,11 +77,11 @@ M0–M1 基线已通过 Windows、Ubuntu、macOS 和 Rust 1.89 MSRV CI。M2a 的
 
 ---
 
-## 二、目标演进架构（M2b–M13）
+## 二、目标演进架构（M3–M13）
 
 1. **组件组合与主题**将在现有模块系统上加入响应式主题令牌、插槽和上下文注入。
 2. **双阶段执行模式**：
-   - **开发期（`weft dev`）**：保留式 UI 树 + 保状态热重载（目标 `<100ms`）。
+   - **开发期（`weft dev`）**：计划以增量保留式 UI 树降低每次重绘的布局和绘制开销。
    - **发布期（M11 AOT）**：将 `.wf` 编译为强类型 Rust 代码，消除解释器运行时开销。
 3. **增量 IDE 引擎（M10）**：无损容错 CST（`rowan`）+ 按需增量查询（`salsa`）+ `tower-lsp` stdio 协议层。
 4. **全端 GPU 与平台层**：基于 `wgpu + vello + parley` 覆盖 Windows / macOS / Linux / Android / iOS / WebGPU，配合 `accesskit` 无障碍与原生 IME/窗口桥接。

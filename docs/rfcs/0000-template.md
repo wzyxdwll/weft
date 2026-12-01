@@ -30,4 +30,4 @@ List concrete unit, integration, and manual/GPU verification cases required befo
 *Core RFC numbering:*
 - `0001-reactive-scheduling.md` (implemented: Push-Pull scheduling, per-path causal pruning, unwind safety)
 - [0002-wf-style-and-modules.md](0002-wf-style-and-modules.md) (implemented in M2a, covering hex colors, ordered style overlays and bounded module resolution)
-- `0003-hot-reload-state-identity.md` (planned for M2b: state preservation across field renames, type changes, deletions, and effect cleanup)
+- [0003-hot-reload-state-identity.md](0003-hot-reload-state-identity.md) (M2b, covering typed state identity, dependency watching, frame commit and failure recovery)

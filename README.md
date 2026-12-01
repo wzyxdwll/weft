@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **Experimental prototype · M0–M2a**. The desktop GPU counter is a two-file `.wf` program. The compiler resolves style inheritance and imports. Signals, Taffy and Vello update the native window.
+> **Experimental prototype · M0–M2b**. The desktop GPU counter is a two-file `.wf` program. The compiler resolves style inheritance and imports. Signals, Taffy and Vello update the native window.
 
 **Weft** is an open-source (**MIT OR Apache-2.0**) effort to build a **GPU-first declarative UI framework** and dedicated **`.wf` UI language** in **Rust**, targeting desktop productivity tools, data-intensive software, and cross-platform apps.
 
@@ -19,6 +19,9 @@ cargo test --workspace --locked
 # Launch the native GPU window (tested interactively on Windows x64)
 cargo run --locked -p weft-cli -- run examples/counter/app.wf
 
+# Watch the entry and its imported styles in the running window
+cargo run --locked -p weft-cli -- dev examples/counter/app.wf
+
 # Run syntax + semantic diagnostics (types, cycles, undefined names, derived mutation)
 cargo run --locked -p weft-cli -- check examples/counter/app.wf
 
@@ -32,8 +35,8 @@ The counter's view and click actions live in [app.wf](examples/counter/app.wf). 
 **Current scope**
 
 - The four elements are `Column`, `Row`, `Text` and `Button`. Each redraw reads resolved styles and reactive values and rebuilds the layout tree and display list.
-- The M0–M1 baseline (`8924eee`) passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Interactive GPU validation runs locally on Windows x64.
-- M2b targets hot reload. M3 covers themes, component composition, input and scrolling. See the [roadmap](ROADMAP.md).
+- The M2a and M2b implementations passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Native GPU validation runs locally on Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
+- In `weft dev`, click +1 and change the card background in `styles.wf`. The window repaints with the current count. An invalid save prints a file diagnostic and the buttons keep working. M3 covers themes, component composition, input and scrolling. See the [roadmap](ROADMAP.md).
 
 ## Headless debugging
 
@@ -60,7 +63,7 @@ Now that Rust has modular graphics and text primitives (`wgpu`, `vello`, `taffy`
 3. **Broad Long-Term Scope**: Architected to grow toward desktop productivity tools, data-intensive UIs (virtualized tables/charts), and multi-platform delivery (Windows, macOS, Linux, and later Android/iOS).
 
 ### Long-Term Targets *(Aspirational — To Be Benchmarked)*
-- Sub-100ms state-preserving hot reload in development (`weft dev`).
+- Sub-100ms warm latency from saving a counter style to submitting the updated desktop frame in `weft dev`.
 - Release AOT compilation targeting `<50ms` cold start, `<30MB` RSS on baseline apps, and stable 120Hz frame pacing (measured against explicit hardware, GPU backend, workload, and percentile methodologies once AOT and profiling land).
 
 ---

@@ -6,7 +6,7 @@ This document intentionally separates **what is implemented today** from the **t
 
 ---
 
-## 1. Implemented Architecture Today (M0–M2a Prototype)
+## 1. Implemented Architecture Today (M0–M2b Prototype)
 
 ### Runtime Data Flow (Current)
 
@@ -52,7 +52,13 @@ The compiler resolves definitions in dependency order using an explicit stack an
 
 The frame builder measures labels at their natural size, then uses the width Taffy assigns to the padded content box. If a narrower box changes an auto-height label's measured height, the builder runs layout once more before publishing the display list and hit targets. Vello clips each text run to its content rectangle, including labels with a fixed height.
 
-The M0–M1 baseline passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Interactive GPU coverage for M2a is local to Windows x64.
+The style and hot-reload implementations passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. The two-file counter and its live edit/recovery path also have native GPU coverage on Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
+
+### Development reloads
+
+The dev worker compares the entry and observed import paths, bounded file contents and I/O outcomes. It compiles changed input with the same resolver as `check`. A one-result mailbox wakes the window thread and coalesces saves. Missing files remain observable while the current source references them.
+
+The window thread builds a fresh reactive graph using the current values of compatible states. The component and its hit map commit together after GPU submission. A skipped frame retries with the latest live state. The first candidate frame hit-tests the physical pointer against its new layout and DPI. A newer revision received during layout supersedes the candidate at the handoff to the renderer. A failed candidate reports diagnostics and the existing graph still handles clicks. See [RFC 0003](rfcs/0003-hot-reload-state-identity.md).
 
 ### Machine-readable debug output
 
@@ -71,11 +77,11 @@ The M0–M1 baseline passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Intera
 
 ---
 
-## 2. Target Architecture (Roadmap M2b–M13)
+## 2. Target Architecture (Roadmap M3–M13)
 
 1. **Component composition and themes** add reactive theme tokens, slots and context injection to the module system.
 2. **Compiler-Driven Execution**:
-   - **Development (`weft dev`)**: Incremental retained UI tree + state-preserving hot reload (`<100ms` target).
+   - **Development (`weft dev`)**: An incremental retained UI tree would reduce the layout and paint work per redraw.
    - **Release (M11 AOT)**: Compile `.wf` directly into strongly typed Rust code to eliminate interpreter overhead.
 3. **Incremental IDE Engine (M10)**: Lossless CST (`rowan`) + on-demand incremental queries (`salsa`) + `tower-lsp` stdio transport.
 4. **Cross-Platform GPU & Platform Layer**: `wgpu + vello + parley` across Windows, macOS, Linux, Android, iOS, and WebGPU, paired with `accesskit` accessibility and native IME/windowing bridges.

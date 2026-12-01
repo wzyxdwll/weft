@@ -10,6 +10,7 @@ pub(super) enum Command {
     Check,
     Ir,
     Run,
+    Dev,
     Snapshot,
 }
 
@@ -78,6 +79,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<Invocation<'_>, String> {
         Some("check") => Command::Check,
         Some("ir") => Command::Ir,
         Some("run") => Command::Run,
+        Some("dev") => Command::Dev,
         Some("snapshot") => Command::Snapshot,
         _ => return Err(format!("unknown command `{}`", name.to_string_lossy())),
     };
