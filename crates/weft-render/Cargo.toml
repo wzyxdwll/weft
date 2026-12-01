@@ -1,0 +1,21 @@
+[package]
+name = "weft-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["gpu"]
+gpu = ["dep:vello", "dep:parley", "dep:winit", "dep:pollster"]
+
+[dependencies]
+weft-layout.workspace = true
+vello = { workspace = true, optional = true }
+parley = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }

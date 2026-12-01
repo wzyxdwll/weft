@@ -1,0 +1,22 @@
+[package]
+name = "weft-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "weft"
+path = "src/main.rs"
+
+[dependencies]
+weft-syntax.workspace = true
+weft-compiler.workspace = true
+weft-runtime.workspace = true
+weft-layout.workspace = true
+weft-render.workspace = true
+winit.workspace = true

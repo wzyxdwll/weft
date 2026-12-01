@@ -1,0 +1,71 @@
+# AGENTS.md
+
+Shared engineering guidelines for human and AI contributors working in the **Weft** repository.
+
+## Scope and Precedence
+
+- These rules apply to the entire workspace rooted at this repository.
+- Subdirectory `AGENTS.md` files (if added later) may narrow or extend rules for that subtree.
+- Explicit user task instructions take precedence over general guidelines here unless they violate repository safety or correctness invariants.
+- See [CONTRIBUTING.md](CONTRIBUTING.md) for human workflow details; keep both documents consistent rather than duplicating prose.
+
+## Current Capabilities
+
+- **Status**: Experimental prototype (desktop GPU counter + semantic compiler + fine-grained Signals).
+- **Implemented CLI commands**: `weft ast <file.wf>`, `weft check <file.wf>`, `weft ir <file.wf>`, `weft run <file.wf>`.
+- **Implemented `.wf` elements**: `Column`, `Row`, `Text`, `Button` (single source of truth: `weft_compiler::SUPPORTED_ELEMENTS`).
+- **Verified platforms**: Windows x64 local workspace build, unit tests, Rust 1.89 MSRV check, and interactive GPU rendering verified locally; Windows/Linux/macOS compilation and unit-test CI workflows are configured in `.github/workflows/ci.yml` and pending remote execution upon the first push (no headless GPU frame rendering in CI yet).
+- **Not yet implemented** (do not claim as working): `weft dev` hot reload, `#hex` literals, leading style modifiers, `style`/`.use()`, `import` modules, `if`/`for`, `TextInput`, `ScrollView`, CSS Grid exposure, `tower-lsp` transport, AOT codegen, mobile backends.
+
+## Crate Boundaries
+
+Allowed dependency directions (must remain acyclic):
+
+- `weft-syntax`: Zero external dependencies; lightweight, error-resilient lexer/parser/AST suitable for both compiler and LSP.
+- `weft-compiler`: Depends only on `weft-syntax`. Owns semantic validation, `SUPPORTED_ELEMENTS`, `analyze_source()`, and IR lowering.
+- `weft-runtime`: Zero external dependencies; owns Arena-indexed Signals and reactive scheduling. Must not expose `Rc<RefCell<_>>` in public APIs.
+- `weft-layout`: Depends on `taffy`; owns layout geometry and Flexbox/Grid computation.
+- `weft-render`: Depends on `weft-layout`. Backend-agnostic `DisplayList`/`Color`/`PaintCommand` must stay usable with `--no-default-features`; GPU/windowing code stays gated behind the `gpu` feature.
+- `weft-lsp`: Depends on `weft-syntax` and `weft-compiler`. Must not be depended on by `weft-cli`.
+- `weft-cli`: Thin CLI + native window runner. Shared language semantics belong in `weft-compiler`, not `weft-cli`.
+
+## Build and Validation
+
+Run these before concluding any code change:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo check -p weft-render --no-default-features --locked
+cargo run --locked -p weft-cli -- check examples/counter/app.wf
+cargo run --locked -p weft-cli -- ir examples/counter/app.wf
+```
+
+Changes touching GPU rendering, `wgpu` surface handling, or `winit` events must also be smoke-tested interactively with `cargo run -p weft-cli -- run examples/counter/app.wf` when a desktop display is available (record OS/GPU backend or explicitly note if not run).
+
+## Language and Runtime Invariants
+
+- **No silent semantic acceptance**: `weft check` must diagnose undefined identifiers, unknown types, type mismatches, unknown elements/arguments, invalid enum literals, `derived` dependency cycles, and assignments to non-`state` fields (`prop`/`derived`).
+- **Deterministic numeric evaluation**: Integer literal overflow emits a syntax diagnostic; runtime integer ops use consistent semantics across debug and release; division by zero returns an explicit error instead of silently producing `0`.
+- **Reactive runtime safety**: `SignalId`/`EffectId` must validate owning `Runtime` identity; re-running or self-disposing an effect/memo must leave no stale subscriptions; derived values must use pure `create_memo` (Push-Pull glitch-free on static, unequal-depth, and dynamic diamond graphs, iterative static-chain pulling, explicit dynamic cycle/depth errors); `create_effect` is for leaf side effects with per-path causal cycle pruning so independent acyclic updates coalesced with a capped cycle are still delivered; callback unwinds reset transient state and poison the runtime.
+- **UI error handling**: Window/GPU startup errors propagate cleanly to CLI exit status instead of panicking with `expect`.
+
+## Change and RFC Policy
+
+- Bug fixes, internal refactors, tests, and documentation edits do **not** require an RFC.
+- Changes affecting `.wf` grammar, module resolution, style semantics, reactive scheduling, hot-reload state identity, or public FFI/ABI **require** a short design note under `docs/rfcs/` using [docs/rfcs/0000-template.md](docs/rfcs/0000-template.md).
+
+## Documentation and Compatibility
+
+- Always distinguish **implemented today**, **experimental**, and **planned** features in docs.
+- Performance targets must state measurement scope/conditions and never be presented as measured benchmarks until verified.
+- `Cargo.lock` is tracked in Git; update it intentionally and verify `--locked` builds.
+- Maintain declared workspace MSRV (`rust-version = "1.89"` in root `Cargo.toml`) unless intentionally bumped with CI update.
+- When changing English docs (`*.md`), note translation impact for `*.zh-CN.md` (maintainers keep bilingual docs synchronized).
+
+## Tool State and Reporting
+
+- Never commit personal AI tool directories, local caches, or credentials (keep personal ignores in `.git/info/exclude`).
+- Preserve existing unrelated user modifications in the working tree.
+- Always report the exact commands actually executed and their real outcomes; never claim unexecuted checks passed.

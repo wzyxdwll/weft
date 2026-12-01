@@ -1,0 +1,13 @@
+[package]
+name = "weft-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+taffy.workspace = true

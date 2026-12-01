@@ -1,0 +1,3087 @@
+use std::cell::Cell;
+use std::fmt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Mutex, Once};
+use weft_layout::Rect;
+
+#[cfg(feature = "gpu")]
+use std::num::NonZeroUsize;
+
+#[cfg(feature = "gpu")]
+use parley::{
+    Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight as ParleyWeight,
+    GenericFamily, Layout, LayoutContext, PositionedLayoutItem, StyleProperty,
+};
+#[cfg(feature = "gpu")]
+use vello::kurbo::{Affine, Diagonal2, RoundedRect, Stroke};
+#[cfg(feature = "gpu")]
+use vello::peniko::{Color as PenikoColor, Fill};
+#[cfg(feature = "gpu")]
+use vello::wgpu;
+#[cfg(feature = "gpu")]
+use vello::{
+    AaConfig, AaSupport, FontEmbolden, Glyph, RenderParams, Renderer, RendererOptions, Scene,
+};
+#[cfg(feature = "gpu")]
+use weft_layout::Size;
+#[cfg(feature = "gpu")]
+use winit::event_loop::OwnedDisplayHandle;
+#[cfg(feature = "gpu")]
+use winit::window::Window;
+
+/// sRGBA color (0.0..=1.0).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Color {
+    pub const WHITE: Self = Self::rgb(1.0, 1.0, 1.0);
+    pub const BLACK: Self = Self::rgb(0.0, 0.0, 0.0);
+
+    pub const fn rgb(r: f32, g: f32, b: f32) -> Self {
+        Self { r, g, b, a: 1.0 }
+    }
+
+    pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: 1.0,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn to_peniko(self) -> PenikoColor {
+        PenikoColor::new([self.r, self.g, self.b, self.a])
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontWeight {
+    #[default]
+    Regular,
+    Medium,
+    Bold,
+}
+
+#[cfg(feature = "gpu")]
+impl FontWeight {
+    fn to_parley(self) -> ParleyWeight {
+        match self {
+            FontWeight::Regular => ParleyWeight::NORMAL,
+            FontWeight::Medium => ParleyWeight::MEDIUM,
+            FontWeight::Bold => ParleyWeight::BOLD,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+}
+
+/// Backend-agnostic 2D vector drawing commands submitted to GPU backends (`wgpu` + `vello`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaintCommand {
+    FillRoundedRect {
+        rect: Rect,
+        radius: f32,
+        color: Color,
+    },
+    StrokeRoundedRect {
+        rect: Rect,
+        radius: f32,
+        stroke_width: f32,
+        color: Color,
+    },
+    DrawText {
+        rect: Rect,
+        text: Arc<str>,
+        font_size: f32,
+        weight: FontWeight,
+        color: Color,
+        align: TextAlign,
+    },
+}
+
+/// Recorded frame scene ready to be executed by a GPU backend.
+#[derive(Debug, Clone, Default)]
+pub struct DisplayList {
+    commands: Vec<PaintCommand>,
+}
+
+impl DisplayList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, cmd: PaintCommand) {
+        self.commands.push(cmd);
+    }
+
+    pub fn commands(&self) -> &[PaintCommand] {
+        &self.commands
+    }
+
+    pub fn clear(&mut self) {
+        self.commands.clear();
+    }
+}
+
+/// Outcome of attempting to render and present a single GPU frame.
+///
+/// Note on [`FrameStatus::Rendered`]: native `wgpu::Queue::present` does not surface
+/// present-time swapchain `Outdated`/`Lost` outcomes while the device remains healthy, so
+/// `Rendered` guarantees that the frame was encoded, blitted, and submitted to the swapchain
+/// queue with no recorded device error or loss up to submission return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStatus {
+    Rendered,
+    NeedsRedraw,
+    Skipped,
+    Occluded,
+}
+
+/// Validation result for surface dimensions against a GPU device's `max_texture_dimension_2d`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceDimensionCheck {
+    ZeroSized,
+    Valid {
+        width: u32,
+        height: u32,
+    },
+    ExceedsDeviceLimit {
+        width: u32,
+        height: u32,
+        max_dim: u32,
+    },
+}
+
+/// Validate candidate surface dimensions against `max_texture_dimension_2d`.
+pub fn validate_surface_dimensions(width: u32, height: u32, max_dim: u32) -> SurfaceDimensionCheck {
+    if width == 0 || height == 0 {
+        SurfaceDimensionCheck::ZeroSized
+    } else if width > max_dim || height > max_dim {
+        SurfaceDimensionCheck::ExceedsDeviceLimit {
+            width,
+            height,
+            max_dim,
+        }
+    } else {
+        SurfaceDimensionCheck::Valid { width, height }
+    }
+}
+
+/// Compute synthetic bold outline expansion strength (in glyph-space pixels) for a shaped run.
+/// Returns `0.0` when synthetic emboldening is not requested or when a variable `wght` axis
+/// already provides the requested weight, avoiding double-emboldening.
+pub fn synthetic_embolden_strength(
+    embolden_requested: bool,
+    has_wght_variation: bool,
+    font_size: f32,
+) -> f64 {
+    if embolden_requested && !has_wght_variation && font_size.is_finite() && font_size > 0.0 {
+        f64::from(font_size) / 36.0
+    } else {
+        0.0
+    }
+}
+
+/// Generation-scoped GPU device health tracker so late notifications from discarded devices
+/// cannot poison or disrupt a newly recovered device.
+#[derive(Debug, Default)]
+pub struct DeviceHealth {
+    current_generation: u64,
+    uncaptured_error: Option<String>,
+    device_lost: Option<String>,
+}
+
+impl DeviceHealth {
+    pub fn new(generation: u64) -> Self {
+        Self {
+            current_generation: generation,
+            uncaptured_error: None,
+            device_lost: None,
+        }
+    }
+
+    pub fn advance_generation(&mut self) -> u64 {
+        self.current_generation = self.current_generation.wrapping_add(1);
+        self.uncaptured_error = None;
+        self.device_lost = None;
+        self.current_generation
+    }
+
+    pub fn record_uncaptured_error(&mut self, generation: u64, err: String) -> bool {
+        if generation != self.current_generation {
+            return false;
+        }
+        if self.uncaptured_error.is_none() {
+            self.uncaptured_error = Some(err);
+        }
+        true
+    }
+
+    pub fn record_device_lost(&mut self, generation: u64, msg: String) -> bool {
+        if generation != self.current_generation {
+            return false;
+        }
+        if self.device_lost.is_none() {
+            self.device_lost = Some(msg);
+        }
+        true
+    }
+
+    pub fn snapshot(&self) -> (Option<String>, Option<String>) {
+        (self.device_lost.clone(), self.uncaptured_error.clone())
+    }
+
+    fn check_uncaptured_error(&self) -> Result<(), String> {
+        match &self.uncaptured_error {
+            Some(err) => Err(format!("GPU uncaptured error: {err}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Enforce device-lifetime health semantics when acquiring or recreating a surface:
+    /// - Any already-recorded fatal `uncaptured_error` is surfaced immediately and never cleared.
+    /// - Reusing the same active device preserves its generation and health (`Ok(None)`).
+    /// - Switching to a genuinely new device advances the generation (`Ok(Some(new_gen))`).
+    pub fn transition_on_device_selection(
+        &mut self,
+        same_device: bool,
+    ) -> Result<Option<u64>, String> {
+        self.check_uncaptured_error()?;
+        if same_device {
+            Ok(None)
+        } else {
+            Ok(Some(self.advance_generation()))
+        }
+    }
+}
+
+/// Pure, backend-agnostic recovery action returned by [`plan_surface_recovery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SurfaceRecoveryPlan {
+    SkipFrame,
+    Proceed,
+    RecreateSurface,
+    RecreateDeviceAndSurface,
+    Fatal(String),
+}
+
+/// Decide how to proceed before/after a frame given current dimensions, device health,
+/// and surface state. Shared by `GpuWindowRenderer` and unit-tested headlessly.
+pub fn plan_surface_recovery(
+    width: u32,
+    height: u32,
+    max_dim: u32,
+    has_surface: bool,
+    device_lost: Option<&str>,
+    uncaptured_error: Option<&str>,
+) -> SurfaceRecoveryPlan {
+    if let Some(err) = uncaptured_error {
+        return SurfaceRecoveryPlan::Fatal(format!("GPU uncaptured error: {err}"));
+    }
+    if device_lost.is_some() {
+        return SurfaceRecoveryPlan::RecreateDeviceAndSurface;
+    }
+    match validate_surface_dimensions(width, height, max_dim) {
+        SurfaceDimensionCheck::ZeroSized => SurfaceRecoveryPlan::SkipFrame,
+        SurfaceDimensionCheck::ExceedsDeviceLimit {
+            width,
+            height,
+            max_dim,
+        } => SurfaceRecoveryPlan::Fatal(format!(
+            "surface dimensions {width}x{height} exceed GPU max_texture_dimension_2d ({max_dim})"
+        )),
+        SurfaceDimensionCheck::Valid { .. } => {
+            if has_surface {
+                SurfaceRecoveryPlan::Proceed
+            } else {
+                SurfaceRecoveryPlan::RecreateSurface
+            }
+        }
+    }
+}
+
+/// Decide post-present status from device health observed after submitting/presenting a frame.
+/// Any uncaptured error fails permanently; any device loss withholds `Rendered` so candidate
+/// hit targets are not committed and the next redraw recovers the device.
+pub fn classify_post_present_health(
+    device_lost: Option<&str>,
+    uncaptured_error: Option<&str>,
+) -> Result<FrameStatus, String> {
+    if let Some(err) = uncaptured_error {
+        return Err(format!("GPU uncaptured error during frame: {err}"));
+    }
+    if device_lost.is_some() {
+        return Ok(FrameStatus::NeedsRedraw);
+    }
+    Ok(FrameStatus::Rendered)
+}
+
+/// Verify device health after device/renderer/surface initialization completes.
+/// Both uncaptured errors and immediate device loss fail initialization cleanly.
+pub fn check_init_device_health(
+    device_lost: Option<&str>,
+    uncaptured_error: Option<&str>,
+) -> Result<(), String> {
+    if let Some(err) = uncaptured_error {
+        return Err(format!("GPU uncaptured error during initialization: {err}"));
+    }
+    if let Some(reason) = device_lost {
+        return Err(format!("GPU device lost during initialization: {reason}"));
+    }
+    Ok(())
+}
+
+/// Classify a fallback surface-acquire error (such as `CurrentSurfaceTexture::Validation`)
+/// against live device health: any fatal uncaptured error stays fatal, a pure device loss
+/// triggers device+surface recovery, and a healthy device treats the acquire failure as fatal.
+pub fn classify_surface_acquire_fallback(
+    status_desc: &str,
+    device_lost: Option<&str>,
+    uncaptured_error: Option<&str>,
+) -> SurfaceRecoveryPlan {
+    if let Some(err) = uncaptured_error {
+        return SurfaceRecoveryPlan::Fatal(format!(
+            "GPU uncaptured error during surface acquire ({status_desc}): {err}"
+        ));
+    }
+    if device_lost.is_some() {
+        return SurfaceRecoveryPlan::RecreateDeviceAndSurface;
+    }
+    SurfaceRecoveryPlan::Fatal(format!("surface acquire failed: {status_desc}"))
+}
+
+/// Verify device health immediately after swapchain reconfiguration (before calling
+/// `get_current_texture`), preventing a device loss during `configure()` from triggering a
+/// secondary `NotConfigured` validation error on immediate acquire.
+pub fn check_post_reconfigure_health(
+    device_lost: Option<&str>,
+    uncaptured_error: Option<&str>,
+) -> Result<Option<FrameStatus>, String> {
+    if let Some(err) = uncaptured_error {
+        return Err(format!(
+            "GPU uncaptured error during surface reconfigure: {err}"
+        ));
+    }
+    if device_lost.is_some() {
+        return Ok(Some(FrameStatus::NeedsRedraw));
+    }
+    Ok(None)
+}
+
+/// Ordered sequence helper: reconfigure swapchain if needed, re-check device health BEFORE
+/// calling `acquire`, and only invoke `acquire` if the device remained healthy.
+/// Tested directly with a mock backend to enforce the call ordering invariant.
+pub fn reconfigure_then_acquire<S, T, FReconf, FHealth, FAcquire>(
+    surface: &mut S,
+    needs_reconfigure: bool,
+    reconfigure: FReconf,
+    read_health: FHealth,
+    acquire: FAcquire,
+) -> Result<Result<T, FrameStatus>, String>
+where
+    FReconf: FnOnce(&mut S),
+    FHealth: FnOnce() -> Result<(Option<String>, Option<String>), String>,
+    FAcquire: FnOnce(&S) -> T,
+{
+    if needs_reconfigure {
+        reconfigure(surface);
+        let (lost, uncaptured) = read_health()?;
+        if let Some(status) = check_post_reconfigure_health(lost.as_deref(), uncaptured.as_deref())?
+        {
+            return Ok(Err(status));
+        }
+    }
+    Ok(Ok(acquire(surface)))
+}
+
+/// Action plan for reconfiguring an `Outdated` surface after re-querying surface capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutdatedReconfigurePlan<F> {
+    pub target_format: F,
+    pub rebuild_targets: bool,
+    pub rebuild_blitter: bool,
+}
+
+/// Re-query supported surface formats during `Outdated` recovery and decide whether target
+/// textures and/or the `TextureBlitter` must be rebuilt. Keeps `current_format` when it is
+/// still supported; switches to the first available preferred format and requests a blitter
+/// rebuild when the display environment drops the old format (even if dimensions are unchanged).
+pub fn plan_outdated_surface_reconfigure<F: Copy + PartialEq>(
+    current_width: u32,
+    current_height: u32,
+    new_width: u32,
+    new_height: u32,
+    current_format: F,
+    available_formats: &[F],
+    preferred_formats: &[F],
+) -> Result<OutdatedReconfigurePlan<F>, String> {
+    let target_format = if available_formats.contains(&current_format)
+        && preferred_formats.contains(&current_format)
+    {
+        current_format
+    } else {
+        available_formats
+            .iter()
+            .copied()
+            .find(|fmt| preferred_formats.contains(fmt))
+            .ok_or_else(|| {
+                "GPU window surface does not support Rgba8Unorm or Bgra8Unorm".to_string()
+            })?
+    };
+
+    Ok(OutdatedReconfigurePlan {
+        target_format,
+        rebuild_targets: current_width != new_width || current_height != new_height,
+        rebuild_blitter: target_format != current_format,
+    })
+}
+
+/// Compute whether a window occlusion state transition should request a redraw.
+pub fn should_redraw_after_occlusion(was_occluded: bool, now_occluded: bool) -> bool {
+    was_occluded && !now_occluded
+}
+
+/// Ordered steps for creating a validated surface: select device & read limits BEFORE allocating
+/// target textures or configuring the swapchain. Tested directly with a recording mock backend.
+pub fn create_surface_prevalidated<D, S, FSelect, FAlloc>(
+    width: u32,
+    height: u32,
+    select_device_and_limits: FSelect,
+    allocate_and_configure: FAlloc,
+) -> Result<Option<(D, u32, S)>, String>
+where
+    FSelect: FnOnce() -> Result<(D, u32), String>,
+    FAlloc: FnOnce(&D, u32, u32) -> Result<S, String>,
+{
+    let (dev, max_dim) = select_device_and_limits()?;
+    match validate_surface_dimensions(width, height, max_dim) {
+        SurfaceDimensionCheck::ZeroSized => Ok(None),
+        SurfaceDimensionCheck::ExceedsDeviceLimit {
+            width,
+            height,
+            max_dim,
+        } => Err(format!(
+            "surface dimensions {width}x{height} exceed GPU max_texture_dimension_2d ({max_dim})"
+        )),
+        SurfaceDimensionCheck::Valid { width, height } => {
+            let surface = allocate_and_configure(&dev, width, height)?;
+            Ok(Some((dev, max_dim, surface)))
+        }
+    }
+}
+
+/// Select the first compatible adapter matching an optional `WGPU_ADAPTER_NAME` filter
+/// (case-insensitive substring) in a single pass, returning the chosen item directly so
+/// callers never re-enumerate adapters or invoke `wgpu`'s panicking `expect` helper.
+pub fn select_adapter_by_name<T>(
+    desired_adapter_name: Option<&str>,
+    compatible_adapters: impl IntoIterator<Item = (String, T)>,
+) -> Result<Option<T>, String> {
+    let Some(desired) = desired_adapter_name else {
+        return Ok(None);
+    };
+    let desired_lower = desired.to_lowercase();
+    for (name, adapter) in compatible_adapters {
+        if name.to_lowercase().contains(&desired_lower) {
+            return Ok(Some(adapter));
+        }
+    }
+    Err(format!(
+        "WGPU_ADAPTER_NAME=`{desired}` did not match any compatible GPU adapter"
+    ))
+}
+
+/// Read a generation-scoped [`DeviceHealth`] snapshot, turning a poisoned mutex into `Err`
+/// rather than silently reporting a healthy device.
+pub fn read_device_health_snapshot(
+    health: &Mutex<DeviceHealth>,
+) -> Result<(Option<String>, Option<String>), String> {
+    Ok(lock_device_health(health)?.snapshot())
+}
+
+fn lock_device_health(
+    health: &Mutex<DeviceHealth>,
+) -> Result<std::sync::MutexGuard<'_, DeviceHealth>, String> {
+    health
+        .lock()
+        .map_err(|_| "GPU device health lock poisoned".to_string())
+}
+
+fn lost_during_capability_query(
+    (lost, uncaptured): (Option<String>, Option<String>),
+) -> Result<bool, String> {
+    if let Some(err) = uncaptured {
+        return Err(format!(
+            "GPU uncaptured error while querying surface capabilities: {err}"
+        ));
+    }
+    Ok(lost.is_some())
+}
+
+/// Outcome of dispatching an asynchronous GPU device callback into the health mutex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceCallbackOutcome {
+    IgnoredStaleGeneration,
+    RecordedActiveGeneration,
+    PoisonedLock,
+}
+
+/// Shared wakeup callback type invoked when an asynchronous GPU device error or loss occurs.
+pub type DeviceWakeupCallback = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(any(feature = "gpu", test))]
+#[derive(Clone)]
+struct DeviceCallbackRegistration {
+    health: std::sync::Weak<Mutex<DeviceHealth>>,
+    generation: u64,
+    wakeup: DeviceWakeupCallback,
+}
+
+#[cfg(any(feature = "gpu", test))]
+impl DeviceCallbackRegistration {
+    fn record(&self, update: impl FnOnce(&mut DeviceHealth, u64) -> bool) {
+        if let Some(health) = self.health.upgrade() {
+            dispatch_device_health_callback(&health, &self.wakeup, |h| {
+                h.current_generation == self.generation && update(h, self.generation)
+            });
+        }
+    }
+}
+
+/// Each device owns its health allocation. Failed builds drop the candidate and retire its
+/// weak callbacks, even if a later attempt uses the same numeric generation.
+#[cfg(any(feature = "gpu", test))]
+fn build_with_device_health<T>(
+    active: &Mutex<DeviceHealth>,
+    wakeup: &DeviceWakeupCallback,
+    build: impl FnOnce(Arc<Mutex<DeviceHealth>>, DeviceCallbackRegistration) -> Result<T, String>,
+) -> Result<T, String> {
+    let generation = {
+        let old = lock_device_health(active)?;
+        old.check_uncaptured_error()?;
+        old.current_generation.wrapping_add(1)
+    };
+    let candidate = Arc::new(Mutex::new(DeviceHealth::new(generation)));
+    let published = Arc::new(std::sync::OnceLock::<DeviceWakeupCallback>::new());
+    let notify = Arc::clone(&published);
+    let callbacks = DeviceCallbackRegistration {
+        health: Arc::downgrade(&candidate),
+        generation,
+        wakeup: Arc::new(move || {
+            if let Some(wake) = notify.get() {
+                wake();
+            }
+        }),
+    };
+    let result = build(Arc::clone(&candidate), callbacks);
+
+    // Serialize publication with both sets of callbacks. An active fatal error arriving
+    // during construction still wins. Candidate faults fail the build before publication.
+    let mut old = lock_device_health(active)?;
+    old.check_uncaptured_error()?;
+    if result.is_ok() {
+        let new = lock_device_health(&candidate)?;
+        check_init_device_health(new.device_lost.as_deref(), new.uncaptured_error.as_deref())?;
+        old.advance_generation();
+        published.get_or_init(|| Arc::clone(wakeup));
+    }
+    result
+}
+
+/// Dispatch an asynchronous GPU uncaptured-error or device-lost callback, distinguishing stale
+/// generation notifications from active updates and poisoned locks (including the first call
+/// that itself unwinds while holding the mutex). Both active faults and poisoned locks invoke
+/// `wakeup` outside the mutex so an idle `ControlFlow::Wait` event loop wakes up and exits
+/// fatally even when minimized.
+pub fn dispatch_device_health_callback<F>(
+    health: &Mutex<DeviceHealth>,
+    wakeup: &DeviceWakeupCallback,
+    record: F,
+) -> DeviceCallbackOutcome
+where
+    F: FnOnce(&mut DeviceHealth) -> bool,
+{
+    let outcome =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match health.lock() {
+            Ok(mut guard) => {
+                if record(&mut guard) {
+                    DeviceCallbackOutcome::RecordedActiveGeneration
+                } else {
+                    DeviceCallbackOutcome::IgnoredStaleGeneration
+                }
+            }
+            Err(_) => DeviceCallbackOutcome::PoisonedLock,
+        })) {
+            Ok(outcome) => outcome,
+            Err(payload) => {
+                // `guard` has already dropped and unlocked (poisoning `health`); dispose the caught
+                // panic payload safely before notifying the event loop on the unified termination path.
+                drop_silencing_panics(payload);
+                DeviceCallbackOutcome::PoisonedLock
+            }
+        };
+    if matches!(
+        outcome,
+        DeviceCallbackOutcome::RecordedActiveGeneration | DeviceCallbackOutcome::PoisonedLock
+    ) {
+        wakeup();
+    }
+    outcome
+}
+
+/// Outcome of configuring a newly created surface against queried adapter capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceRecreationOutcome<S> {
+    Configured(S),
+    RecreateDeviceAndSurface,
+}
+
+/// Backend seam shared by production `GpuWindowRenderer::recreate_surface` (when the `gpu`
+/// feature is enabled) and headless unit-test mocks so empty surface capabilities during
+/// `Lost` recovery classify uncaptured errors, device loss, and genuinely unsupported formats
+/// identically without ever configuring or acquiring an invalid surface.
+pub trait SurfaceRecreationBackend {
+    type Format: Copy + PartialEq;
+    type Surface;
+
+    fn preferred_formats(&self) -> &[Self::Format];
+    fn query_available_formats(&self) -> Vec<Self::Format>;
+    fn read_health(&self) -> Result<(Option<String>, Option<String>), String>;
+    fn configure_with_format(&mut self, format: Self::Format) -> Self::Surface;
+}
+
+/// Classify device health after the format query and again after configuring the surface.
+pub fn drive_surface_recreation_configure<B: SurfaceRecreationBackend>(
+    backend: &mut B,
+) -> Result<SurfaceRecreationOutcome<B::Surface>, String> {
+    let available = backend.query_available_formats();
+    if lost_during_capability_query(backend.read_health()?)? {
+        return Ok(SurfaceRecreationOutcome::RecreateDeviceAndSurface);
+    }
+    let preferred = backend.preferred_formats();
+    let Some(format) = available
+        .iter()
+        .copied()
+        .find(|fmt| preferred.contains(fmt))
+    else {
+        return Err("GPU window surface does not support Rgba8Unorm or Bgra8Unorm".to_string());
+    };
+    let surface = backend.configure_with_format(format);
+    let (lost, uncaptured) = backend.read_health()?;
+    if check_post_reconfigure_health(lost.as_deref(), uncaptured.as_deref())?.is_some() {
+        return Ok(SurfaceRecreationOutcome::RecreateDeviceAndSurface);
+    }
+    Ok(SurfaceRecreationOutcome::Configured(surface))
+}
+
+#[cfg(any(feature = "gpu", test))]
+trait LostSurfaceBackend {
+    type RawSurface;
+
+    fn probe_support(&self, raw: &Self::RawSurface) -> bool;
+    fn active_health(&self) -> Result<(Option<String>, Option<String>), String>;
+    fn configure_current(
+        &mut self,
+        raw: Self::RawSurface,
+    ) -> Result<SurfaceRecreationOutcome<()>, String>;
+    fn switch_adapter(&mut self, raw: Self::RawSurface) -> Result<(), String>;
+    fn rebuild_device_and_surface(&mut self) -> Result<(), String>;
+}
+
+#[cfg(any(feature = "gpu", test))]
+fn recover_lost_surface<B: LostSurfaceBackend>(
+    backend: &mut B,
+    raw: B::RawSurface,
+) -> Result<(), String> {
+    // On native wgpu the support probe queries capabilities and folds errors into false.
+    let supported = backend.probe_support(&raw);
+    if lost_during_capability_query(backend.active_health()?)? {
+        drop(raw);
+    } else if !supported {
+        return backend.switch_adapter(raw);
+    } else if let SurfaceRecreationOutcome::Configured(()) = backend.configure_current(raw)? {
+        return Ok(());
+    }
+    backend.rebuild_device_and_surface()
+}
+
+/// Outcome of the unified surface reconfiguration + optional acquire step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconfigureStepOutcome<T> {
+    Skipped,
+    NeedsRedraw,
+    RecreateDeviceAndSurface,
+    Acquired(T),
+}
+
+/// Backend seam shared by production `GpuWindowRenderer` (when the `gpu` feature is enabled)
+/// and headless unit-test mocks so explicit `resize()`, implicit resize in `render_frame()`,
+/// and `CurrentSurfaceTexture::Outdated` recovery all execute the exact same format-renegotiation,
+/// target/blitter rebuild, and post-configure health check sequence.
+pub trait ReconfigureBackend {
+    type Format: Copy + PartialEq;
+    type Acquired;
+
+    fn current_size(&self) -> (u32, u32);
+    fn current_format(&self) -> Self::Format;
+    fn preferred_formats(&self) -> &[Self::Format];
+    fn query_available_formats(&self) -> Vec<Self::Format>;
+    fn read_health(&self) -> Result<(Option<String>, Option<String>), String>;
+    fn apply_reconfigure(
+        &mut self,
+        width: u32,
+        height: u32,
+        plan: OutdatedReconfigurePlan<Self::Format>,
+    );
+    fn acquire_texture(&self) -> Self::Acquired;
+}
+
+/// Unified surface reconfiguration driver shared by explicit `resize()`, implicit resize in
+/// `render_frame()`, and `CurrentSurfaceTexture::Outdated` recovery.
+pub fn drive_surface_reconfigure<B: ReconfigureBackend>(
+    backend: &mut B,
+    width: u32,
+    height: u32,
+    max_dim: u32,
+    force_reconfigure: bool,
+    acquire_after: bool,
+) -> Result<ReconfigureStepOutcome<B::Acquired>, String> {
+    let (lost_before, uncaptured_before) = backend.read_health()?;
+    match plan_surface_recovery(
+        width,
+        height,
+        max_dim,
+        true,
+        lost_before.as_deref(),
+        uncaptured_before.as_deref(),
+    ) {
+        SurfaceRecoveryPlan::SkipFrame => return Ok(ReconfigureStepOutcome::Skipped),
+        SurfaceRecoveryPlan::Fatal(msg) => return Err(msg),
+        SurfaceRecoveryPlan::RecreateDeviceAndSurface => {
+            return Ok(ReconfigureStepOutcome::RecreateDeviceAndSurface);
+        }
+        SurfaceRecoveryPlan::RecreateSurface | SurfaceRecoveryPlan::Proceed => {}
+    }
+
+    let (cur_w, cur_h) = backend.current_size();
+    let needs_reconfigure = force_reconfigure || cur_w != width || cur_h != height;
+    if needs_reconfigure {
+        let available = backend.query_available_formats();
+        if lost_during_capability_query(backend.read_health()?)? {
+            return Ok(ReconfigureStepOutcome::RecreateDeviceAndSurface);
+        }
+        let plan = plan_outdated_surface_reconfigure(
+            cur_w,
+            cur_h,
+            width,
+            height,
+            backend.current_format(),
+            &available,
+            backend.preferred_formats(),
+        )?;
+
+        backend.apply_reconfigure(width, height, plan);
+
+        let (lost_after, uncaptured_after) = backend.read_health()?;
+        if let Some(status) =
+            check_post_reconfigure_health(lost_after.as_deref(), uncaptured_after.as_deref())?
+        {
+            return Ok(match status {
+                FrameStatus::Skipped => ReconfigureStepOutcome::Skipped,
+                _ => ReconfigureStepOutcome::NeedsRedraw,
+            });
+        }
+    }
+
+    if acquire_after {
+        Ok(ReconfigureStepOutcome::Acquired(backend.acquire_texture()))
+    } else if needs_reconfigure {
+        Ok(ReconfigureStepOutcome::NeedsRedraw)
+    } else {
+        Ok(ReconfigureStepOutcome::Skipped)
+    }
+}
+
+/// Lifecycle helper ensuring both initial GPU instance creation and post-device-loss recreation
+/// receive the exact same owning window display handle.
+pub struct DisplayInstanceLifecycle<D, I> {
+    display: D,
+    instance: I,
+}
+
+impl<D: Clone, I> DisplayInstanceLifecycle<D, I> {
+    pub fn init<F>(display: D, mut create_instance: F) -> Result<Self, String>
+    where
+        F: FnMut(D) -> Result<I, String>,
+    {
+        let instance = create_instance(display.clone())?;
+        Ok(Self { display, instance })
+    }
+
+    pub fn instance(&self) -> &I {
+        &self.instance
+    }
+
+    pub fn display(&self) -> &D {
+        &self.display
+    }
+
+    pub fn recreate<F>(&mut self, mut create_instance: F) -> Result<(), String>
+    where
+        F: FnMut(D) -> Result<I, String>,
+    {
+        let fresh = create_instance(self.display.clone())?;
+        self.instance = fresh;
+        Ok(())
+    }
+
+    /// Atomically build a replacement instance (from the original owning display handle) and its
+    /// dependent device/surface state before replacing `self.instance`, so a failed rebuild leaves
+    /// the prior instance intact. Shared directly by production device recreation and unit tests.
+    pub fn rebuild_with_factory<R, FInst, FState>(
+        &mut self,
+        create_instance: FInst,
+        build_state: FState,
+    ) -> Result<R, String>
+    where
+        FInst: FnOnce(D) -> Result<I, String>,
+        FState: FnOnce(&I) -> Result<R, String>,
+    {
+        let fresh = create_instance(self.display.clone())?;
+        let state = build_state(&fresh)?;
+        self.instance = fresh;
+        Ok(state)
+    }
+}
+
+thread_local! {
+    static SUPPRESS_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+static PANIC_HOOK_INIT: Once = Once::new();
+
+fn ensure_suppressible_panic_hook() {
+    PANIC_HOOK_INIT.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let suppressed = SUPPRESS_PANIC_HOOK.with(Cell::get);
+            if !suppressed {
+                prev(info);
+            }
+        }));
+    });
+}
+
+struct PanicHookSuppressor {
+    previous: bool,
+}
+
+impl PanicHookSuppressor {
+    fn new() -> Self {
+        ensure_suppressible_panic_hook();
+        let previous = SUPPRESS_PANIC_HOOK.with(|flag| {
+            let old = flag.get();
+            flag.set(true);
+            old
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for PanicHookSuppressor {
+    fn drop(&mut self) {
+        SUPPRESS_PANIC_HOOK.with(|flag| flag.set(self.previous));
+    }
+}
+
+// A caught payload can itself panic on drop. Bound cleanup just as weft-runtime does:
+// a recursively panicking destructor must never escape the original error boundary.
+fn drop_silencing_panics<T>(value: T) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+        if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+            std::mem::forget(nested);
+        }
+    }
+}
+
+fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    let message = if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    };
+    drop_silencing_panics(payload);
+    message
+}
+
+/// Guard platform/GPU startup and device-recreation calls against upstream panics (such as
+/// `winit` X11 missing-extension `.expect()` or `wgpu-hal` EGL 1.5 `.expect()`), suppressing
+/// the default panic hook only on the current thread while preserving normal panic reporting on
+/// all other threads.
+pub fn run_with_suppressed_panic_hook<T, E, F>(context: &str, f: F) -> Result<T, String>
+where
+    E: fmt::Display,
+    F: FnOnce() -> Result<T, E>,
+{
+    let _guard = PanicHookSuppressor::new();
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(e)) => {
+            let message = catch_unwind(AssertUnwindSafe(|| e.to_string()))
+                .unwrap_or_else(panic_payload_to_string);
+            drop_silencing_panics(e);
+            Err(format!("{context}: {message}"))
+        }
+        Err(payload) => Err(format!("{context}: {}", panic_payload_to_string(payload))),
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn compute_font_embolden(
+    embolden_requested: bool,
+    has_wght_variation: bool,
+    font_size: f32,
+) -> FontEmbolden {
+    let strength = synthetic_embolden_strength(embolden_requested, has_wght_variation, font_size);
+    if strength > 0.0 {
+        FontEmbolden::new(Diagonal2::new(strength, strength))
+    } else {
+        FontEmbolden::default()
+    }
+}
+
+/// Shared text shaping & measurement engine powered by `parley` + system fonts.
+#[cfg(feature = "gpu")]
+pub struct TextEngine {
+    font_cx: FontContext,
+    layout_cx: LayoutContext<()>,
+}
+
+#[cfg(feature = "gpu")]
+impl Default for TextEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl TextEngine {
+    pub fn new() -> Self {
+        Self {
+            font_cx: FontContext::new(),
+            layout_cx: LayoutContext::new(),
+        }
+    }
+
+    fn build_layout(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        max_width: Option<f32>,
+        align: TextAlign,
+    ) -> Layout<()> {
+        let mut builder = self
+            .layout_cx
+            .ranged_builder(&mut self.font_cx, text, 1.0, true);
+        builder.push_default(StyleProperty::FontSize(font_size));
+        builder.push_default(StyleProperty::FontWeight(weight.to_parley()));
+        builder.push_default(StyleProperty::FontFamily(FontFamily::from(
+            GenericFamily::SansSerif,
+        )));
+
+        let mut layout = builder.build(text);
+        let parley_align = match align {
+            TextAlign::Left => Alignment::Start,
+            TextAlign::Center => Alignment::Center,
+        };
+        layout.set_alignment(parley_align, AlignmentOptions::default());
+        layout.break_all_lines(max_width);
+        layout
+    }
+
+    /// Measure natural bounding size of a text run in logical pixels.
+    pub fn measure(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        max_width: Option<f32>,
+    ) -> Size {
+        let layout = self.build_layout(text, font_size, weight, max_width, TextAlign::Left);
+        Size {
+            width: layout.width().ceil().max(1.0),
+            height: layout.height().ceil().max(font_size * 1.25),
+        }
+    }
+
+    /// Encode shaped vector glyphs directly into a `vello::Scene`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_text(
+        &mut self,
+        scene: &mut Scene,
+        rect: Rect,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        color: Color,
+        align: TextAlign,
+        scale_factor: f64,
+    ) {
+        let max_w = if rect.width > 0.0 {
+            Some(rect.width)
+        } else {
+            None
+        };
+        let layout = self.build_layout(text, font_size, weight, max_w, align);
+
+        let y_offset = ((rect.height - layout.height()).max(0.0)) * 0.5;
+        let base_transform = Affine::scale(scale_factor)
+            * Affine::translate((f64::from(rect.x), f64::from(rect.y + y_offset)));
+        let brush = color.to_peniko();
+
+        for line in layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                    let run = glyph_run.run();
+                    let font = run.font();
+                    let font_size = run.font_size();
+                    let synthesis = run.synthesis();
+                    let has_wght = synthesis
+                        .variation_settings()
+                        .iter()
+                        .any(|(tag, _)| &tag.to_be_bytes() == b"wght");
+                    let embolden = compute_font_embolden(synthesis.embolden(), has_wght, font_size);
+                    let coords: Vec<i16> = run
+                        .normalized_coords()
+                        .iter()
+                        .map(|c| c.to_bits())
+                        .collect();
+
+                    scene
+                        .draw_glyphs(font)
+                        .font_size(font_size)
+                        .font_embolden(embolden)
+                        .transform(base_transform)
+                        .normalized_coords(&coords)
+                        .brush(brush)
+                        .hint(true)
+                        .draw(
+                            Fill::NonZero,
+                            glyph_run.positioned_glyphs().map(|g| Glyph {
+                                id: g.id,
+                                x: g.x,
+                                y: g.y,
+                            }),
+                        );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[derive(Clone)]
+enum WindowDisplaySource {
+    Owned(OwnedDisplayHandle),
+    Window(Arc<Window>),
+}
+
+#[cfg(feature = "gpu")]
+impl WindowDisplaySource {
+    fn to_wgpu_display(&self) -> Box<dyn wgpu::wgt::WgpuHasDisplayHandle> {
+        match self {
+            Self::Owned(handle) => Box::new(handle.clone()),
+            Self::Window(window) => Box::new(Arc::clone(window)),
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+struct ActiveGpuDevice {
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    health: Arc<Mutex<DeviceHealth>>,
+}
+
+#[cfg(feature = "gpu")]
+struct ActiveRenderSurface {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    #[allow(dead_code)]
+    target_texture: wgpu::Texture,
+    target_view: wgpu::TextureView,
+    blitter: wgpu::util::TextureBlitter,
+}
+
+#[cfg(feature = "gpu")]
+const SUPPORTED_SURFACE_FORMATS: [wgpu::TextureFormat; 2] = [
+    wgpu::TextureFormat::Rgba8Unorm,
+    wgpu::TextureFormat::Bgra8Unorm,
+];
+
+#[cfg(feature = "gpu")]
+struct WgpuSurfaceReconfigureBackend<'a> {
+    gpu: &'a ActiveGpuDevice,
+    surface: &'a mut ActiveRenderSurface,
+}
+
+#[cfg(feature = "gpu")]
+impl ReconfigureBackend for WgpuSurfaceReconfigureBackend<'_> {
+    type Format = wgpu::TextureFormat;
+    type Acquired = wgpu::CurrentSurfaceTexture;
+
+    fn current_size(&self) -> (u32, u32) {
+        (self.surface.config.width, self.surface.config.height)
+    }
+
+    fn current_format(&self) -> Self::Format {
+        self.surface.config.format
+    }
+
+    fn preferred_formats(&self) -> &[Self::Format] {
+        &SUPPORTED_SURFACE_FORMATS
+    }
+
+    fn query_available_formats(&self) -> Vec<Self::Format> {
+        self.surface
+            .surface
+            .get_capabilities(&self.gpu.adapter)
+            .formats
+    }
+
+    fn read_health(&self) -> Result<(Option<String>, Option<String>), String> {
+        read_device_health_snapshot(&self.gpu.health)
+    }
+
+    fn apply_reconfigure(
+        &mut self,
+        width: u32,
+        height: u32,
+        plan: OutdatedReconfigurePlan<Self::Format>,
+    ) {
+        if plan.rebuild_targets {
+            let (target_texture, target_view) =
+                GpuWindowRenderer::create_targets(width, height, &self.gpu.device);
+            self.surface.target_texture = target_texture;
+            self.surface.target_view = target_view;
+            self.surface.config.width = width;
+            self.surface.config.height = height;
+        }
+        if plan.rebuild_blitter {
+            self.surface.config.format = plan.target_format;
+            self.surface.blitter =
+                wgpu::util::TextureBlitter::new(&self.gpu.device, plan.target_format);
+        }
+        self.surface
+            .surface
+            .configure(&self.gpu.device, &self.surface.config);
+    }
+
+    fn acquire_texture(&self) -> Self::Acquired {
+        self.surface.surface.get_current_texture()
+    }
+}
+
+/// Native GPU window renderer backed by `wgpu` + `vello` compute shaders.
+#[cfg(feature = "gpu")]
+pub struct GpuWindowRenderer {
+    window: Arc<Window>,
+    display_instance: DisplayInstanceLifecycle<WindowDisplaySource, wgpu::Instance>,
+    gpu: ActiveGpuDevice,
+    surface: Option<ActiveRenderSurface>,
+    renderer: Renderer,
+    wakeup: DeviceWakeupCallback,
+    max_texture_dim: u32,
+    scene: Scene,
+}
+
+#[cfg(feature = "gpu")]
+impl GpuWindowRenderer {
+    pub fn new(window: Arc<Window>) -> Result<Self, String> {
+        Self::new_with_wakeup(window, Arc::new(|| {}))
+    }
+
+    pub fn new_with_wakeup(
+        window: Arc<Window>,
+        wakeup: DeviceWakeupCallback,
+    ) -> Result<Self, String> {
+        let display_source = WindowDisplaySource::Window(Arc::clone(&window));
+        Self::new_with_display_source(window, display_source, wakeup)
+    }
+
+    /// Initialize GPU renderer with the window's owning event-loop [`OwnedDisplayHandle`],
+    /// preserving the platform display handle across both initial `wgpu::Instance` creation
+    /// and post-device-loss recreation (required on Wayland/EGL).
+    pub fn new_with_display_and_wakeup(
+        window: Arc<Window>,
+        display: OwnedDisplayHandle,
+        wakeup: DeviceWakeupCallback,
+    ) -> Result<Self, String> {
+        Self::new_with_display_source(window, WindowDisplaySource::Owned(display), wakeup)
+    }
+
+    fn new_with_display_source(
+        window: Arc<Window>,
+        display_source: WindowDisplaySource,
+        wakeup: DeviceWakeupCallback,
+    ) -> Result<Self, String> {
+        run_with_suppressed_panic_hook("GPU initialization failed", || {
+            let display_instance = DisplayInstanceLifecycle::init(display_source, |src| {
+                Ok(Self::create_wgpu_instance(&src))
+            })?;
+            let size = window.inner_size();
+
+            let (gpu, renderer, max_texture_dim, surface) = Self::init_device_and_surface(
+                display_instance.instance(),
+                &window,
+                size.width,
+                size.height,
+                &Mutex::new(DeviceHealth::default()),
+                &wakeup,
+            )?;
+
+            Ok::<Self, String>(Self {
+                window,
+                display_instance,
+                gpu,
+                surface,
+                renderer,
+                wakeup,
+                max_texture_dim,
+                scene: Scene::new(),
+            })
+        })
+    }
+
+    /// Human-readable description of the active GPU adapter name and `wgpu` backend.
+    pub fn adapter_summary(&self) -> String {
+        let info = self.gpu.adapter.get_info();
+        format!("{} ({:?})", info.name, info.backend)
+    }
+
+    // The wgpu instance setup, device request, intermediate Rgba8Unorm target creation, and
+    // swapchain surface configuration/resize helpers below (`create_wgpu_instance`,
+    // `request_gpu_device`, `create_targets`, `configure_active_surface`) are adapted from
+    // Vello's `src/util.rs` (v0.12.0), dual-licensed under Apache-2.0 OR MIT:
+    //
+    //   Copyright 2020 the Vello Authors
+    //   Copyright 2022 the Vello Authors
+    //   SPDX-License-Identifier: Apache-2.0 OR MIT
+    //
+    // Upstream MIT License Notice (Vello `LICENSE-MIT`):
+    //   Permission is hereby granted, free of charge, to any person obtaining a copy of this
+    //   software and associated documentation files (the "Software"), to deal in the Software
+    //   without restriction, including without limitation the rights to use, copy, modify, merge,
+    //   publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+    //   to whom the Software is furnished to do so, subject to the following conditions:
+    //
+    //   The above copyright notice and this permission notice shall be included in all copies or
+    //   substantial portions of the Software.
+    //
+    //   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+    //   INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+    //   PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+    //   FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+    //   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    //   DEALINGS IN THE SOFTWARE.
+    //
+    // Adaptations for Weft:
+    // - Passes the window's owning display handle (`OwnedDisplayHandle` / `Arc<Window>`) to
+    //   `InstanceDescriptor::display` on both initial creation and post-loss recreation.
+    // - Single-pass `WGPU_ADAPTER_NAME` selection passing the matched `wgpu::Adapter` directly
+    //   into `request_device` (eliminating `wgpu::util::initialize_adapter_from_env`'s `.expect()`
+    //   panic and double-enumeration TOCTOU).
+    // - Immediate uncaptured-error and device-lost callback registration before Vello compute
+    //   pipeline creation, with post-initialization health verification and panic boundary.
+    // - Pre-allocation dimension validation against `max_texture_dimension_2d`, unified
+    //   capability-aware format/blitter reconfiguration, and generation-scoped `DeviceHealth`.
+    fn create_wgpu_instance(display_source: &WindowDisplaySource) -> wgpu::Instance {
+        let backends = wgpu::Backends::from_env().unwrap_or_default();
+        let flags = wgpu::InstanceFlags::from_build_config().with_env();
+        let memory_budget_thresholds = wgpu::MemoryBudgetThresholds::default();
+        let backend_options = wgpu::BackendOptions::from_env_or_default();
+        wgpu::Instance::new(wgpu::InstanceDescriptor {
+            display: Some(display_source.to_wgpu_display()),
+            backends,
+            flags,
+            memory_budget_thresholds,
+            backend_options,
+        })
+    }
+
+    /// Select a compatible GPU adapter in a single pass. When `WGPU_ADAPTER_NAME` is set,
+    /// returns the exact matched `wgpu::Adapter` directly without re-enumerating adapters
+    /// or calling `wgpu`'s panicking `expect` helper.
+    fn select_compatible_adapter(
+        instance: &wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+    ) -> Result<wgpu::Adapter, String> {
+        if let Ok(desired) = std::env::var("WGPU_ADAPTER_NAME") {
+            let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+            let compatible = adapters
+                .into_iter()
+                .filter(|a| a.is_surface_supported(surface))
+                .map(|a| (a.get_info().name, a));
+            return select_adapter_by_name(Some(&desired), compatible)?
+                .ok_or_else(|| "no compatible GPU adapter found for window surface".to_string());
+        }
+
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::from_env().unwrap_or_default(),
+            compatible_surface: Some(surface),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("no compatible GPU adapter found for window surface: {e}"))
+    }
+
+    fn request_gpu_device(
+        adapter: wgpu::Adapter,
+        health: Arc<Mutex<DeviceHealth>>,
+    ) -> Result<ActiveGpuDevice, String> {
+        let maybe_features = wgpu::Features::CLEAR_TEXTURE | wgpu::Features::PIPELINE_CACHE;
+        let required_features = adapter.features() & maybe_features;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("weft_gpu_device"),
+            required_features,
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("failed to request GPU device: {e}"))?;
+        Ok(ActiveGpuDevice {
+            adapter,
+            device,
+            queue,
+            health,
+        })
+    }
+
+    fn create_targets(
+        width: u32,
+        height: u32,
+        device: &wgpu::Device,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let target_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("weft_vello_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_formats: &[],
+        });
+        let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (target_texture, target_view)
+    }
+
+    fn configure_active_surface_with_format(
+        gpu: &ActiveGpuDevice,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> ActiveRenderSurface {
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::AutoVsync,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+        };
+        let (target_texture, target_view) = Self::create_targets(width, height, &gpu.device);
+        let blitter = wgpu::util::TextureBlitter::new(&gpu.device, format);
+        surface.configure(&gpu.device, &config);
+        ActiveRenderSurface {
+            surface,
+            config,
+            target_texture,
+            target_view,
+            blitter,
+        }
+    }
+
+    fn configure_active_surface_classified(
+        gpu: &ActiveGpuDevice,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<SurfaceRecreationOutcome<ActiveRenderSurface>, String> {
+        struct WgpuSurfaceRecreationBackend<'a> {
+            gpu: &'a ActiveGpuDevice,
+            surface: Option<wgpu::Surface<'static>>,
+            width: u32,
+            height: u32,
+        }
+
+        impl SurfaceRecreationBackend for WgpuSurfaceRecreationBackend<'_> {
+            type Format = wgpu::TextureFormat;
+            type Surface = ActiveRenderSurface;
+
+            fn preferred_formats(&self) -> &[Self::Format] {
+                &[
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureFormat::Bgra8Unorm,
+                ]
+            }
+
+            fn query_available_formats(&self) -> Vec<Self::Format> {
+                self.surface
+                    .as_ref()
+                    .expect("raw surface present during capability query")
+                    .get_capabilities(&self.gpu.adapter)
+                    .formats
+            }
+
+            fn read_health(&self) -> Result<(Option<String>, Option<String>), String> {
+                read_device_health_snapshot(&self.gpu.health)
+            }
+
+            fn configure_with_format(&mut self, format: Self::Format) -> Self::Surface {
+                let raw = self
+                    .surface
+                    .take()
+                    .expect("raw surface present during configure");
+                GpuWindowRenderer::configure_active_surface_with_format(
+                    self.gpu,
+                    raw,
+                    self.width,
+                    self.height,
+                    format,
+                )
+            }
+        }
+
+        let mut backend = WgpuSurfaceRecreationBackend {
+            gpu,
+            surface: Some(surface),
+            width,
+            height,
+        };
+        drive_surface_recreation_configure(&mut backend)
+    }
+
+    fn configure_active_surface(
+        gpu: &ActiveGpuDevice,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> Result<ActiveRenderSurface, String> {
+        match Self::configure_active_surface_classified(gpu, surface, width, height)? {
+            SurfaceRecreationOutcome::Configured(active) => Ok(active),
+            SurfaceRecreationOutcome::RecreateDeviceAndSurface => {
+                let (lost, uncaptured) = read_device_health_snapshot(&gpu.health)?;
+                check_init_device_health(lost.as_deref(), uncaptured.as_deref())?;
+                Err("GPU device lost while configuring window surface".to_string())
+            }
+        }
+    }
+
+    /// Acquire a fresh device + Vello renderer and pre-validate surface dimensions against
+    /// `device.limits().max_texture_dimension_2d` BEFORE allocating target textures or
+    /// configuring the swapchain. Error and device-lost handlers are attached immediately after
+    /// `request_device` so Vello compute-pipeline compilation cannot hit wgpu's default panic
+    /// handler, and health is re-checked once initialization completes.
+    fn init_device_and_surface(
+        instance: &wgpu::Instance,
+        window: &Arc<Window>,
+        width: u32,
+        height: u32,
+        device_health: &Mutex<DeviceHealth>,
+        wakeup: &DeviceWakeupCallback,
+    ) -> Result<(ActiveGpuDevice, Renderer, u32, Option<ActiveRenderSurface>), String> {
+        let raw_surface = instance
+            .create_surface(Arc::clone(window))
+            .map_err(|e| format!("failed to create raw wgpu surface: {e}"))?;
+        Self::build_device_for_surface(instance, raw_surface, width, height, device_health, wakeup)
+    }
+
+    fn build_device_for_surface(
+        instance: &wgpu::Instance,
+        raw: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+        active_health: &Mutex<DeviceHealth>,
+        wakeup: &DeviceWakeupCallback,
+    ) -> Result<(ActiveGpuDevice, Renderer, u32, Option<ActiveRenderSurface>), String> {
+        build_with_device_health(active_health, wakeup, |health, callbacks| {
+            let adapter = Self::select_compatible_adapter(instance, &raw)?;
+            let gpu = Self::request_gpu_device(adapter, health)?;
+            Self::attach_device_handlers(&gpu.device, callbacks);
+            let renderer = Self::create_vello_renderer(&gpu.device)?;
+            let max_dim = gpu.device.limits().max_texture_dimension_2d;
+            let created = create_surface_prevalidated(
+                width,
+                height,
+                || Ok(((), max_dim)),
+                |&(), w, h| Self::configure_active_surface(&gpu, raw, w, h),
+            )?;
+            Ok((
+                gpu,
+                renderer,
+                max_dim,
+                created.map(|((), _, surface)| surface),
+            ))
+        })
+    }
+
+    fn attach_device_handlers(device: &wgpu::Device, callbacks: DeviceCallbackRegistration) {
+        let errors = callbacks.clone();
+        device.on_uncaptured_error(Arc::new(move |err: wgpu::Error| {
+            errors.record(|h, generation| h.record_uncaptured_error(generation, err.to_string()));
+        }));
+
+        device.set_device_lost_callback(move |reason, msg| {
+            callbacks.record(|h, generation| {
+                h.record_device_lost(generation, format!("{reason:?}: {msg}"))
+            });
+        });
+    }
+
+    fn create_vello_renderer(device: &wgpu::Device) -> Result<Renderer, String> {
+        Renderer::new(
+            device,
+            RendererOptions {
+                use_cpu: false,
+                antialiasing_support: AaSupport::area_only(),
+                num_init_threads: NonZeroUsize::new(1),
+                pipeline_cache: None,
+            },
+        )
+        .map_err(|e| format!("failed to create vello renderer: {e}"))
+    }
+
+    fn check_health_snapshot(&self) -> Result<(Option<String>, Option<String>), String> {
+        read_device_health_snapshot(&self.gpu.health)
+    }
+
+    /// Check asynchronous GPU device health independent of frame evaluation or zero window size.
+    /// Returns `Err` on permanent uncaptured error or poisoned health lock, `Ok(true)` if device
+    /// loss requires recovery, or `Ok(false)` when healthy.
+    pub fn poll_device_health(&mut self) -> Result<bool, String> {
+        let (device_lost, uncaptured) = self.check_health_snapshot()?;
+        if let Some(err) = uncaptured {
+            return Err(format!("GPU uncaptured error: {err}"));
+        }
+        if device_lost.is_some() {
+            self.recreate_device_and_surface()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<FrameStatus, String> {
+        let (device_lost, uncaptured) = self.check_health_snapshot()?;
+        match plan_surface_recovery(
+            width,
+            height,
+            self.max_texture_dim,
+            self.surface.is_some(),
+            device_lost.as_deref(),
+            uncaptured.as_deref(),
+        ) {
+            SurfaceRecoveryPlan::SkipFrame => Ok(FrameStatus::Skipped),
+            SurfaceRecoveryPlan::Fatal(msg) => Err(msg),
+            SurfaceRecoveryPlan::RecreateDeviceAndSurface => {
+                self.recreate_device_and_surface()?;
+                Ok(FrameStatus::NeedsRedraw)
+            }
+            SurfaceRecoveryPlan::RecreateSurface => {
+                self.recreate_surface()?;
+                Ok(FrameStatus::NeedsRedraw)
+            }
+            SurfaceRecoveryPlan::Proceed => {
+                let outcome = {
+                    let surface = self.surface.as_mut().expect("surface checked above");
+                    let mut backend = WgpuSurfaceReconfigureBackend {
+                        gpu: &self.gpu,
+                        surface,
+                    };
+                    drive_surface_reconfigure(
+                        &mut backend,
+                        width,
+                        height,
+                        self.max_texture_dim,
+                        false,
+                        false,
+                    )?
+                };
+                match outcome {
+                    ReconfigureStepOutcome::Skipped => Ok(FrameStatus::Skipped),
+                    ReconfigureStepOutcome::NeedsRedraw => Ok(FrameStatus::NeedsRedraw),
+                    ReconfigureStepOutcome::RecreateDeviceAndSurface => {
+                        self.recreate_device_and_surface()?;
+                        Ok(FrameStatus::NeedsRedraw)
+                    }
+                    ReconfigureStepOutcome::Acquired(_) => Ok(FrameStatus::NeedsRedraw),
+                }
+            }
+        }
+    }
+
+    fn recreate_surface(&mut self) -> Result<(), String> {
+        // DXGI allows just one flip-model swapchain per HWND.
+        self.surface = None;
+        let raw = run_with_suppressed_panic_hook("failed to create raw wgpu surface", || {
+            self.display_instance
+                .instance()
+                .create_surface(Arc::clone(&self.window))
+        })?;
+        recover_lost_surface(self, raw)
+    }
+
+    fn recreate_device_and_surface(&mut self) -> Result<(), String> {
+        // Drop old swapchain before creating a fresh wgpu Instance & device with the same window display.
+        self.surface = None;
+        let size = self.window.inner_size();
+        let (gpu, renderer, max_dim, new_surface) =
+            run_with_suppressed_panic_hook("GPU device recreation failed", || {
+                self.display_instance.rebuild_with_factory(
+                    |src| Ok(Self::create_wgpu_instance(&src)),
+                    |instance| {
+                        Self::init_device_and_surface(
+                            instance,
+                            &self.window,
+                            size.width,
+                            size.height,
+                            &self.gpu.health,
+                            &self.wakeup,
+                        )
+                    },
+                )
+            })?;
+
+        self.gpu = gpu;
+        self.renderer = renderer;
+        self.max_texture_dim = max_dim;
+        self.surface = new_surface;
+        Ok(())
+    }
+
+    pub fn render_frame(
+        &mut self,
+        display_list: &DisplayList,
+        text_engine: &mut TextEngine,
+        background: Color,
+        scale_factor: f64,
+    ) -> Result<FrameStatus, String> {
+        let size = self.window.inner_size();
+        let (device_lost, uncaptured) = self.check_health_snapshot()?;
+        match plan_surface_recovery(
+            size.width,
+            size.height,
+            self.max_texture_dim,
+            self.surface.is_some(),
+            device_lost.as_deref(),
+            uncaptured.as_deref(),
+        ) {
+            SurfaceRecoveryPlan::SkipFrame => return Ok(FrameStatus::Skipped),
+            SurfaceRecoveryPlan::Fatal(msg) => return Err(msg),
+            SurfaceRecoveryPlan::RecreateDeviceAndSurface => {
+                self.recreate_device_and_surface()?;
+                return Ok(FrameStatus::NeedsRedraw);
+            }
+            SurfaceRecoveryPlan::RecreateSurface => {
+                self.recreate_surface()?;
+                return Ok(FrameStatus::NeedsRedraw);
+            }
+            SurfaceRecoveryPlan::Proceed => {}
+        }
+
+        // Unified capability-aware implicit resize + post-configure health check + acquire.
+        let acquire_result = {
+            let surface = self.surface.as_mut().expect("surface checked above");
+            let mut backend = WgpuSurfaceReconfigureBackend {
+                gpu: &self.gpu,
+                surface,
+            };
+            drive_surface_reconfigure(
+                &mut backend,
+                size.width,
+                size.height,
+                self.max_texture_dim,
+                false,
+                true,
+            )?
+        };
+        let acquire_result = match acquire_result {
+            ReconfigureStepOutcome::Acquired(tex) => tex,
+            ReconfigureStepOutcome::Skipped => return Ok(FrameStatus::Skipped),
+            ReconfigureStepOutcome::NeedsRedraw => return Ok(FrameStatus::NeedsRedraw),
+            ReconfigureStepOutcome::RecreateDeviceAndSurface => {
+                self.recreate_device_and_surface()?;
+                return Ok(FrameStatus::NeedsRedraw);
+            }
+        };
+
+        let surface_texture = match acquire_result {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                // `CurrentSurfaceTexture::Outdated` carries no live `SurfaceTexture`; run the
+                // exact same unified capability-renegotiation path with `force_reconfigure = true`.
+                let latest = self.window.inner_size();
+                let outcome = {
+                    let surface = self.surface.as_mut().expect("surface checked above");
+                    let mut backend = WgpuSurfaceReconfigureBackend {
+                        gpu: &self.gpu,
+                        surface,
+                    };
+                    drive_surface_reconfigure(
+                        &mut backend,
+                        latest.width,
+                        latest.height,
+                        self.max_texture_dim,
+                        true,
+                        false,
+                    )?
+                };
+                match outcome {
+                    ReconfigureStepOutcome::Skipped => return Ok(FrameStatus::Skipped),
+                    ReconfigureStepOutcome::RecreateDeviceAndSurface => {
+                        self.recreate_device_and_surface()?;
+                        return Ok(FrameStatus::NeedsRedraw);
+                    }
+                    ReconfigureStepOutcome::NeedsRedraw | ReconfigureStepOutcome::Acquired(_) => {
+                        return Ok(FrameStatus::NeedsRedraw);
+                    }
+                }
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                let (lost_now, uncaptured_now) = self.check_health_snapshot()?;
+                if let Some(err) = uncaptured_now {
+                    return Err(format!(
+                        "GPU uncaptured error before surface recovery: {err}"
+                    ));
+                }
+                if lost_now.is_some() {
+                    self.recreate_device_and_surface()?;
+                } else {
+                    self.recreate_surface()?;
+                }
+                let (_, uncaptured_after_recreate) = self.check_health_snapshot()?;
+                if let Some(err) = uncaptured_after_recreate {
+                    return Err(format!(
+                        "GPU uncaptured error during surface recovery: {err}"
+                    ));
+                }
+                return Ok(FrameStatus::NeedsRedraw);
+            }
+            wgpu::CurrentSurfaceTexture::Timeout => {
+                return Ok(FrameStatus::NeedsRedraw);
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(FrameStatus::Occluded);
+            }
+            other => {
+                let desc = format!("{other:?}");
+                let (lost_now, uncaptured_now) = self.check_health_snapshot()?;
+                match classify_surface_acquire_fallback(
+                    &desc,
+                    lost_now.as_deref(),
+                    uncaptured_now.as_deref(),
+                ) {
+                    SurfaceRecoveryPlan::RecreateDeviceAndSurface => {
+                        self.recreate_device_and_surface()?;
+                        return Ok(FrameStatus::NeedsRedraw);
+                    }
+                    SurfaceRecoveryPlan::Fatal(msg) => return Err(msg),
+                    _ => return Err(format!("surface acquire failed: {desc}")),
+                }
+            }
+        };
+
+        self.scene.reset();
+        let scale = Affine::scale(scale_factor);
+
+        for cmd in display_list.commands() {
+            match cmd {
+                PaintCommand::FillRoundedRect {
+                    rect,
+                    radius,
+                    color,
+                } => {
+                    let shape = RoundedRect::new(
+                        f64::from(rect.x),
+                        f64::from(rect.y),
+                        f64::from(rect.x + rect.width),
+                        f64::from(rect.y + rect.height),
+                        f64::from(*radius),
+                    );
+                    self.scene
+                        .fill(Fill::NonZero, scale, color.to_peniko(), None, &shape);
+                }
+                PaintCommand::StrokeRoundedRect {
+                    rect,
+                    radius,
+                    stroke_width,
+                    color,
+                } => {
+                    let shape = RoundedRect::new(
+                        f64::from(rect.x),
+                        f64::from(rect.y),
+                        f64::from(rect.x + rect.width),
+                        f64::from(rect.y + rect.height),
+                        f64::from(*radius),
+                    );
+                    self.scene.stroke(
+                        &Stroke::new(f64::from(*stroke_width)),
+                        scale,
+                        color.to_peniko(),
+                        None,
+                        &shape,
+                    );
+                }
+                PaintCommand::DrawText {
+                    rect,
+                    text,
+                    font_size,
+                    weight,
+                    color,
+                    align,
+                } => {
+                    text_engine.encode_text(
+                        &mut self.scene,
+                        *rect,
+                        text,
+                        *font_size,
+                        *weight,
+                        *color,
+                        *align,
+                        scale_factor,
+                    );
+                }
+            }
+        }
+
+        let surface = self.surface.as_ref().expect("surface present");
+        let width = surface.config.width;
+        let height = surface.config.height;
+
+        self.renderer
+            .render_to_texture(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &self.scene,
+                &surface.target_view,
+                &RenderParams {
+                    base_color: background.to_peniko(),
+                    width,
+                    height,
+                    antialiasing_method: AaConfig::Area,
+                },
+            )
+            .map_err(|e| format!("vello render_to_texture failed: {e}"))?;
+
+        let frame_view = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("weft_surface_blit"),
+            });
+        surface.blitter.copy(
+            &self.gpu.device,
+            &mut encoder,
+            &surface.target_view,
+            &frame_view,
+        );
+        self.gpu.queue.submit([encoder.finish()]);
+        self.window.pre_present_notify();
+        self.gpu.queue.present(surface_texture);
+
+        let (lost_after, uncaptured_after) = self.check_health_snapshot()?;
+        classify_post_present_health(lost_after.as_deref(), uncaptured_after.as_deref())
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl LostSurfaceBackend for GpuWindowRenderer {
+    type RawSurface = wgpu::Surface<'static>;
+
+    fn probe_support(&self, raw: &Self::RawSurface) -> bool {
+        self.gpu.adapter.is_surface_supported(raw)
+    }
+
+    fn active_health(&self) -> Result<(Option<String>, Option<String>), String> {
+        self.check_health_snapshot()
+    }
+
+    fn configure_current(
+        &mut self,
+        raw: Self::RawSurface,
+    ) -> Result<SurfaceRecreationOutcome<()>, String> {
+        let size = self.window.inner_size();
+        let created = create_surface_prevalidated(
+            size.width,
+            size.height,
+            || Ok(((), self.max_texture_dim)),
+            |&(), w, h| Self::configure_active_surface_classified(&self.gpu, raw, w, h),
+        )?;
+        self.surface = match created {
+            None => None,
+            Some(((), _, SurfaceRecreationOutcome::Configured(surface))) => Some(surface),
+            Some(((), _, SurfaceRecreationOutcome::RecreateDeviceAndSurface)) => {
+                return Ok(SurfaceRecreationOutcome::RecreateDeviceAndSurface);
+            }
+        };
+        Ok(SurfaceRecreationOutcome::Configured(()))
+    }
+
+    fn switch_adapter(&mut self, raw: Self::RawSurface) -> Result<(), String> {
+        let size = self.window.inner_size();
+        let state = run_with_suppressed_panic_hook("GPU device switch failed", || {
+            Self::build_device_for_surface(
+                self.display_instance.instance(),
+                raw,
+                size.width,
+                size.height,
+                &self.gpu.health,
+                &self.wakeup,
+            )
+        })?;
+        (self.gpu, self.renderer, self.max_texture_dim, self.surface) = state;
+        Ok(())
+    }
+
+    fn rebuild_device_and_surface(&mut self) -> Result<(), String> {
+        self.recreate_device_and_surface()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn records_and_clears_display_list_commands() {
+        let mut dl = DisplayList::new();
+        dl.push(PaintCommand::FillRoundedRect {
+            rect: Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 40.0,
+            },
+            radius: 8.0,
+            color: Color::from_rgb8(14, 165, 233),
+        });
+        dl.push(PaintCommand::DrawText {
+            rect: Rect {
+                x: 10.0,
+                y: 20.0,
+                width: 100.0,
+                height: 40.0,
+            },
+            text: Arc::from("Weft"),
+            font_size: 16.0,
+            weight: FontWeight::Bold,
+            color: Color::WHITE,
+            align: TextAlign::Center,
+        });
+
+        assert_eq!(dl.commands().len(), 2);
+        dl.clear();
+        assert!(dl.commands().is_empty());
+    }
+
+    #[test]
+    fn converts_rgb8_colors_accurately() {
+        let c = Color::from_rgb8(255, 0, 128);
+        assert_eq!(c.r, 1.0);
+        assert_eq!(c.g, 0.0);
+        assert!((c.b - 128.0 / 255.0).abs() < 1e-6);
+        assert_eq!(c.a, 1.0);
+    }
+
+    #[test]
+    fn synthetic_embolden_covers_regular_fallback_real_bold_and_variable_wght() {
+        let s16 = synthetic_embolden_strength(true, false, 16.0);
+        let s32 = synthetic_embolden_strength(true, false, 32.0);
+        assert!(s16 > 0.0);
+        assert!((s32 - s16 * 2.0).abs() < 1e-9);
+
+        assert_eq!(synthetic_embolden_strength(false, false, 16.0), 0.0);
+        assert_eq!(synthetic_embolden_strength(false, true, 16.0), 0.0);
+        assert_eq!(synthetic_embolden_strength(true, true, 16.0), 0.0);
+
+        #[cfg(feature = "gpu")]
+        {
+            let e_faux = compute_font_embolden(true, false, 18.0);
+            assert!(e_faux.amount.xx > 0.0 && e_faux.amount.yy == e_faux.amount.xx);
+            let e_real = compute_font_embolden(false, false, 18.0);
+            assert_eq!(e_real.amount, Diagonal2::new(0.0, 0.0));
+            let e_var = compute_font_embolden(true, true, 18.0);
+            assert_eq!(e_var.amount, Diagonal2::new(0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn prevalidated_surface_creation_never_allocates_or_configures_when_zero_or_over_limit() {
+        for (w, h, limit, expect_ok, expect_allocs) in [
+            (0, 600, 8192, true, 0),
+            (800, 0, 8192, true, 0),
+            (8192, 8192, 8192, true, 1),
+            (8193, 600, 8192, false, 0),
+            (600, 4097, 4096, false, 0),
+        ] {
+            let alloc_calls = Cell::new(0usize);
+            let res = create_surface_prevalidated(
+                w,
+                h,
+                || Ok(("dev", limit)),
+                |_, alloc_w, alloc_h| {
+                    alloc_calls.set(alloc_calls.get() + 1);
+                    Ok((alloc_w, alloc_h))
+                },
+            );
+            assert_eq!(res.is_ok(), expect_ok, "case {w}x{h} limit={limit}");
+            assert_eq!(
+                alloc_calls.get(),
+                expect_allocs,
+                "alloc calls for {w}x{h} limit={limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_health_ignores_stale_generation_notifications_and_withholds_commit_on_loss() {
+        // Same-device surface recreation keeps generation 1 and never clears active state
+        let mut health_same = DeviceHealth::new(1);
+        assert_eq!(health_same.transition_on_device_selection(true), Ok(None));
+        // If an uncaptured error arrives after frame-start health check and surface is Lost,
+        // same-device recreation AND device-switch recreation must both surface Err without wiping it.
+        assert!(health_same.record_uncaptured_error(1, "mid-frame validation".to_string()));
+        assert!(health_same.transition_on_device_selection(true).is_err());
+        assert!(health_same.transition_on_device_selection(false).is_err());
+        assert_eq!(
+            health_same.snapshot().1.as_deref(),
+            Some("mid-frame validation")
+        );
+
+        // Genuine device switch with no fatal error advances generation; late gen-1 callbacks ignored.
+        let mut health = DeviceHealth::new(1);
+        assert!(health.record_device_lost(1, "Reset".to_string()));
+        assert_eq!(
+            classify_post_present_health(health.snapshot().0.as_deref(), None),
+            Ok(FrameStatus::NeedsRedraw)
+        );
+
+        let gen2 = health
+            .transition_on_device_selection(false)
+            .unwrap()
+            .expect("device switch advances generation");
+        assert_eq!(gen2, 2);
+        // Late notification from discarded generation 1 must be ignored
+        assert!(!health.record_device_lost(1, "late lost".to_string()));
+        assert!(!health.record_uncaptured_error(1, "late err".to_string()));
+        assert_eq!(health.snapshot(), (None, None));
+        assert_eq!(
+            classify_post_present_health(None, None),
+            Ok(FrameStatus::Rendered)
+        );
+
+        // Permanent error on active generation 2 fails post-present
+        assert!(health.record_uncaptured_error(gen2, "validation".to_string()));
+        let (lost, err) = health.snapshot();
+        assert!(classify_post_present_health(lost.as_deref(), err.as_deref()).is_err());
+    }
+
+    #[test]
+    fn surface_recovery_handles_zero_limits_loss_and_occlusion() {
+        const MAX_DIM: u32 = 8192;
+
+        assert_eq!(
+            plan_surface_recovery(0, 600, MAX_DIM, true, None, None),
+            SurfaceRecoveryPlan::SkipFrame
+        );
+        assert_eq!(
+            plan_surface_recovery(800, 0, MAX_DIM, true, None, None),
+            SurfaceRecoveryPlan::SkipFrame
+        );
+        assert_eq!(
+            plan_surface_recovery(MAX_DIM, MAX_DIM, MAX_DIM, true, None, None),
+            SurfaceRecoveryPlan::Proceed
+        );
+        assert!(matches!(
+            plan_surface_recovery(MAX_DIM + 1, 600, MAX_DIM, true, None, None),
+            SurfaceRecoveryPlan::Fatal(_)
+        ));
+        assert!(matches!(
+            plan_surface_recovery(800, MAX_DIM + 1, MAX_DIM, true, None, None),
+            SurfaceRecoveryPlan::Fatal(_)
+        ));
+        assert_eq!(
+            plan_surface_recovery(800, 600, MAX_DIM, false, None, None),
+            SurfaceRecoveryPlan::RecreateSurface
+        );
+        assert_eq!(
+            plan_surface_recovery(800, 600, MAX_DIM, true, Some("Unknown: reset"), None),
+            SurfaceRecoveryPlan::RecreateDeviceAndSurface
+        );
+        assert!(matches!(
+            plan_surface_recovery(800, 600, MAX_DIM, true, None, Some("validation failed")),
+            SurfaceRecoveryPlan::Fatal(_)
+        ));
+
+        assert!(!should_redraw_after_occlusion(false, true));
+        assert!(!should_redraw_after_occlusion(false, false));
+        assert!(should_redraw_after_occlusion(true, false));
+    }
+
+    #[test]
+    fn single_pass_adapter_selection_returns_matched_item_or_clean_error() {
+        let make = || {
+            vec![
+                ("Intel UHD Graphics".to_string(), 10u32),
+                ("NVIDIA GeForce RTX 4090".to_string(), 20u32),
+            ]
+        };
+
+        assert_eq!(select_adapter_by_name(None, make()), Ok(None));
+        assert_eq!(select_adapter_by_name(Some("rtx"), make()), Ok(Some(20)));
+        assert_eq!(select_adapter_by_name(Some("INTEL"), make()), Ok(Some(10)));
+
+        let err = select_adapter_by_name(Some("NonExistentGPU"), make()).unwrap_err();
+        assert!(err.contains("WGPU_ADAPTER_NAME"), "{err}");
+        assert!(err.contains("NonExistentGPU"), "{err}");
+        assert!(select_adapter_by_name::<u32>(Some("any"), Vec::new()).is_err());
+    }
+
+    #[test]
+    fn acquire_fallback_recovers_on_device_lost_and_init_health_catches_errors() {
+        // wgpu 30 can return CurrentSurfaceTexture::Validation alongside a device_lost callback.
+        assert_eq!(
+            classify_surface_acquire_fallback("Validation", Some("Unknown: reset"), None),
+            SurfaceRecoveryPlan::RecreateDeviceAndSurface
+        );
+        // Any recorded uncaptured error remains fatal even if device_lost also fired.
+        assert!(matches!(
+            classify_surface_acquire_fallback(
+                "Validation",
+                Some("Unknown: reset"),
+                Some("pipeline validation failed")
+            ),
+            SurfaceRecoveryPlan::Fatal(msg) if msg.contains("uncaptured error")
+        ));
+        // Healthy device with Validation acquire failure stays fatal.
+        assert!(matches!(
+            classify_surface_acquire_fallback("Validation", None, None),
+            SurfaceRecoveryPlan::Fatal(msg) if msg.contains("Validation")
+        ));
+
+        // Post-init health verification
+        assert_eq!(check_init_device_health(None, None), Ok(()));
+        assert!(check_init_device_health(Some("reset"), None)
+            .unwrap_err()
+            .contains("device lost"));
+        assert!(check_init_device_health(None, Some("shader compile"))
+            .unwrap_err()
+            .contains("uncaptured error"));
+    }
+
+    #[test]
+    fn reconfigure_device_loss_skips_acquire_and_poisoned_health_lock_fails() {
+        // Call-sequence regression: device lost during surface reconfigure MUST return
+        // NeedsRedraw BEFORE get_current_texture() is called (preventing secondary NotConfigured).
+        let health = std::sync::Mutex::new(DeviceHealth::new(1));
+        let acquire_calls = Cell::new(0usize);
+        let mut mock_surface = ();
+        let res = reconfigure_then_acquire(
+            &mut mock_surface,
+            true,
+            |_| {
+                health
+                    .lock()
+                    .unwrap()
+                    .record_device_lost(1, "Reset during configure".to_string());
+            },
+            || read_device_health_snapshot(&health),
+            |_| {
+                acquire_calls.set(acquire_calls.get() + 1);
+                "acquired_texture"
+            },
+        );
+        assert_eq!(res, Ok(Err(FrameStatus::NeedsRedraw)));
+        assert_eq!(
+            acquire_calls.get(),
+            0,
+            "acquire must not run after configure lost device"
+        );
+
+        // Healthy reconfigure proceeds to acquire.
+        let healthy = std::sync::Mutex::new(DeviceHealth::new(1));
+        let ok_res = reconfigure_then_acquire(
+            &mut mock_surface,
+            true,
+            |_| {},
+            || read_device_health_snapshot(&healthy),
+            |_| {
+                acquire_calls.set(acquire_calls.get() + 1);
+                "acquired_texture"
+            },
+        );
+        assert_eq!(ok_res, Ok(Ok("acquired_texture")));
+        assert_eq!(acquire_calls.get(), 1);
+
+        // Poisoned health Mutex must return Err instead of silently reporting healthy.
+        let poisoned = std::sync::Mutex::new(DeviceHealth::new(1));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = poisoned.lock().unwrap();
+            panic!("poison lock");
+        }));
+        let err = read_device_health_snapshot(&poisoned).unwrap_err();
+        assert!(err.contains("poisoned"), "{err}");
+    }
+
+    #[test]
+    fn outdated_reconfigure_rebuilds_blitter_when_format_changes_at_same_size() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum MockFormat {
+            Rgba8,
+            Bgra8,
+            Rgb10a2,
+        }
+        let preferred = [MockFormat::Rgba8, MockFormat::Bgra8];
+
+        // Same dimensions (800x600), old format Bgra8 dropped, Rgba8 available ->
+        // keep targets, switch format and rebuild blitter.
+        let changed = plan_outdated_surface_reconfigure(
+            800,
+            600,
+            800,
+            600,
+            MockFormat::Bgra8,
+            &[MockFormat::Rgb10a2, MockFormat::Rgba8],
+            &preferred,
+        )
+        .unwrap();
+        assert_eq!(
+            changed,
+            OutdatedReconfigurePlan {
+                target_format: MockFormat::Rgba8,
+                rebuild_targets: false,
+                rebuild_blitter: true,
+            }
+        );
+
+        // Same dimensions and current format still supported -> no target or blitter rebuild.
+        let unchanged = plan_outdated_surface_reconfigure(
+            800,
+            600,
+            800,
+            600,
+            MockFormat::Bgra8,
+            &[MockFormat::Rgba8, MockFormat::Bgra8],
+            &preferred,
+        )
+        .unwrap();
+        assert_eq!(
+            unchanged,
+            OutdatedReconfigurePlan {
+                target_format: MockFormat::Bgra8,
+                rebuild_targets: false,
+                rebuild_blitter: false,
+            }
+        );
+
+        // No supported format available -> clean Err.
+        let err = plan_outdated_surface_reconfigure(
+            800,
+            600,
+            800,
+            600,
+            MockFormat::Bgra8,
+            &[MockFormat::Rgb10a2],
+            &preferred,
+        )
+        .unwrap_err();
+        assert!(err.contains("Rgba8Unorm"), "{err}");
+    }
+
+    #[test]
+    fn resize_and_implicit_resize_renegotiate_format_before_configure() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Fmt {
+            A,
+            B,
+            Unsupported,
+        }
+        struct RecordingBackend {
+            size: (u32, u32),
+            format: Fmt,
+            blitter_format: Fmt,
+            available: Vec<Fmt>,
+            health: Mutex<DeviceHealth>,
+            lose_on_configure: bool,
+            events: std::cell::RefCell<Vec<&'static str>>,
+            configured_formats: Vec<Fmt>,
+            reconfig_calls: usize,
+            acquire_calls: Cell<usize>,
+        }
+        impl RecordingBackend {
+            fn new(format: Fmt, available: Vec<Fmt>) -> Self {
+                Self {
+                    size: (800, 600),
+                    format,
+                    blitter_format: format,
+                    available,
+                    health: Mutex::new(DeviceHealth::new(1)),
+                    lose_on_configure: false,
+                    events: std::cell::RefCell::new(Vec::new()),
+                    configured_formats: Vec::new(),
+                    reconfig_calls: 0,
+                    acquire_calls: Cell::new(0),
+                }
+            }
+        }
+        impl ReconfigureBackend for RecordingBackend {
+            type Format = Fmt;
+            type Acquired = &'static str;
+
+            fn current_size(&self) -> (u32, u32) {
+                self.size
+            }
+            fn current_format(&self) -> Self::Format {
+                self.format
+            }
+            fn preferred_formats(&self) -> &[Self::Format] {
+                &[Fmt::A, Fmt::B]
+            }
+            fn query_available_formats(&self) -> Vec<Self::Format> {
+                self.events.borrow_mut().push("query_caps");
+                self.available.clone()
+            }
+            fn read_health(&self) -> Result<(Option<String>, Option<String>), String> {
+                self.events.borrow_mut().push("read_health");
+                read_device_health_snapshot(&self.health)
+            }
+            fn apply_reconfigure(
+                &mut self,
+                width: u32,
+                height: u32,
+                plan: OutdatedReconfigurePlan<Self::Format>,
+            ) {
+                self.reconfig_calls += 1;
+                if plan.rebuild_targets {
+                    self.size = (width, height);
+                }
+                if plan.rebuild_blitter {
+                    self.format = plan.target_format;
+                    self.blitter_format = plan.target_format;
+                }
+                self.configured_formats.push(self.format);
+                self.events.borrow_mut().push("configure");
+                if self.lose_on_configure {
+                    self.health
+                        .lock()
+                        .unwrap()
+                        .record_device_lost(1, "Reset during configure".to_string());
+                }
+            }
+            fn acquire_texture(&self) -> Self::Acquired {
+                self.acquire_calls.set(self.acquire_calls.get() + 1);
+                self.events.borrow_mut().push("acquire");
+                "frame"
+            }
+        }
+
+        // 1. Explicit resize (acquire_after = false) when format A dropped and only B available:
+        //    must configure ONLY with B and update blitter to B.
+        let mut b_resize = RecordingBackend::new(Fmt::A, vec![Fmt::B]);
+        assert_eq!(
+            drive_surface_reconfigure(&mut b_resize, 900, 700, 8192, false, false),
+            Ok(ReconfigureStepOutcome::NeedsRedraw)
+        );
+        assert_eq!(b_resize.configured_formats, vec![Fmt::B]);
+        assert_eq!(b_resize.blitter_format, Fmt::B);
+        assert_eq!(b_resize.reconfig_calls, 1);
+        assert_eq!(b_resize.acquire_calls.get(), 0);
+
+        // 2. Implicit resize in render_frame (acquire_after = true): renegotiates A -> B,
+        //    updates blitter to B, checks health AFTER configure and BEFORE acquire.
+        let mut b_implicit = RecordingBackend::new(Fmt::A, vec![Fmt::B]);
+        assert_eq!(
+            drive_surface_reconfigure(&mut b_implicit, 900, 700, 8192, false, true),
+            Ok(ReconfigureStepOutcome::Acquired("frame"))
+        );
+        assert_eq!(b_implicit.configured_formats, vec![Fmt::B]);
+        assert_eq!(b_implicit.blitter_format, Fmt::B);
+        assert_eq!(b_implicit.reconfig_calls, 1);
+        assert_eq!(b_implicit.acquire_calls.get(), 1);
+        assert_eq!(
+            *b_implicit.events.borrow(),
+            vec![
+                "read_health",
+                "query_caps",
+                "read_health",
+                "configure",
+                "read_health",
+                "acquire"
+            ]
+        );
+
+        // 3. Same-size Outdated (force_reconfigure = true): forces reconfigure and switches A -> B.
+        let mut b_outdated = RecordingBackend::new(Fmt::A, vec![Fmt::B]);
+        assert_eq!(
+            drive_surface_reconfigure(&mut b_outdated, 800, 600, 8192, true, false),
+            Ok(ReconfigureStepOutcome::NeedsRedraw)
+        );
+        assert_eq!(b_outdated.configured_formats, vec![Fmt::B]);
+        assert_eq!(b_outdated.reconfig_calls, 1);
+        assert_eq!(b_outdated.acquire_calls.get(), 0);
+
+        // 4. Same-size normal resize (force_reconfigure = false): skips redundant reconfigure.
+        let mut b_same = RecordingBackend::new(Fmt::A, vec![Fmt::B]);
+        assert_eq!(
+            drive_surface_reconfigure(&mut b_same, 800, 600, 8192, false, false),
+            Ok(ReconfigureStepOutcome::Skipped)
+        );
+        assert_eq!(b_same.reconfig_calls, 0);
+        assert_eq!(b_same.acquire_calls.get(), 0);
+
+        // 5. Device lost during configure: skips acquire and returns NeedsRedraw.
+        let mut b_lost = RecordingBackend::new(Fmt::A, vec![Fmt::B]);
+        b_lost.lose_on_configure = true;
+        assert_eq!(
+            drive_surface_reconfigure(&mut b_lost, 900, 700, 8192, false, true),
+            Ok(ReconfigureStepOutcome::NeedsRedraw)
+        );
+        assert_eq!(b_lost.reconfig_calls, 1);
+        assert_eq!(b_lost.acquire_calls.get(), 0);
+
+        // 6. Healthy device with no supported formats returns Err cleanly.
+        let mut b_none = RecordingBackend::new(Fmt::A, vec![Fmt::Unsupported]);
+        assert!(drive_surface_reconfigure(&mut b_none, 900, 700, 8192, false, true).is_err());
+        assert_eq!(b_none.reconfig_calls, 0);
+        assert_eq!(b_none.acquire_calls.get(), 0);
+    }
+
+    #[test]
+    fn initial_and_recreated_instances_keep_the_window_display() {
+        let seen_displays = std::cell::RefCell::new(Vec::<u64>::new());
+        let mut lifecycle = DisplayInstanceLifecycle::init(0xDEAD_BEEF_u64, |disp| {
+            seen_displays.borrow_mut().push(disp);
+            Ok(format!("inst_1_{disp:#x}"))
+        })
+        .unwrap();
+        assert_eq!(lifecycle.instance(), "inst_1_0xdeadbeef");
+
+        // Post-device-loss recreation must receive the exact same owning window display handle.
+        lifecycle
+            .recreate(|disp| {
+                seen_displays.borrow_mut().push(disp);
+                Ok(format!("inst_2_{disp:#x}"))
+            })
+            .unwrap();
+        assert_eq!(lifecycle.instance(), "inst_2_0xdeadbeef");
+        assert_eq!(*seen_displays.borrow(), vec![0xDEAD_BEEF, 0xDEAD_BEEF]);
+    }
+
+    #[test]
+    fn poisoned_device_callback_wakes_idle_loop_and_exits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Healthy lock: stale generation callback does NOT wake the event loop.
+        let healthy = Mutex::new(DeviceHealth::new(2));
+        let wakes_healthy = Arc::new(AtomicUsize::new(0));
+        let wh = Arc::clone(&wakes_healthy);
+        let wake_h: DeviceWakeupCallback = Arc::new(move || {
+            wh.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            dispatch_device_health_callback(&healthy, &wake_h, |h| {
+                h.record_device_lost(1, "stale gen 1".to_string())
+            }),
+            DeviceCallbackOutcome::IgnoredStaleGeneration
+        );
+        assert_eq!(wakes_healthy.load(Ordering::SeqCst), 0);
+
+        // 2. Poisoned lock: BOTH device_lost and uncaptured_error callback paths MUST wake
+        //    an idle event loop so the next health poll observes fatal poisoned-lock Err.
+        let poisoned = Mutex::new(DeviceHealth::new(1));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = poisoned.lock().unwrap();
+            panic!("poison health mutex");
+        }));
+
+        let wakes_lost = Arc::new(AtomicUsize::new(0));
+        let wl = Arc::clone(&wakes_lost);
+        let wake_lost: DeviceWakeupCallback = Arc::new(move || {
+            wl.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            dispatch_device_health_callback(&poisoned, &wake_lost, |h| {
+                h.record_device_lost(1, "Reset".to_string())
+            }),
+            DeviceCallbackOutcome::PoisonedLock
+        );
+        assert_eq!(wakes_lost.load(Ordering::SeqCst), 1);
+        assert!(read_device_health_snapshot(&poisoned).is_err());
+
+        let wakes_err = Arc::new(AtomicUsize::new(0));
+        let we = Arc::clone(&wakes_err);
+        let wake_err: DeviceWakeupCallback = Arc::new(move || {
+            we.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            dispatch_device_health_callback(&poisoned, &wake_err, |h| {
+                h.record_uncaptured_error(1, "validation".to_string())
+            }),
+            DeviceCallbackOutcome::PoisonedLock
+        );
+        assert_eq!(wakes_err.load(Ordering::SeqCst), 1);
+        assert!(read_device_health_snapshot(&poisoned).is_err());
+    }
+
+    #[test]
+    fn surface_recreation_classifies_loss_during_capability_query() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum TestFmt {
+            Rgba8,
+            Bgra8,
+            Rgb10a2,
+        }
+
+        struct MockRecreateBackend {
+            available: Vec<TestFmt>,
+            lost: Option<String>,
+            uncaptured: Option<String>,
+            configure_calls: usize,
+        }
+
+        impl SurfaceRecreationBackend for MockRecreateBackend {
+            type Format = TestFmt;
+            type Surface = TestFmt;
+
+            fn preferred_formats(&self) -> &[Self::Format] {
+                &[TestFmt::Rgba8, TestFmt::Bgra8]
+            }
+
+            fn query_available_formats(&self) -> Vec<Self::Format> {
+                self.available.clone()
+            }
+
+            fn read_health(&self) -> Result<(Option<String>, Option<String>), String> {
+                Ok((self.lost.clone(), self.uncaptured.clone()))
+            }
+
+            fn configure_with_format(&mut self, format: Self::Format) -> Self::Surface {
+                self.configure_calls += 1;
+                format
+            }
+        }
+
+        // 1. Existing uncaptured error with empty capabilities preserves the original uncaptured error
+        //    and NEVER calls configure.
+        let mut uncaptured_backend = MockRecreateBackend {
+            available: vec![],
+            lost: Some("Reset".to_string()),
+            uncaptured: Some("shader validation error".to_string()),
+            configure_calls: 0,
+        };
+        let err = drive_surface_recreation_configure(&mut uncaptured_backend).unwrap_err();
+        assert!(err.contains("shader validation error"), "{err}");
+        assert_eq!(uncaptured_backend.configure_calls, 0);
+
+        // 2. Pure device loss during capability query escalates cleanly to full device/surface
+        //    rebuild instead of misreporting a format error, and NEVER calls configure.
+        let mut lost_backend = MockRecreateBackend {
+            available: vec![],
+            lost: Some("DeviceLost: driver reset".to_string()),
+            uncaptured: None,
+            configure_calls: 0,
+        };
+        assert_eq!(
+            drive_surface_recreation_configure(&mut lost_backend),
+            Ok(SurfaceRecreationOutcome::RecreateDeviceAndSurface)
+        );
+        assert_eq!(lost_backend.configure_calls, 0);
+
+        // 3. Healthy device with no compatible format returns format error and NEVER calls configure.
+        let mut unsupported_backend = MockRecreateBackend {
+            available: vec![TestFmt::Rgb10a2],
+            lost: None,
+            uncaptured: None,
+            configure_calls: 0,
+        };
+        let fmt_err = drive_surface_recreation_configure(&mut unsupported_backend).unwrap_err();
+        assert!(fmt_err.contains("Rgba8Unorm or Bgra8Unorm"), "{fmt_err}");
+        assert_eq!(unsupported_backend.configure_calls, 0);
+
+        // 4. Compatible format configures once with the chosen format.
+        let mut ok_backend = MockRecreateBackend {
+            available: vec![TestFmt::Rgb10a2, TestFmt::Bgra8],
+            lost: None,
+            uncaptured: None,
+            configure_calls: 0,
+        };
+        assert_eq!(
+            drive_surface_recreation_configure(&mut ok_backend),
+            Ok(SurfaceRecreationOutcome::Configured(TestFmt::Bgra8))
+        );
+        assert_eq!(ok_backend.configure_calls, 1);
+    }
+
+    #[test]
+    fn lost_surface_support_probe_prioritizes_device_health() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Query {
+            Support,
+            Formats,
+        }
+        struct Backend {
+            supported: bool,
+            fault: Option<Query>,
+            fatal: bool,
+            health: Mutex<DeviceHealth>,
+            probes: Cell<usize>,
+            queries: Cell<usize>,
+            switches: usize,
+            rebuilds: usize,
+            device: usize,
+            configures: [usize; 2],
+            acquires: [Cell<usize>; 2],
+        }
+        impl Backend {
+            fn inject(&self, at: Query) {
+                if self.fault == Some(at) {
+                    let mut h = self.health.lock().unwrap();
+                    h.record_device_lost(0, "device reset".into());
+                    if self.fatal {
+                        h.record_uncaptured_error(0, "original driver fault".into());
+                    }
+                }
+            }
+
+            fn replace_device(&mut self) {
+                self.device = 1;
+                self.health.get_mut().unwrap().advance_generation();
+            }
+        }
+        impl LostSurfaceBackend for Backend {
+            type RawSurface = ();
+            fn probe_support(&self, _: &()) -> bool {
+                self.probes.set(self.probes.get() + 1);
+                self.inject(Query::Support);
+                self.supported
+            }
+            fn active_health(&self) -> Result<(Option<String>, Option<String>), String> {
+                read_device_health_snapshot(&self.health)
+            }
+            fn configure_current(&mut self, _: ()) -> Result<SurfaceRecreationOutcome<()>, String> {
+                drive_surface_recreation_configure(self)
+            }
+            fn switch_adapter(&mut self, _: ()) -> Result<(), String> {
+                self.switches += 1;
+                self.replace_device();
+                Ok(())
+            }
+            fn rebuild_device_and_surface(&mut self) -> Result<(), String> {
+                self.rebuilds += 1;
+                self.replace_device();
+                Ok(())
+            }
+        }
+        impl SurfaceRecreationBackend for Backend {
+            type Format = u8;
+            type Surface = ();
+            fn preferred_formats(&self) -> &[u8] {
+                &[1]
+            }
+            fn query_available_formats(&self) -> Vec<u8> {
+                self.queries.set(self.queries.get() + 1);
+                self.inject(Query::Formats);
+                vec![1]
+            }
+            fn read_health(&self) -> Result<(Option<String>, Option<String>), String> {
+                self.active_health()
+            }
+            fn configure_with_format(&mut self, _: u8) {
+                self.configures[self.device] += 1;
+            }
+        }
+        impl ReconfigureBackend for Backend {
+            type Format = u8;
+            type Acquired = ();
+            fn current_size(&self) -> (u32, u32) {
+                (640, 480)
+            }
+            fn current_format(&self) -> u8 {
+                1
+            }
+            fn preferred_formats(&self) -> &[u8] {
+                &[1]
+            }
+            fn query_available_formats(&self) -> Vec<u8> {
+                SurfaceRecreationBackend::query_available_formats(self)
+            }
+            fn read_health(&self) -> Result<(Option<String>, Option<String>), String> {
+                self.active_health()
+            }
+            fn apply_reconfigure(&mut self, _: u32, _: u32, _: OutdatedReconfigurePlan<u8>) {
+                self.configures[self.device] += 1;
+            }
+            fn acquire_texture(&self) {
+                let n = &self.acquires[self.device];
+                n.set(n.get() + 1);
+            }
+        }
+        let backend = |supported, fault, fatal| Backend {
+            supported,
+            fault,
+            fatal,
+            health: Mutex::default(),
+            probes: Cell::new(0),
+            queries: Cell::new(0),
+            switches: 0,
+            rebuilds: 0,
+            device: 0,
+            configures: [0; 2],
+            acquires: Default::default(),
+        };
+        for (supported, fault) in [
+            (false, Some(Query::Support)),
+            (true, Some(Query::Support)),
+            (true, Some(Query::Formats)),
+            (false, None),
+            (true, None),
+        ] {
+            for fatal in [false, true] {
+                let mut b = backend(supported, fault, fatal);
+                let result = recover_lost_surface(&mut b, ());
+                assert_eq!(b.probes.get(), 1);
+                assert_eq!(
+                    b.queries.get(),
+                    usize::from(supported && fault != Some(Query::Support))
+                );
+                assert_eq!(b.switches, usize::from(!supported && fault.is_none()));
+                assert_eq!(b.rebuilds, usize::from(fault.is_some() && !fatal));
+                assert_eq!(b.configures[0], usize::from(supported && fault.is_none()));
+                if fatal && fault.is_some() {
+                    assert_eq!(result.unwrap_err(), "GPU uncaptured error while querying surface capabilities: original driver fault");
+                } else {
+                    result.unwrap();
+                    assert_eq!(
+                        drive_surface_reconfigure(&mut b, 640, 480, 8192, false, true),
+                        Ok(ReconfigureStepOutcome::Acquired(()))
+                    );
+                    assert_eq!(b.acquires[b.device].get(), 1);
+                }
+                assert_eq!(
+                    b.acquires[0].get(),
+                    usize::from(supported && fault.is_none())
+                );
+            }
+        }
+
+        // The explicit/implicit resize and Outdated paths query the same capabilities.
+        for fatal in [false, true] {
+            let mut b = backend(true, Some(Query::Formats), fatal);
+            let result = drive_surface_reconfigure(&mut b, 640, 480, 8192, true, true);
+            if fatal {
+                assert_eq!(result.unwrap_err(), "GPU uncaptured error while querying surface capabilities: original driver fault");
+            } else {
+                assert_eq!(result, Ok(ReconfigureStepOutcome::RecreateDeviceAndSurface));
+            }
+            assert_eq!(b.configures[0], 0);
+            assert_eq!(b.acquires[0].get(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_device_rebuild_keeps_active_health_generation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let display = Arc::new(());
+        let mut instances =
+            DisplayInstanceLifecycle::init(Arc::clone(&display), |_| Ok("old")).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake: DeviceWakeupCallback = {
+            let wakes = Arc::clone(&wakes);
+            Arc::new(move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let (old, old_callbacks) =
+            build_with_device_health(&Mutex::default(), &wake, |health, callbacks| {
+                Ok((health, callbacks))
+            })
+            .unwrap();
+        old_callbacks.record(|h, gen| h.record_device_lost(gen, "original loss".into()));
+
+        let mut failed_callbacks = None;
+        let result = instances.rebuild_with_factory(
+            |d| {
+                assert!(Arc::ptr_eq(&d, &display));
+                Ok("failed")
+            },
+            |_| {
+                build_with_device_health(&old, &wake, |_, callbacks| {
+                    callbacks.record(|h, gen| h.record_device_lost(gen, "candidate loss".into()));
+                    failed_callbacks = Some(callbacks);
+                    Err::<(), _>("renderer construction failed".into())
+                })
+            },
+        );
+        let failed = failed_callbacks.unwrap();
+        assert_eq!(result.unwrap_err(), "renderer construction failed");
+        assert_eq!(*instances.instance(), "old");
+        assert_eq!(
+            old.lock().unwrap().current_generation,
+            old_callbacks.generation
+        );
+        failed.record(|h, gen| h.record_uncaptured_error(gen, "late failed candidate".into()));
+        assert_eq!(
+            read_device_health_snapshot(&old),
+            Ok((Some("original loss".into()), None))
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // Even a nominally successful factory cannot install an unhealthy candidate.
+        let faulted = build_with_device_health(&old, &wake, |health, callbacks| {
+            callbacks
+                .record(|h, gen| h.record_uncaptured_error(gen, "candidate validation".into()));
+            Ok(health)
+        })
+        .unwrap_err();
+        assert_eq!(
+            faulted,
+            "GPU uncaptured error during initialization: candidate validation"
+        );
+        assert_eq!(
+            old.lock().unwrap().current_generation,
+            old_callbacks.generation
+        );
+
+        let (new, new_callbacks) = instances
+            .rebuild_with_factory(
+                |d| {
+                    assert!(Arc::ptr_eq(&d, &display));
+                    Ok("replacement")
+                },
+                |_| {
+                    build_with_device_health(&old, &wake, |health, callbacks| {
+                        Ok((health, callbacks))
+                    })
+                },
+            )
+            .unwrap();
+        assert_eq!(*instances.instance(), "replacement");
+        old_callbacks.record(|h, gen| h.record_uncaptured_error(gen, "late old device".into()));
+        failed.record(|h, gen| h.record_device_lost(gen, "late failed device".into()));
+        assert_eq!(read_device_health_snapshot(&new), Ok((None, None)));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        let raced = build_with_device_health(&new, &wake, |healthy_candidate, _| {
+            new_callbacks.record(|h, gen| h.record_uncaptured_error(gen, "active fault".into()));
+            Ok(healthy_candidate)
+        })
+        .unwrap_err();
+        assert_eq!(raced, "GPU uncaptured error: active fault");
+        assert_eq!(
+            new.lock().unwrap().current_generation,
+            new_callbacks.generation
+        );
+        assert_eq!(
+            read_device_health_snapshot(&new),
+            Ok((None, Some("active fault".into())))
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn device_rebuild_uses_original_display_through_production_factory() {
+        let seen_displays = std::cell::RefCell::new(Vec::new());
+        let mut lifecycle = DisplayInstanceLifecycle::init(0xCAFE_BABE_u64, |disp| {
+            seen_displays.borrow_mut().push(disp);
+            Ok(format!("inst_init_{disp:#x}"))
+        })
+        .unwrap();
+        assert_eq!(lifecycle.instance(), "inst_init_0xcafebabe");
+
+        // A failing state build inside the production `rebuild_with_factory` entry still passes
+        // the original display handle and leaves the prior instance intact.
+        let failed = lifecycle.rebuild_with_factory(
+            |disp| {
+                seen_displays.borrow_mut().push(disp);
+                Ok(format!("inst_failed_{disp:#x}"))
+            },
+            |_inst| Err::<(), String>("adapter request failed".to_string()),
+        );
+        assert!(failed.is_err());
+        assert_eq!(lifecycle.instance(), "inst_init_0xcafebabe");
+
+        // Successful rebuild through the exact production `rebuild_with_factory` entry receives
+        // the same original display handle and commits the replacement instance + built state.
+        let built_state = lifecycle
+            .rebuild_with_factory(
+                |disp| {
+                    seen_displays.borrow_mut().push(disp);
+                    Ok(format!("inst_rebuilt_{disp:#x}"))
+                },
+                |inst| Ok(format!("device_for_{inst}")),
+            )
+            .unwrap();
+        assert_eq!(lifecycle.instance(), "inst_rebuilt_0xcafebabe");
+        assert_eq!(built_state, "device_for_inst_rebuilt_0xcafebabe");
+        assert_eq!(
+            *seen_displays.borrow(),
+            vec![0xCAFE_BABE, 0xCAFE_BABE, 0xCAFE_BABE]
+        );
+    }
+
+    #[test]
+    fn guarded_error_format_and_drop_stay_inside_startup_boundary() {
+        struct DriverError<'a> {
+            fail_format: bool,
+            drops: &'a Cell<usize>,
+        }
+        impl fmt::Display for DriverError<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                if self.fail_format {
+                    panic!("driver error formatting failed");
+                }
+                f.write_str("primary driver error")
+            }
+        }
+        impl Drop for DriverError<'_> {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+                panic!("driver error destructor failed");
+            }
+        }
+        for (fail_format, expected) in [
+            (true, "GPU startup: driver error formatting failed"),
+            (false, "GPU startup: primary driver error"),
+        ] {
+            let drops = Cell::new(0);
+            let result = run_with_suppressed_panic_hook("GPU startup", || {
+                Err::<(), _>(DriverError {
+                    fail_format,
+                    drops: &drops,
+                })
+            });
+            assert_eq!(result.unwrap_err(), expected);
+            assert_eq!(drops.get(), 1);
+        }
+    }
+
+    #[test]
+    fn device_callback_nested_payload_drop_still_wakes_once_outside_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::TryLockError;
+
+        struct NestedPayload(bool);
+        impl Drop for NestedPayload {
+            fn drop(&mut self) {
+                if self.0 {
+                    std::panic::panic_any(Self(false));
+                }
+                panic!("secondary payload destructor");
+            }
+        }
+        let health = Arc::new(Mutex::new(DeviceHealth::new(2)));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakeup: DeviceWakeupCallback = {
+            let health = Arc::clone(&health);
+            let wakes = Arc::clone(&wakes);
+            Arc::new(move || {
+                assert!(matches!(health.try_lock(), Err(TryLockError::Poisoned(_))));
+                wakes.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        assert_eq!(
+            dispatch_device_health_callback(&health, &wakeup, |h| h
+                .record_device_lost(1, "stale".into())),
+            DeviceCallbackOutcome::IgnoredStaleGeneration,
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            dispatch_device_health_callback(&health, &wakeup, |_| std::panic::panic_any(
+                NestedPayload(true)
+            )),
+            DeviceCallbackOutcome::PoisonedLock,
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn device_callback_that_first_poisons_lock_wakes_once_outside_lock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::TryLockError;
+
+        let health = Arc::new(Mutex::new(DeviceHealth::new(2)));
+
+        // Healthy lock with stale generation: 0 wakeups.
+        let stale_wakes = Arc::new(AtomicUsize::new(0));
+        let sw = Arc::clone(&stale_wakes);
+        let stale_cb: DeviceWakeupCallback = Arc::new(move || {
+            sw.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(
+            dispatch_device_health_callback(&health, &stale_cb, |h| {
+                h.record_device_lost(1, "stale gen 1".to_string())
+            }),
+            DeviceCallbackOutcome::IgnoredStaleGeneration
+        );
+        assert_eq!(stale_wakes.load(Ordering::SeqCst), 0);
+
+        // First call that itself panics inside `record(&mut guard)` poisons the healthy lock,
+        // drops the MutexGuard inside the catch boundary, and invokes `wakeup` EXACTLY ONCE
+        // outside the lock so the woken idle loop can immediately inspect the poisoned lock.
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake_observed_unlocked_poison = Arc::new(AtomicBool::new(false));
+        let w_cnt = Arc::clone(&wakes);
+        let w_obs = Arc::clone(&wake_observed_unlocked_poison);
+        let h_for_wake = Arc::clone(&health);
+        let wakeup: DeviceWakeupCallback = Arc::new(move || {
+            w_cnt.fetch_add(1, Ordering::SeqCst);
+            // If the mutex were still locked, `try_lock()` would return `WouldBlock`; observing
+            // `TryLockError::Poisoned` proves the guard already unlocked AND poisoned the mutex!
+            if matches!(h_for_wake.try_lock(), Err(TryLockError::Poisoned(_))) {
+                w_obs.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let outcome = dispatch_device_health_callback(&health, &wakeup, |_h| {
+            panic!("first-time lock poisoning inside device callback");
+        });
+        assert_eq!(outcome, DeviceCallbackOutcome::PoisonedLock);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(
+            wake_observed_unlocked_poison.load(Ordering::SeqCst),
+            "wakeup must run outside the mutex after first-time poisoning completes"
+        );
+        let poll_err = read_device_health_snapshot(&health).unwrap_err();
+        assert!(poll_err.contains("poisoned"), "{poll_err}");
+    }
+}

@@ -1,0 +1,135 @@
+# Weft Roadmap (Production Blueprint)
+
+**English** | [简体中文](ROADMAP.zh-CN.md)
+
+This roadmap charts Weft's incremental evolution from an experimental desktop GPU prototype into a **production-grade cross-platform UI framework** serving desktop productivity tools, data-intensive software, and five-platform apps (Windows, macOS, Linux, Android, iOS).
+
+> **Note on performance targets**: Any latency, memory, or frame-rate goals below are **verification targets**, not current measurements. Every benchmark must specify hardware, OS, GPU backend, workload, cold-start definition, RSS vs. GPU memory scope, and frame-time percentiles (p50/p95/p99).
+
+---
+
+## Architectural Boundaries (Non-Goals)
+
+- **No CSS Specificity or Global Cascade**: Styling uses strictly deterministic `style`, `.use(...)`, leading-chain overrides, and `theme` tokens.
+- **No General-Purpose Business Language**: `.wf` focuses strictly on UI structure, styling, reactive bindings, and lightweight UI interactions. Heavy business logic lives in Rust (and future FFI hosts like Go or Python).
+- **No WebView / Electron Runtime**: Native GPU rendering end-to-end.
+
+---
+
+## Phase 1: Language Core & Live Dev Loop (M0–M3)
+
+### M0 — Workspace Skeleton & Core Primitives ✅
+- [x] 7-crate Rust workspace (`weft-syntax`, `weft-compiler`, `weft-runtime`, `weft-layout`, `weft-render`, `weft-lsp`, `weft-cli`)
+- [x] Error-resilient `.wf` lexer/parser + semantic checks (duplicate names, types, undefined identifiers, `derived` cycles, `state`-only assignment, enum/element validation)
+- [x] Arena-indexed `weft-runtime` Signals, Push-Pull `Memo` scheduling, per-path causal cycle pruning, and unwind poisoning (implemented in [docs/rfcs/0001-reactive-scheduling.md](docs/rfcs/0001-reactive-scheduling.md))
+- [x] `weft ast` / `weft check` / `weft ir` CLI commands and unit tests
+
+### M1 — First Native GPU Window ✅
+- [x] `taffy 0.16` Flexbox layout in `weft-layout`
+- [x] `wgpu 30` + `vello 0.12` GPU 2D rendering and `parley 0.13` system font shaping in `weft-render` (gated behind `gpu` feature, with `Lost`/`Outdated`/`Timeout` recovery)
+- [x] Inline `.wf` action blocks (`on_click: { count = count + step }`)
+- [x] `weft run <file.wf>` native `winit 0.30` window with hit-testing, hover/press/blur handling, and headless frame-builder tests
+
+### M2a — `.wf` Style System & Cross-File Modules 🚧 *(Next — RFC 0002 first)*
+- [ ] Draft and accept `docs/rfcs/0002-wf-style-and-modules.md`
+- [ ] **Style Syntax**: `#rgb` / `#rrggbb` / `#rrggbbaa` color literals and leading-chain modifiers before `{` (`.padding`, `.padding_x`, `.padding_y`, `.width`, `.height`, `.bg`, `.hover_bg`, `.radius`, `.border`, `.size`, `.bold`, `.color`, `.use`)
+- [ ] **Style Reuse & Modules**: `style` / `pub style` blocks, intra-style `use:` inheritance, and unified `.wf` imports (`import "./styles.wf" { ... }`) with cycle detection
+- [ ] **Compile-Time Style Flattening**: Validate style references in `weft-compiler`, resolve deterministic override chains, and remove hardcoded card/button colors from `weft-cli`
+- [ ] **Definition of Done**: `examples/counter/` split into `styles.wf` + `app.wf`, passing `weft check`, headless style-resolution tests, and native GPU rendering
+
+### M2b — State-Preserving Hot Reload (`weft dev`) *(RFC 0003 first)*
+- [ ] Draft and accept `docs/rfcs/0003-hot-reload-state-identity.md` specifying exact state preservation rules for unchanged fields, renamed fields, type changes, deleted fields, component identity, and old effect disposal
+- [ ] Add `weft dev <file.wf>` watching the entry file and all imported `.wf` modules
+- [ ] On valid edit: patch component definition, dispose obsolete effects, preserve compatible `state` values, and repaint within `<100ms` target on warm changes
+- [ ] On syntax/semantic error: print clear diagnostics and keep the last valid frame interactive
+- [ ] **Definition of Done**: Automated state-migration tests cover rename/type-change/delete/cleanup cases, plus interactive `weft dev` verification where editing `styles.wf` updates the window while preserving `count`
+
+### M3 — Language Expressiveness, Core Input/Scroll, Themes & Host Async Bridge
+- [ ] **Component Composition & Slots**: Child `component` invocation, `prop` passing, and default/named **`slot`** forwarding
+- [ ] **Context & Lifecycle**: Cross-tree `context` injection and `on_mount` / `on_unmount` cleanup hooks
+- [ ] **Control Flow & Expressions**: `if / else`, keyed `for item in list`, and comparison/logical operators
+- [ ] **Essential Input & Scroll Primitives**: Basic single-line `TextInput` (keyboard entry, caret, backspace) and basic `ScrollView` (clip + wheel scroll) so real interactive apps are buildable
+- [ ] **Theme Tokens**: Reactive `theme dark` / `theme light` tokens for live theme switching without rebuilding the component tree
+- [ ] **Host Async Data Bridge**: Thread-safe Host ↔ UI channels for streaming updates, async task states (`Loading / Ready / Error`), and cancellation
+- [ ] **Definition of Done**: A working light/dark-themed Todo desktop app (typing new items, scrolling long lists, toggling completion, async persistence)
+
+---
+
+## Phase 2: Visual Pipeline, Profiling, Desktop Integration & Data Infrastructure (M4–M6)
+
+### M4 — 2D Visual Pipeline, Media, Animation & Early Frame Telemetry
+- [ ] **Visual Effects**: `clip` / `overflow: hidden`, `opacity` layers, linear/radial `Gradient`, Gaussian box shadows (`draw_blurred_rounded_rect`), and Backdrop Blur
+- [ ] **Media & Vector Assets**: Async PNG / JPEG / WebP decoding with GPU texture caching and SVG vector icons
+- [ ] **Custom `Canvas` Escape Hatch**: Direct 2D vector drawing API into `DisplayList` / Vello paths for charts and node graphs
+- [ ] **Animation**: VSync-driven `.animate(duration, easing)` transitions and spring physics
+- [ ] **Early Telemetry & Headless Harness**: Lightweight frame-timing instrumentation (Layout / Text / Paint / GPU submit timings) and an expandable headless interaction test runner so frame-rate claims can actually be measured from M4 onward
+- [ ] **Definition of Done**: Showcase with images, shadows/gradients, SVG icons, transitions, and a real-time `Canvas` line chart with recorded frame-time percentiles
+
+### M5 — Complete Event System, Native CJK IME & Desktop Integration
+- [ ] **Event Propagation**: Capture & bubble phases, `stop_propagation`, and **Pointer Capture**
+- [ ] **Rich Text Input & Native IME**: Focus tree, Tab traversal, global/local keybindings, double/triple-click selection, multi-line editing (caret, selection, undo/redo, clipboard), and **Windows/macOS native CJK IME candidate window positioning**
+- [ ] **Scroll & Drag-and-Drop**: Smooth trackpad scroll/pinch-zoom, in-app Drag & Drop, and **OS File Drop**
+- [ ] **Native OS Integration**: Custom borderless titlebars (CSD with Windows Snap Layouts), multi-window state sharing, system tray, native menu bar, native file dialogs, and OS notifications
+- [ ] **Definition of Done**: Desktop utility prototype with custom titlebar, shortcuts, CJK IME search input, file drop, and multi-window sync
+
+### M6 — Data-Intensive & Productivity Layout Infrastructure
+- [ ] **Layout Expansion**: Expose `taffy`'s **CSS Grid**, `Wrap`, absolute positioning, constrained text measure callbacks, and `Sticky` headers
+- [ ] **Virtualization**: **`VirtualList`** (work proportional to visible viewport items + overscan, supporting 100k+ rows)
+- [ ] **High-Performance `DataGrid`**: 2D row/column virtualization, sticky headers, pinned columns, sorting, resizable column widths, cell selection, and inline editing
+- [ ] **Productivity Containers**: Resizable **`SplitView`** / docking panes and **`Overlay`** positioning engine (viewport collision flipping, z-index stack, click-outside dismissal)
+- [ ] **Definition of Done**: 100,000-row × 20-column `DataGrid` inside a `SplitView` with measured smooth scrolling and resizing
+
+---
+
+## Phase 3: Accessible Component Kit, i18n & DevTools (M7–M9)
+
+### M7 — Official Accessible Component Library (`weft-kit`)
+- [ ] **Foundational Accessibility Built In**: Integrate `accesskit` roles, labels, focus states, and keyboard semantics **during** component construction (avoiding M8 rework)
+- [ ] **Form Controls**: `Checkbox`, `Radio`, `Switch`, `Slider`, `NumberInput`, `Select / Dropdown`, searchable `ComboBox`, `DatePicker`, and form validation
+- [ ] **Navigation & Data**: `TreeView`, `Tabs`, `Accordion`, `Breadcrumb`, `CommandPalette` (`Ctrl+K`), and view routing stack
+- [ ] **Overlays & Feedback**: `Dialog / Modal`, `Drawer`, `Popover`, `Tooltip`, `ContextMenu`, `Toast`, `Progress`, `Badge`, and `Skeleton`
+- [ ] **Definition of Done**: IDE / database-client Showcase app built exclusively with `weft-kit` with verified keyboard + screen-reader semantics
+
+### M8 — Internationalization (i18n) & Complex Text Polish
+- [ ] **i18n**: Reactive localization bundles with live language switching, pluralization, and localized number/date formatting
+- [ ] **Complex Scripts**: CJK line breaking and punctuation polish, RTL layout mirroring, and rich paragraph selection/copy
+- [ ] **Accessibility Polish**: Full Windows UIA, macOS NSAccessibility, and Linux AT-SPI verification across Showcase flows
+- [ ] **Definition of Done**: Live EN / ZH / AR language switching and screen-reader walkthrough on Showcase
+
+### M9 — Visual DevTools & Golden Regression Suite (`weft-devtools` & `weft-test`)
+- [ ] **Live UI Inspector**: Hotkey overlay inspecting component tree, box-model metrics, flattened `style` chains, Signal dependency graphs, and repaint flash highlighting
+- [ ] **Visual Frame Profiler**: Live FPS / p95 / p99 timeline view built on M4's telemetry hooks
+- [ ] **Golden Visual Regression Tests**: Pinned-font, pinned-DPI pixel-diff regression tests across `weft-kit` components
+- [ ] **Definition of Done**: Full `weft-kit` suite covered by headless behavior tests and Golden visual baselines
+
+---
+
+## Phase 4: Industrial IDE Tooling, AOT Codegen & Five-Platform Ecosystem (M10–M13)
+
+### M10 — Industrial-Grade IDE & Editor Extensions
+- [ ] Upgrade `weft-syntax` to lossless error-resilient CST (`rowan`) preserving comments, whitespace, and partial trees
+- [ ] Wire `salsa` incremental queries into `weft-compiler` for fast single-file re-analysis
+- [ ] Connect `weft-lsp` over stdio via `tower-lsp`: real-time diagnostics, context-aware completion (`(` semantic args, `.` modifiers, `.use(` styles), hover docs, cross-file Go-to-Definition, and rename refactoring
+- [ ] Ship `weft fmt` and **VS Code / Zed extensions** (syntax highlighting, bundled `weft-lsp`, side-by-side preview)
+- [ ] **Definition of Done**: Multi-file `.wf` workspaces in VS Code support diagnostics, context completions, cross-file Go-to-Definition, formatting, and rename with automated LSP protocol tests
+
+### M11 — AOT Native Codegen & Multi-Language Host Ecosystem
+- [ ] **AOT Rust Backend**: Compile `.wf` directly into strongly typed Rust code (eliminating dynamic `Value` boxing and runtime AST interpretation overhead in release builds)
+- [ ] **Cross-Language Host FFI**: Stable C-ABI & async state bridge enabling **Go, Python, and C++** backends to drive Weft UIs
+- [ ] **External GPU Textures**: Interop hooks for external video decoders, 3D `wgpu` viewports, and optional embedded native views
+- [ ] **Definition of Done**: Standalone AOT desktop benchmark executable with reproducible cold-start, RSS/GPU memory, and frame-time reports, plus a working Go-hosted Weft example
+
+### M12 — Desktop GPU/Display Matrix, Packaging & Ecosystem
+- [ ] **Desktop GPU & Display Verification**: Automated and documented Windows (DX12/Vulkan), macOS (Metal), and Linux (Wayland/X11) GPU smoke verification plus multi-monitor dynamic DPI polish *(extending existing 3-OS compilation CI)*
+- [ ] **Packaging & Manifest**: `weft.toml` manifest, embedded static assets, and packaging scripts for `.msi`/`.exe`, `.app`/`.dmg`, and `AppImage`
+- [ ] **Ecosystem & Web Playground**: Third-party `.wf` package conventions, documentation site, reproducible benchmarks, and a WASM + WebGPU browser preview backend
+- [ ] **Definition of Done**: Reproducible desktop installers across all three desktop OSes with published benchmark methodology
+
+### M13 — First-Class Android & iOS Mobile Support
+- [ ] **Mobile GPU Backends**: Native `wgpu + vello` rendering on Android (`android-activity` + Vulkan/GLES) and iOS (UIKit + Metal) with 120Hz display support
+- [ ] **Touch & Gesture Engine**: Multi-touch, pan/long-press/double-tap/pinch-zoom, platform-authentic scroll physics (iOS overscroll bounce / Android edge glow), and edge-swipe navigation
+- [ ] **Mobile Layout & Input**: `SafeArea` insets, soft-keyboard animation avoidance, mobile IME integration, and native-style text selection menus
+- [ ] **Native Platform Bridges**: Unified JNI (Android) and Swift/Obj-C FFI (iOS) plugin protocol for permissions, camera/photos, Bluetooth, local storage, share sheet, haptics, push notifications, and lifecycle hooks
+- [ ] **Native Platform Views**: Inline embedding of Android `View` / iOS `UIView` inside Weft scenes
+- [ ] **Mobile Build & Device Hot Reload**: `weft build android / ios` (`.apk`/`.aab` and `.ipa`) plus LAN `weft dev` hot reload
+- [ ] **Definition of Done**: A single `.wf` + Rust sample app builds, launches, and passes end-to-end touch/IME/lifecycle checks across Windows, macOS, Linux, Android, and iOS

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/weft-syntax",
+    "crates/weft-compiler",
+    "crates/weft-runtime",
+    "crates/weft-layout",
+    "crates/weft-render",
+    "crates/weft-lsp",
+    "crates/weft-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+[workspace.dependencies]
+weft-syntax = { path = "crates/weft-syntax" }
+weft-compiler = { path = "crates/weft-compiler" }
+weft-runtime = { path = "crates/weft-runtime" }
+weft-layout = { path = "crates/weft-layout" }
+weft-render = { path = "crates/weft-render" }
+
+# GPU rendering, text shaping, layout & native windowing (M1)
+taffy = "0.16"
+vello = "0.12"
+parley = "0.13"
+winit = "0.30"
+pollster = "1.0"
