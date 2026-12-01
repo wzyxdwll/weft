@@ -1,3 +1,5 @@
+pub(super) mod snapshot;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
@@ -6,7 +8,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
-use weft_compiler::{lookup_builtin_element, BuiltinElement, CompiledComponent, ValueType};
+use weft_compiler::{
+    lookup_builtin_element, BuiltinElement, CompiledComponent, Number, PixelRange, ResolvedStyle,
+    StyleLength, StyleWeight, ValueType, MAX_LAYOUT_DIM,
+};
 use weft_layout::{
     compute_layout, AlignItems, FlexDirection, JustifyContent, LayoutNodeResult, LayoutNodeSpec,
     LayoutStyle, Rect, Size,
@@ -17,7 +22,7 @@ use weft_render::{
 };
 use weft_runtime::{Runtime, SignalId, UntypedSignalId};
 use weft_syntax::{
-    parse_string_segments, BinOp, ComponentDecl, ElementNode, Expr, FieldKind, StringSegment,
+    parse_string_segments, ComponentDecl, ElementNode, Expr, FieldKind, Rgba8, StringSegment,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
@@ -39,11 +44,6 @@ fn write_diag_safe(writer: &mut impl Write, message: &str) {
     }
 }
 
-/// Upper bound on layout coordinate/dimension inputs so downstream `f32` padding/endpoint
-/// arithmetic and Taffy layout remain strictly finite.
-const MAX_LAYOUT_DIM: f64 = 1_000_000.0;
-/// Upper bound on font sizes so `font_size * 1.25` and Parley/Vello glyph scaling remain finite.
-const MAX_FONT_SIZE: f64 = 10_000.0;
 /// Initial logical window size requested on startup.
 const INITIAL_WINDOW_LOGICAL_WIDTH: f64 = 560.0;
 const INITIAL_WINDOW_LOGICAL_HEIGHT: f64 = 380.0;
@@ -321,6 +321,13 @@ pub enum Value {
 }
 
 impl Value {
+    fn number(&self) -> Option<Number> {
+        match *self {
+            Self::Int(n) => Some(Number::Int(n)),
+            Self::Float(n) => Some(Number::Float(n)),
+            _ => None,
+        }
+    }
     fn default_for_type(ty: Option<ValueType>) -> Self {
         match ty {
             Some(ValueType::Float) => Value::Float(0.0),
@@ -414,7 +421,8 @@ impl DerivedCalculation {
 
 /// Live reactive instance of a `.wf` component backed by `weft-runtime` Signals.
 pub struct LiveComponent {
-    decl: ComponentDecl,
+    decl: Arc<ComponentDecl>,
+    node_styles: Arc<[ResolvedStyle]>,
     runtime: Runtime,
     signals: HashMap<String, SignalCell>,
     string_derived_memos: Vec<StringMemo>,
@@ -581,7 +589,8 @@ impl LiveComponent {
 
         let last_synced_release_epoch = string_budget.release_epoch();
         Ok(Self {
-            decl,
+            decl: Arc::new(decl),
+            node_styles: Arc::from(compiled.node_styles.as_slice()),
             runtime,
             signals,
             string_derived_memos,
@@ -838,55 +847,19 @@ fn eval_expr(
         Expr::Binary { op, lhs, rhs } => {
             let l = eval_expr(lhs, runtime, signals, string_budget)?;
             let r = eval_expr(rhs, runtime, signals, string_budget)?;
-            match (l, r) {
-                (Value::Int(a), Value::Int(b)) => match op {
-                    BinOp::Add => Ok(Value::Int(a.saturating_add(b))),
-                    BinOp::Sub => Ok(Value::Int(a.saturating_sub(b))),
-                    BinOp::Mul => Ok(Value::Int(a.saturating_mul(b))),
-                    BinOp::Div => {
-                        if b == 0 {
-                            Err(EvalError::Runtime("integer division by zero".to_string()))
-                        } else {
-                            Ok(Value::Int(a.saturating_div(b)))
-                        }
-                    }
-                },
-                (Value::Float(a), Value::Float(b)) => {
-                    eval_float_op(*op, a, b).map_err(EvalError::Runtime)
-                }
-                (Value::Int(a), Value::Float(b)) => {
-                    eval_float_op(*op, a as f64, b).map_err(EvalError::Runtime)
-                }
-                (Value::Float(a), Value::Int(b)) => {
-                    eval_float_op(*op, a, b as f64).map_err(EvalError::Runtime)
-                }
-                (l, r) => Err(EvalError::Runtime(format!(
+            let (Some(a), Some(b)) = (l.number(), r.number()) else {
+                return Err(EvalError::Runtime(format!(
                     "binary operator `{op:?}` cannot be applied to `{l}` and `{r}`"
-                ))),
+                )));
+            };
+            match a.binary(*op, b).map_err(|e| EvalError::Runtime(e.into()))? {
+                Number::Int(n) => Ok(Value::Int(n)),
+                Number::Float(n) => Ok(Value::Float(n)),
             }
         }
         Expr::ActionBlock(_) => Err(EvalError::Runtime(
             "action block cannot be evaluated as a value".to_string(),
         )),
-    }
-}
-
-fn eval_float_op(op: BinOp, a: f64, b: f64) -> Result<Value, String> {
-    let result = match op {
-        BinOp::Add => a + b,
-        BinOp::Sub => a - b,
-        BinOp::Mul => a * b,
-        BinOp::Div => {
-            if b == 0.0 {
-                return Err("float division by zero".to_string());
-            }
-            a / b
-        }
-    };
-    if result.is_finite() {
-        Ok(Value::Float(result))
-    } else {
-        Err("floating-point arithmetic overflow".to_string())
     }
 }
 
@@ -970,84 +943,10 @@ impl PointerState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct GeomRange {
-    min_inclusive: Option<f64>,
-    min_exclusive: Option<f64>,
-    max_inclusive: f64,
-}
-
-const NON_NEGATIVE_DIM: GeomRange = GeomRange {
-    min_inclusive: Some(0.0),
-    min_exclusive: None,
-    max_inclusive: MAX_LAYOUT_DIM,
-};
-
-const POSITIVE_FONT_SIZE: GeomRange = GeomRange {
-    min_inclusive: None,
-    min_exclusive: Some(0.0),
-    max_inclusive: MAX_FONT_SIZE,
-};
-
-fn checked_f32_value(
-    element_tag: &str,
-    arg_name: &str,
-    raw: f64,
-    range: GeomRange,
-) -> Result<f32, String> {
-    if !raw.is_finite() {
-        return Err(format!(
-            "element `{element_tag}` argument `{arg_name}` must be finite, got `{raw}`"
-        ));
-    }
-    if let Some(min) = range.min_inclusive {
-        if raw < min {
-            return Err(format!(
-                "element `{element_tag}` argument `{arg_name}` must be >= {min}, got `{raw}`"
-            ));
-        }
-    }
-    if let Some(min_ex) = range.min_exclusive {
-        if raw <= min_ex {
-            return Err(format!(
-                "element `{element_tag}` argument `{arg_name}` must be > {min_ex}, got `{raw}`"
-            ));
-        }
-    }
-    if raw > range.max_inclusive {
-        return Err(format!(
-            "element `{element_tag}` argument `{arg_name}` exceeds maximum {}, got `{raw}`",
-            range.max_inclusive
-        ));
-    }
-    let narrowed = raw as f32;
-    if !narrowed.is_finite() {
-        return Err(format!(
-            "element `{element_tag}` argument `{arg_name}` overflowed f32, got `{raw}`"
-        ));
-    }
-    let narrowed_f64 = f64::from(narrowed);
-    if let Some(min) = range.min_inclusive {
-        if narrowed_f64 < min {
-            return Err(format!(
-                "element `{element_tag}` argument `{arg_name}` narrowed below {min}, got `{raw}`"
-            ));
-        }
-    }
-    if let Some(min_ex) = range.min_exclusive {
-        if narrowed_f64 <= min_ex {
-            return Err(format!(
-                "element `{element_tag}` argument `{arg_name}` underflowed f32 minimum > {min_ex}, got `{raw}`"
-            ));
-        }
-    }
-    if narrowed_f64 > range.max_inclusive {
-        return Err(format!(
-            "element `{element_tag}` argument `{arg_name}` narrowed above maximum {}, got `{raw}`",
-            range.max_inclusive
-        ));
-    }
-    Ok(narrowed)
+fn checked_f32_value(tag: &str, arg: &str, raw: f64, range: PixelRange) -> Result<f32, String> {
+    range
+        .check(raw)
+        .map_err(|err| format!("element `{tag}` argument `{arg}`: {err}, got `{raw}`"))
 }
 
 fn validate_measured_size(element_tag: &str, size: Size) -> Result<Size, String> {
@@ -1065,16 +964,6 @@ fn validate_measured_size(element_tag: &str, size: Size) -> Result<Size, String>
         ));
     }
     Ok(size)
-}
-
-fn checked_add_f32(element_tag: &str, label: &str, a: f32, b: f32) -> Result<f32, String> {
-    let sum = a + b;
-    if !sum.is_finite() {
-        return Err(format!(
-            "element `{element_tag}` {label} overflowed finite f32 bounds"
-        ));
-    }
-    Ok(sum)
 }
 
 fn validate_rect(element_tag: &str, rect: Rect) -> Result<Rect, String> {
@@ -1096,23 +985,54 @@ fn validate_rect(element_tag: &str, rect: Rect) -> Result<Rect, String> {
     Ok(rect)
 }
 
-enum RenderElement {
-    Container {
-        tag: &'static str,
-        is_card: bool,
-        children: Vec<RenderElement>,
-    },
-    Text {
-        content: Arc<str>,
+struct RenderElement {
+    tag: &'static str,
+    style: ResolvedStyle,
+    padding: (f32, f32),
+    content: RenderContent,
+}
+
+enum RenderContent {
+    Children(Vec<RenderElement>),
+    Label {
+        text: Arc<str>,
         font_size: f32,
         weight: FontWeight,
-        color: Color,
+        button: Option<(usize, Option<Expr>)>,
     },
-    Button {
-        button_index: usize,
-        label: Arc<str>,
-        action: Option<Expr>,
-    },
+}
+
+impl RenderElement {
+    fn content_rect(&self, rect: Rect) -> Rect {
+        rect.inset(self.padding.0, self.padding.1)
+    }
+
+    fn background(
+        &self,
+        hovered_button: Option<usize>,
+        pressed_button: Option<usize>,
+    ) -> Option<Rgba8> {
+        let RenderContent::Label {
+            button: Some((index, _)),
+            ..
+        } = &self.content
+        else {
+            return self.style.bg;
+        };
+        let hovered = hovered_button == Some(*index);
+        let neutral = if hovered && pressed_button == Some(*index) {
+            64
+        } else if hovered {
+            96
+        } else {
+            80
+        };
+        self.style
+            .hover_bg
+            .filter(|_| hovered)
+            .or(self.style.bg)
+            .or(Some(Rgba8([neutral, neutral, neutral, 255])))
+    }
 }
 
 fn charge_frame_text_bytes(
@@ -1146,7 +1066,7 @@ fn build_frame<M>(
     measure_text: M,
 ) -> Result<(DisplayList, Vec<HitButton>), String>
 where
-    M: FnMut(&str, f32, FontWeight) -> Size,
+    M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
 {
     build_frame_with_text_budget(
         component,
@@ -1158,69 +1078,29 @@ where
     )
 }
 
+struct PreparedFrame {
+    elements: Vec<RenderElement>,
+    spec: LayoutNodeSpec,
+    layout: LayoutNodeResult,
+}
+
 fn build_frame_with_text_budget<M>(
     component: &mut LiveComponent,
     viewport: Size,
     hovered_button: Option<usize>,
     pressed_button: Option<usize>,
     max_frame_text_bytes: usize,
-    mut measure_text: M,
+    measure_text: M,
 ) -> Result<(DisplayList, Vec<HitButton>), String>
 where
-    M: FnMut(&str, f32, FontWeight) -> Size,
+    M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
 {
-    if !viewport.width.is_finite()
-        || !viewport.height.is_finite()
-        || viewport.width < 0.0
-        || viewport.height < 0.0
-    {
-        return Err(format!(
-            "invalid viewport size ({}x{})",
-            viewport.width, viewport.height
-        ));
-    }
-
-    let view_nodes = component.decl.view.clone();
-    let mut button_counter = 0_usize;
-    let mut frame_text_used = 0_usize;
-    let mut root_children_specs = Vec::new();
-    let mut root_children_elems = Vec::new();
-
-    for node in &view_nodes {
-        let (spec, elem) = prepare_element(
-            component,
-            node,
-            true,
-            &mut button_counter,
-            &mut frame_text_used,
-            max_frame_text_bytes,
-            &mut measure_text,
-        )?;
-        root_children_specs.push(spec);
-        root_children_elems.push(elem);
-    }
-
-    let viewport_spec = LayoutNodeSpec {
-        style: LayoutStyle {
-            direction: FlexDirection::Column,
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            fill_width: true,
-            fill_height: true,
-            ..Default::default()
-        },
-        intrinsic_size: None,
-        children: root_children_specs,
-    };
-
-    let layout_result = compute_layout(&viewport_spec, viewport);
-
+    let PreparedFrame {
+        elements, layout, ..
+    } = prepare_frame(component, viewport, max_frame_text_bytes, measure_text)?;
     let mut display_list = DisplayList::new();
     let mut hit_buttons = Vec::new();
-    for (elem, res) in root_children_elems
-        .into_iter()
-        .zip(layout_result.children.iter())
-    {
+    for (elem, res) in elements.into_iter().zip(layout.children.iter()) {
         emit_element(
             elem,
             res,
@@ -1234,168 +1114,277 @@ where
     Ok((display_list, hit_buttons))
 }
 
-fn prepare_element<M>(
+fn prepare_frame<M>(
     component: &mut LiveComponent,
-    node: &ElementNode,
-    is_root_card: bool,
-    button_counter: &mut usize,
-    frame_text_used: &mut usize,
+    viewport: Size,
     max_frame_text_bytes: usize,
-    measure_text: &mut M,
-) -> Result<(LayoutNodeSpec, RenderElement), String>
+    mut measure_text: M,
+) -> Result<PreparedFrame, String>
 where
-    M: FnMut(&str, f32, FontWeight) -> Size,
+    M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
 {
-    let Some(spec) = lookup_builtin_element(&node.tag) else {
-        return Err(format!("unsupported element `{}`", node.tag));
+    if !viewport.width.is_finite()
+        || !viewport.height.is_finite()
+        || viewport.width < 0.0
+        || viewport.height < 0.0
+    {
+        return Err(format!(
+            "invalid viewport size ({}x{})",
+            viewport.width, viewport.height
+        ));
+    }
+
+    let decl = Arc::clone(&component.decl);
+    let styles = Arc::clone(&component.node_styles);
+    let mut builder = FrameBuilder {
+        component,
+        styles: styles.iter(),
+        next_button: 0,
+        text_bytes: 0,
+        text_limit: max_frame_text_bytes,
+        measure: &mut measure_text,
+    };
+    let (root_children_specs, root_children_elems) = builder.children(&decl.view)?;
+    if builder.styles.next().is_some() {
+        return Err("compiled style count exceeds view node count".into());
+    }
+
+    let mut viewport_spec = LayoutNodeSpec {
+        style: LayoutStyle {
+            direction: FlexDirection::Column,
+            align_items: AlignItems::Center,
+            justify_content: JustifyContent::Center,
+            fill_width: true,
+            fill_height: true,
+            ..Default::default()
+        },
+        intrinsic_size: None,
+        children: root_children_specs,
     };
 
-    match spec.kind {
-        BuiltinElement::Column | BuiltinElement::Row => {
-            let direction = match spec.kind {
-                BuiltinElement::Row => FlexDirection::Row,
-                BuiltinElement::Column => FlexDirection::Column,
-                _ => unreachable!(),
-            };
-            let gap = arg_f32(component, node, "gap", NON_NEGATIVE_DIM)?.unwrap_or(10.0);
-            let padding = arg_f32(component, node, "padding", NON_NEGATIVE_DIM)?.unwrap_or(0.0);
-            let align_items = match arg_ident(node, "align") {
-                Some("center") => AlignItems::Center,
-                Some("end") => AlignItems::End,
-                Some("stretch") => AlignItems::Stretch,
-                _ => AlignItems::Start,
-            };
-            let width = arg_f32(component, node, "width", NON_NEGATIVE_DIM)?;
-            let height = arg_f32(component, node, "height", NON_NEGATIVE_DIM)?;
+    let mut layout_result = compute_layout(&viewport_spec, viewport);
+    if update_wrapped_heights(
+        &root_children_elems,
+        &mut viewport_spec.children,
+        &layout_result.children,
+        &mut measure_text,
+    )? {
+        layout_result = compute_layout(&viewport_spec, viewport);
+    }
 
-            let mut child_specs = Vec::with_capacity(node.children.len());
-            let mut child_elems = Vec::with_capacity(node.children.len());
-            for child in &node.children {
-                let (cs, ce) = prepare_element(
-                    component,
-                    child,
-                    false,
-                    button_counter,
-                    frame_text_used,
-                    max_frame_text_bytes,
-                    measure_text,
-                )?;
-                child_specs.push(cs);
-                child_elems.push(ce);
+    Ok(PreparedFrame {
+        elements: root_children_elems,
+        spec: viewport_spec,
+        layout: layout_result,
+    })
+}
+
+fn update_wrapped_heights(
+    elements: &[RenderElement],
+    specs: &mut [LayoutNodeSpec],
+    layout: &[LayoutNodeResult],
+    measure: &mut impl FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
+) -> Result<bool, String> {
+    let mut changed = false;
+    for ((element, spec), node) in elements.iter().zip(specs).zip(layout) {
+        match &element.content {
+            RenderContent::Children(children) => {
+                changed |=
+                    update_wrapped_heights(children, &mut spec.children, &node.children, measure)?;
             }
-
-            let layout_spec = LayoutNodeSpec {
-                style: LayoutStyle {
-                    direction,
-                    gap,
-                    padding,
-                    align_items,
-                    justify_content: JustifyContent::Center,
-                    width,
-                    height,
-                    fill_width: false,
-                    fill_height: false,
-                },
-                intrinsic_size: None,
-                children: child_specs,
-            };
-
-            Ok((
-                layout_spec,
-                RenderElement::Container {
-                    tag: spec.name,
-                    is_card: is_root_card,
-                    children: child_elems,
-                },
-            ))
+            RenderContent::Label {
+                text,
+                font_size,
+                weight,
+                ..
+            } => {
+                let intrinsic = spec
+                    .intrinsic_size
+                    .as_mut()
+                    .ok_or("label is missing its intrinsic size")?;
+                let width = element.content_rect(node.rect).width;
+                if spec.style.height.is_none() && width > 0.0 && width < intrinsic.width {
+                    let wrapped = validate_measured_size(
+                        element.tag,
+                        measure(text, *font_size, *weight, Some(width)),
+                    )?;
+                    // Widths in the supported Flexbox rows and columns do not depend on
+                    // height. Keep the natural width so the final layout uses this same box.
+                    if wrapped.height != intrinsic.height {
+                        intrinsic.height = wrapped.height;
+                        changed = true;
+                    }
+                }
+            }
         }
-        BuiltinElement::Text => {
-            let content = match node.positional_args.first() {
-                Some(expr) => component.eval(expr)?.into_arc_str(),
-                None => return Err("`Text` requires 1 positional argument".to_string()),
-            };
-            charge_frame_text_bytes(frame_text_used, "Text", content.len(), max_frame_text_bytes)?;
-            let font_size = arg_f32(component, node, "size", POSITIVE_FONT_SIZE)?.unwrap_or(16.0);
-            if !(font_size * 1.25).is_finite() {
-                return Err(format!(
-                    "element `Text` argument `size` ({font_size}) overflows line height"
-                ));
-            }
-            let weight = match arg_ident(node, "weight") {
-                Some("bold") => FontWeight::Bold,
-                Some("medium") => FontWeight::Medium,
-                _ => FontWeight::Regular,
-            };
-            let color = if font_size >= 30.0 {
-                Color::from_rgb8(56, 189, 248)
-            } else if font_size >= 20.0 {
-                Color::from_rgb8(248, 250, 252)
-            } else {
-                Color::from_rgb8(148, 163, 184)
-            };
+    }
+    Ok(changed)
+}
 
-            let measured =
-                validate_measured_size("Text", measure_text(&content, font_size, weight))?;
-            let intrinsic_width = checked_add_f32("Text", "measured width", measured.width, 4.0)?;
-            let intrinsic_height =
-                checked_add_f32("Text", "measured height", measured.height, 2.0)?;
-            let layout_spec = LayoutNodeSpec {
-                style: LayoutStyle::default(),
-                intrinsic_size: Some(Size {
-                    width: intrinsic_width,
-                    height: intrinsic_height,
-                }),
-                children: Vec::new(),
-            };
-            Ok((
-                layout_spec,
-                RenderElement::Text {
-                    content,
+struct FrameBuilder<'a, M> {
+    component: &'a mut LiveComponent,
+    styles: std::slice::Iter<'a, ResolvedStyle>,
+    next_button: usize,
+    text_bytes: usize,
+    text_limit: usize,
+    measure: &'a mut M,
+}
+
+impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, M> {
+    fn children(
+        &mut self,
+        nodes: &[ElementNode],
+    ) -> Result<(Vec<LayoutNodeSpec>, Vec<RenderElement>), String> {
+        let mut layouts = Vec::with_capacity(nodes.len());
+        let mut elements = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let (layout, element) = self.prepare(node)?;
+            layouts.push(layout);
+            elements.push(element);
+        }
+        Ok((layouts, elements))
+    }
+
+    fn prepare(&mut self, node: &ElementNode) -> Result<(LayoutNodeSpec, RenderElement), String> {
+        let spec = lookup_builtin_element(&node.tag)
+            .ok_or_else(|| format!("unsupported element `{}`", node.tag))?;
+        let style = *self
+            .styles
+            .next()
+            .ok_or("missing compiled style for view node")?;
+        let is_button = spec.kind == BuiltinElement::Button;
+        let fallback_padding = if is_button { 8.0 } else { 0.0 };
+        let px = self
+            .length(node, style.padding_x, PixelRange::Dimension)?
+            .unwrap_or(fallback_padding);
+        let py = if style.padding_y == style.padding_x {
+            px
+        } else {
+            self.length(node, style.padding_y, PixelRange::Dimension)?
+                .unwrap_or(fallback_padding)
+        };
+        let mut layout = LayoutNodeSpec {
+            style: LayoutStyle {
+                padding_x: Some(px),
+                padding_y: Some(py),
+                width: self.length(node, style.width, PixelRange::Dimension)?,
+                height: self.length(node, style.height, PixelRange::Dimension)?,
+                ..Default::default()
+            },
+            children: Vec::new(),
+            intrinsic_size: None,
+        };
+        let content = match spec.kind {
+            BuiltinElement::Column | BuiltinElement::Row => {
+                layout.style.direction = if spec.kind == BuiltinElement::Row {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                };
+                layout.style.gap = match node.named_args.iter().find(|a| a.name == "gap") {
+                    Some(arg) => self.number(node, arg, PixelRange::Dimension)?,
+                    None => 10.0,
+                };
+                layout.style.justify_content = JustifyContent::Center;
+                layout.style.align_items = match arg_ident(node, "align") {
+                    Some("center") => AlignItems::Center,
+                    Some("end") => AlignItems::End,
+                    Some("stretch") => AlignItems::Stretch,
+                    _ => AlignItems::Start,
+                };
+                let (children, elements) = self.children(&node.children)?;
+                layout.children = children;
+                RenderContent::Children(elements)
+            }
+            BuiltinElement::Text | BuiltinElement::Button => {
+                let expr = node
+                    .positional_args
+                    .first()
+                    .ok_or_else(|| format!("`{}` requires 1 positional argument", spec.name))?;
+                let text = self.component.eval(expr)?.into_arc_str();
+                charge_frame_text_bytes(
+                    &mut self.text_bytes,
+                    spec.name,
+                    text.len(),
+                    self.text_limit,
+                )?;
+                let font_size = self
+                    .length(node, style.size, PixelRange::FontSize)?
+                    .unwrap_or(16.0);
+                let weight = match style.weight.unwrap_or(StyleWeight::Regular) {
+                    StyleWeight::Bold => FontWeight::Bold,
+                    StyleWeight::Medium => FontWeight::Medium,
+                    StyleWeight::Regular => FontWeight::Regular,
+                };
+                layout.intrinsic_size = Some(validate_measured_size(
+                    spec.name,
+                    (self.measure)(&text, font_size, weight, None),
+                )?);
+                let button = is_button.then(|| {
+                    let id = self.next_button;
+                    self.next_button += 1;
+                    let action = node
+                        .named_args
+                        .iter()
+                        .find(|a| a.name == "on_click")
+                        .map(|a| a.value.clone());
+                    (id, action)
+                });
+                RenderContent::Label {
+                    text,
                     font_size,
                     weight,
-                    color,
-                },
-            ))
+                    button,
+                }
+            }
+        };
+        Ok((
+            layout,
+            RenderElement {
+                tag: spec.name,
+                style,
+                padding: (px, py),
+                content,
+            },
+        ))
+    }
+
+    fn length(
+        &mut self,
+        node: &ElementNode,
+        length: Option<StyleLength>,
+        range: PixelRange,
+    ) -> Result<Option<f32>, String> {
+        match length {
+            None => Ok(None),
+            Some(StyleLength::Px(px)) => Ok(Some(px)),
+            Some(StyleLength::Argument(i)) => {
+                let arg = node
+                    .named_args
+                    .get(i)
+                    .ok_or("missing compiled style argument")?;
+                self.number(node, arg, range).map(Some)
+            }
         }
-        BuiltinElement::Button => {
-            let label = match node.positional_args.first() {
-                Some(expr) => component.eval(expr)?.into_arc_str(),
-                None => return Err("`Button` requires 1 positional argument".to_string()),
-            };
-            charge_frame_text_bytes(frame_text_used, "Button", label.len(), max_frame_text_bytes)?;
-            let action = node
-                .named_args
-                .iter()
-                .find(|a| a.name == "on_click")
-                .map(|a| a.value.clone());
+    }
 
-            let text_size =
-                validate_measured_size("Button", measure_text(&label, 15.0, FontWeight::Medium))?;
-            let btn_width =
-                checked_add_f32("Button", "measured width", text_size.width, 36.0)?.max(88.0);
-            let btn_height =
-                checked_add_f32("Button", "measured height", text_size.height, 20.0)?.max(40.0);
-
-            let button_index = *button_counter;
-            *button_counter += 1;
-
-            let layout_spec = LayoutNodeSpec {
-                style: LayoutStyle::default(),
-                intrinsic_size: Some(Size {
-                    width: btn_width,
-                    height: btn_height,
-                }),
-                children: Vec::new(),
-            };
-            Ok((
-                layout_spec,
-                RenderElement::Button {
-                    button_index,
-                    label,
-                    action,
-                },
-            ))
-        }
+    fn number(
+        &mut self,
+        node: &ElementNode,
+        arg: &weft_syntax::NamedArg,
+        range: PixelRange,
+    ) -> Result<f32, String> {
+        let value = match self.component.eval(&arg.value)? {
+            Value::Int(v) => v as f64,
+            Value::Float(v) => v,
+            other => {
+                return Err(format!(
+                    "element `{}` argument `{}` expected number, found `{other}`",
+                    node.tag, arg.name
+                ))
+            }
+        };
+        checked_f32_value(&node.tag, &arg.name, value, range)
     }
 }
 
@@ -1407,27 +1396,20 @@ fn emit_element(
     display_list: &mut DisplayList,
     hit_buttons: &mut Vec<HitButton>,
 ) -> Result<(), String> {
-    match elem {
-        RenderElement::Container {
-            tag,
-            is_card,
-            children,
-        } => {
-            let rect = validate_rect(tag, layout.rect)?;
-            if is_card {
-                display_list.push(PaintCommand::FillRoundedRect {
-                    rect,
-                    radius: 16.0,
-                    color: Color::from_rgb8(30, 41, 59),
-                });
-                display_list.push(PaintCommand::StrokeRoundedRect {
-                    rect,
-                    radius: 16.0,
-                    stroke_width: 1.0,
-                    color: Color::from_rgb8(51, 65, 85),
-                });
-            }
-            for (child, child_layout) in children.into_iter().zip(layout.children.iter()) {
+    let rect = validate_rect(elem.tag, layout.rect)?;
+    let style = elem.style;
+    let border = style
+        .border
+        .map(|b| (b.width, Color::from_rgba8(b.color.0)));
+    let bg = elem
+        .background(hovered_button, pressed_button)
+        .map(|c| Color::from_rgba8(c.0));
+    let content_rect = elem.content_rect(rect);
+    let radius = style.radius.unwrap_or(0.0);
+    match elem.content {
+        RenderContent::Children(children) => {
+            display_list.paint_box(rect, radius, bg, border);
+            for (child, child_layout) in children.into_iter().zip(&layout.children) {
                 emit_element(
                     child,
                     child_layout,
@@ -1437,103 +1419,35 @@ fn emit_element(
                     hit_buttons,
                 )?;
             }
-            Ok(())
         }
-        RenderElement::Text {
-            content,
+        RenderContent::Label {
+            text,
             font_size,
             weight,
-            color,
+            button,
         } => {
-            let rect = validate_rect("Text", layout.rect)?;
+            if let Some((index, action)) = button {
+                hit_buttons.push(HitButton {
+                    index,
+                    action,
+                    rect,
+                });
+            }
+            display_list.paint_box(rect, radius, bg, border);
             display_list.push(PaintCommand::DrawText {
-                rect,
-                text: content,
+                rect: content_rect,
+                text,
                 font_size,
                 weight,
-                color,
+                color: style
+                    .color
+                    .map(|c| Color::from_rgba8(c.0))
+                    .unwrap_or(Color::WHITE),
                 align: TextAlign::Center,
             });
-            Ok(())
-        }
-        RenderElement::Button {
-            button_index,
-            label,
-            action,
-        } => {
-            let rect = validate_rect("Button", layout.rect)?;
-            let is_pressed = pressed_button == Some(button_index);
-            let is_hovered = hovered_button == Some(button_index);
-            let is_primary = label.starts_with('+');
-
-            let fill = if is_pressed {
-                if is_primary {
-                    Color::from_rgb8(2, 132, 199)
-                } else {
-                    Color::from_rgb8(51, 65, 85)
-                }
-            } else if is_hovered {
-                if is_primary {
-                    Color::from_rgb8(56, 189, 248)
-                } else {
-                    Color::from_rgb8(71, 85, 105)
-                }
-            } else if is_primary {
-                Color::from_rgb8(14, 165, 233)
-            } else {
-                Color::from_rgb8(51, 65, 85)
-            };
-
-            display_list.push(PaintCommand::FillRoundedRect {
-                rect,
-                radius: 10.0,
-                color: fill,
-            });
-            display_list.push(PaintCommand::StrokeRoundedRect {
-                rect,
-                radius: 10.0,
-                stroke_width: 1.0,
-                color: Color::rgba(1.0, 1.0, 1.0, 0.08),
-            });
-            display_list.push(PaintCommand::DrawText {
-                rect,
-                text: label,
-                font_size: 15.0,
-                weight: FontWeight::Medium,
-                color: Color::from_rgb8(248, 250, 252),
-                align: TextAlign::Center,
-            });
-
-            hit_buttons.push(HitButton {
-                index: button_index,
-                rect,
-                action,
-            });
-            Ok(())
         }
     }
-}
-
-fn arg_f32(
-    component: &mut LiveComponent,
-    node: &ElementNode,
-    name: &str,
-    range: GeomRange,
-) -> Result<Option<f32>, String> {
-    let Some(arg) = node.named_args.iter().find(|a| a.name == name) else {
-        return Ok(None);
-    };
-    let raw = match component.eval(&arg.value)? {
-        Value::Int(v) => v as f64,
-        Value::Float(v) => v,
-        other => {
-            return Err(format!(
-                "element `{}` argument `{name}` expected number, found `{other}`",
-                node.tag
-            ));
-        }
-    };
-    checked_f32_value(&node.tag, name, raw, range).map(Some)
+    Ok(())
 }
 
 fn arg_ident<'a>(node: &'a ElementNode, name: &str) -> Option<&'a str> {
@@ -1708,7 +1622,7 @@ impl FrameCoordinator {
         diag_out: &mut impl Write,
     ) -> Result<(DisplayList, Vec<HitButton>), RenderStepOutcome>
     where
-        M: FnMut(&str, f32, FontWeight) -> Size,
+        M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
     {
         // Sync window scale factor BEFORE any early return so a failed/NeedsRedraw candidate
         // frame at a newly observed DPI still suspends stale clicks immediately.
@@ -1789,7 +1703,7 @@ impl FrameCoordinator {
         present: P,
     ) -> RenderStepOutcome
     where
-        M: FnMut(&str, f32, FontWeight) -> Size,
+        M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
         P: FnOnce(&DisplayList) -> Result<FrameStatus, String>,
     {
         let mut sink = Vec::new();
@@ -1811,7 +1725,7 @@ impl FrameCoordinator {
         diag_out: &mut impl Write,
     ) -> RenderStepOutcome
     where
-        M: FnMut(&str, f32, FontWeight) -> Size,
+        M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
         P: FnOnce(&DisplayList) -> Result<FrameStatus, String>,
     {
         self.render_step_with_scale_and_diag(
@@ -1833,7 +1747,7 @@ impl FrameCoordinator {
         diag_out: &mut impl Write,
     ) -> RenderStepOutcome
     where
-        M: FnMut(&str, f32, FontWeight) -> Size,
+        M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
         P: FnOnce(&DisplayList) -> Result<FrameStatus, String>,
     {
         let (display_list, candidate_buttons) =
@@ -1898,7 +1812,13 @@ impl FrameCoordinator {
 /// Host seam shared directly by production `WeftApp::render` and headless redraw tests.
 trait RedrawHost {
     fn poll_device_health(&mut self) -> Result<bool, String>;
-    fn measure_text(&mut self, text: &str, font_size: f32, weight: FontWeight) -> Size;
+    fn measure_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        max_width: Option<f32>,
+    ) -> Size;
     fn present_frame(
         &mut self,
         display_list: &DisplayList,
@@ -1953,7 +1873,7 @@ fn drive_window_redraw(
     let (display_list, candidate_buttons) = match coordinator.prepare_candidate_frame(
         viewport,
         scale_factor,
-        |text, size, weight| host.measure_text(text, size, weight),
+        |text, size, weight, width| host.measure_text(text, size, weight, width),
         diag_out,
     ) {
         Ok(built) => built,
@@ -1979,9 +1899,15 @@ impl RedrawHost for GpuRedrawHost<'_> {
         }
     }
 
-    fn measure_text(&mut self, text: &str, font_size: f32, weight: FontWeight) -> Size {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        max_width: Option<f32>,
+    ) -> Size {
         match self.text_engine.as_mut() {
-            Some(te) => te.measure(text, font_size, weight, None),
+            Some(te) => te.measure(text, font_size, weight, max_width),
             None => Size {
                 width: 0.0,
                 height: 0.0,
@@ -2058,7 +1984,7 @@ impl WeftApp {
         };
         let scale_factor = window.scale_factor();
         let phys = window.inner_size();
-        let bg = Color::from_rgb8(15, 23, 42);
+        let bg = Color::from_rgb8(24, 24, 24);
 
         let mut host = GpuRedrawHost {
             renderer: &mut self.renderer,
@@ -2475,7 +2401,7 @@ mod tests {
     use std::cell::Cell;
     use weft_compiler::{analyze_source, BUILTIN_ELEMENTS};
 
-    fn dummy_measure(text: &str, size: f32, _: FontWeight) -> Size {
+    fn dummy_measure(text: &str, size: f32, _: FontWeight, _: Option<f32>) -> Size {
         Size {
             width: text.len() as f32 * size * 0.55,
             height: size * 1.25,
@@ -2722,7 +2648,7 @@ mod tests {
             &h_an.module.components[0],
         )
         .unwrap();
-        let err = build_frame(&mut h_live, vp, None, None, |_, _, _| {
+        let err = build_frame(&mut h_live, vp, None, None, |_, _, _, _| {
             measure_called.set(true);
             Size {
                 width: 10.0,
@@ -2781,7 +2707,7 @@ mod tests {
         let (_, btns) = build_frame(&mut dl, vp, None, None, dummy_measure).unwrap();
         dl.run_action(btns[0].action.as_ref().unwrap()).unwrap();
         measure_called.set(false);
-        assert!(build_frame(&mut dl, vp, None, None, |_, _, _| {
+        assert!(build_frame(&mut dl, vp, None, None, |_, _, _, _| {
             measure_called.set(true);
             Size {
                 width: 10.0,
@@ -2797,7 +2723,7 @@ mod tests {
         let mut ol =
             LiveComponent::new(oa.document.components[0].clone(), &oa.module.components[0])
                 .unwrap();
-        assert!(build_frame(&mut ol, vp, None, None, |_, _, _| Size {
+        assert!(build_frame(&mut ol, vp, None, None, |_, _, _, _| Size {
             width: f32::MAX,
             height: 20.0
         })
@@ -2961,10 +2887,12 @@ mod tests {
         };
         for spec in BUILTIN_ELEMENTS {
             let body = match spec.kind {
-                BuiltinElement::Column => "Column {}".to_string(),
-                BuiltinElement::Row => "Row {}".to_string(),
-                BuiltinElement::Text => "Text(\"hi\")".to_string(),
-                BuiltinElement::Button => "Button(\"ok\")".to_string(),
+                BuiltinElement::Column | BuiltinElement::Row => format!(
+                    r#"{0} {{}} {0} {{ Text("child") }} {0}.width(8).height(4).bg(#12345600) {{}}"#,
+                    spec.name
+                ),
+                BuiltinElement::Text => r#"Text("plain") Text("large", size: 36)"#.to_owned(),
+                BuiltinElement::Button => r#"Button("+1") Button("Reset")"#.to_owned(),
             };
             let src = format!("component Sample {{ view {{ {body} }} }}");
             let analysis = analyze_source(&src);
@@ -2979,16 +2907,53 @@ mod tests {
                 &analysis.module.components[0],
             )
             .unwrap();
-            let (dl, _) = build_frame(&mut live, vp, None, None, dummy_measure)
+            let (dl, hits) = build_frame(&mut live, vp, None, None, dummy_measure)
                 .unwrap_or_else(|e| panic!("builtin `{}` failed build_frame: {e}", spec.name));
-            assert!(!dl.commands().is_empty());
+            match spec.kind {
+                BuiltinElement::Column | BuiltinElement::Row => {
+                    assert!(hits.is_empty());
+                    assert!(matches!(dl.commands(), [
+                        PaintCommand::DrawText { text, .. },
+                        PaintCommand::FillRoundedRect { rect, radius: 0.0, color },
+                    ] if text.as_ref() == "child" && (rect.width, rect.height) == (8.0, 4.0)
+                        && *color == Color::from_rgba8([0x12, 0x34, 0x56, 0])));
+                }
+                BuiltinElement::Text => {
+                    assert!(hits.is_empty());
+                    assert_eq!(dl.commands().len(), 2);
+                    for (cmd, (label, size)) in
+                        dl.commands().iter().zip([("plain", 16.0), ("large", 36.0)])
+                    {
+                        assert!(matches!(cmd, PaintCommand::DrawText {
+                            text, color, font_size, weight: FontWeight::Regular, ..
+                        } if text.as_ref() == label && *font_size == size && *color == Color::WHITE));
+                    }
+                }
+                BuiltinElement::Button => {
+                    assert_eq!(hits.len(), 2);
+                    assert_eq!(dl.commands().len(), 4);
+                    let (pairs, _) = dl.commands().as_chunks::<2>();
+                    for ((pair, hit), label) in pairs.iter().zip(&hits).zip(["+1", "Reset"]) {
+                        assert!(matches!(pair, [
+                            PaintCommand::FillRoundedRect { rect, radius: 0.0, color: fill },
+                            PaintCommand::DrawText { rect: content, text, color, font_size: 16.0, weight: FontWeight::Regular, .. },
+                        ] if *rect == hit.rect && *fill == Color::from_rgb8(80, 80, 80)
+                            && *content == rect.inset(8.0, 8.0) && text.as_ref() == label && *color == Color::WHITE));
+                        assert_eq!(
+                            hit_test_buttons(&hits, hit.rect.x, hit.rect.y),
+                            Some(hit.index)
+                        );
+                    }
+                }
+            }
         }
     }
 
     #[test]
     fn headless_frame_builder_computes_display_list_and_hit_targets() {
-        let src = include_str!("../../../examples/counter/app.wf");
-        let analysis = analyze_source(src);
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/app.wf");
+        let analysis = weft_compiler::analyze_file(&path).unwrap();
         assert!(
             analysis.diagnostics.is_empty(),
             "example counter app.wf failed validation: {:?}",
@@ -3018,6 +2983,227 @@ mod tests {
         live.run_action(plus_action).unwrap();
         assert_eq!(live.eval(&Expr::Ident("count".into())), Ok(Value::Int(1)));
         assert_eq!(live.eval(&Expr::Ident("doubled".into())), Ok(Value::Int(2)));
+    }
+
+    #[test]
+    fn split_counter_resolves_palette_for_normal_hover_and_updated_frames() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/app.wf");
+        let analysis = weft_compiler::analyze_file(&path).unwrap();
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let mut live = LiveComponent::new(
+            analysis.document.components[0].clone(),
+            &analysis.module.components[0],
+        )
+        .unwrap();
+        let vp = Size {
+            width: 560.0,
+            height: 380.0,
+        };
+        let (normal, buttons) = build_frame(&mut live, vp, None, None, dummy_measure).unwrap();
+        assert_eq!(buttons.len(), 3);
+        let fill = |list: &DisplayList, rect: Rect| {
+            list.commands().iter().find_map(|c| match c {
+                PaintCommand::FillRoundedRect {
+                    rect: r,
+                    color,
+                    radius,
+                } if *r == rect => Some((*color, *radius)),
+                _ => None,
+            })
+        };
+        for (button, color) in
+            buttons
+                .iter()
+                .zip([[51, 65, 85, 255], [14, 165, 233, 255], [153, 27, 27, 255]])
+        {
+            assert_eq!(
+                fill(&normal, button.rect),
+                Some((Color::from_rgba8(color), 10.0))
+            );
+        }
+        assert!(
+            matches!(normal.commands()[0], PaintCommand::FillRoundedRect { radius: 16.0, color, .. }
+            if color == Color::from_rgb8(30,41,59))
+        );
+        assert!(matches!(
+            normal.commands()[1],
+            PaintCommand::StrokeRoundedRect {
+                radius: 15.5,
+                stroke_width: 1.0,
+                ..
+            }
+        ));
+        live.run_action(buttons[1].action.as_ref().unwrap())
+            .unwrap();
+        let (hovered, _) = build_frame(&mut live, vp, Some(1), Some(1), dummy_measure).unwrap();
+        assert_eq!(
+            fill(&hovered, buttons[1].rect),
+            Some((Color::from_rgb8(56, 189, 248), 10.0))
+        );
+        assert!(hovered
+            .commands()
+            .iter()
+            .any(|c| matches!(c, PaintCommand::DrawText {
+            text, color, font_size: 36.0, weight: FontWeight::Bold, ..
+        } if text.as_ref() == "Count: 1" && *color == Color::from_rgb8(56,189,248))));
+    }
+
+    #[test]
+    fn partial_legacy_padding_stays_reactive_after_style_flattening() {
+        let src = r#"component C {
+            state p = 3
+            state zero = 0
+            view { Column(padding: p, width: 1 / zero).padding_x(12).width(160).bg(#abc) {
+                Button("Grow", on_click: { p = p + 5 }).width(80).height(30)
+            } }
+        }"#;
+        let out = analyze_source(src);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let mut live = LiveComponent::new(
+            out.document.components[0].clone(),
+            &out.module.components[0],
+        )
+        .unwrap();
+        let vp = Size {
+            width: 320.0,
+            height: 180.0,
+        };
+        for padding_y in [3.0, 8.0] {
+            let (dl, buttons) = build_frame(&mut live, vp, None, None, dummy_measure).unwrap();
+            let PaintCommand::FillRoundedRect { rect, .. } = dl.commands()[0] else {
+                panic!("missing container fill")
+            };
+            let child = &buttons[0];
+            assert_eq!(rect.width, 160.0);
+            assert_eq!(rect.height, 30.0 + padding_y * 2.0);
+            assert_eq!(
+                (child.rect.x - rect.x, child.rect.y - rect.y),
+                (12.0, padding_y)
+            );
+            live.run_action(child.action.as_ref().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn measurement_and_paint_use_the_same_style_and_inset_content_box() {
+        let src = r#"style label { padding: 7 padding_y: 3 size: 21 bold: true color: #1a2b3c80 border: (2, #f80) }
+            component C { view { Button("Go").use(label).width(80).height(40) } }"#;
+        let out = analyze_source(src);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let mut live = LiveComponent::new(
+            out.document.components[0].clone(),
+            &out.module.components[0],
+        )
+        .unwrap();
+        let (dl, hits) = build_frame(
+            &mut live,
+            Size {
+                width: 200.0,
+                height: 100.0,
+            },
+            None,
+            None,
+            |text, size, weight, _| {
+                assert_eq!((text, size, weight), ("Go", 21.0, FontWeight::Bold));
+                Size {
+                    width: 30.0,
+                    height: 25.0,
+                }
+            },
+        )
+        .unwrap();
+        let rect = hits[0].rect;
+        assert_eq!((rect.width, rect.height), (80.0, 40.0));
+        assert!(
+            matches!(dl.commands()[1], PaintCommand::FillRoundedBorder { rect: r, width:2.0, color, .. }
+            if r == rect && color == Color::from_rgb8(255,136,0))
+        );
+        assert!(
+            matches!(dl.commands()[2], PaintCommand::DrawText { rect: r, font_size: 21.0, weight: FontWeight::Bold, color, .. }
+            if r == rect.inset(7.0,3.0) && color == Color::from_rgba8([26,43,60,128]))
+        );
+    }
+
+    #[test]
+    fn wrapped_labels_follow_their_padded_width_and_reactive_parent() {
+        let src = r#"component C {
+            state w = 64
+            view {
+                Column(width: w, gap: 0, align: stretch) {
+                    Text("auto text").padding_x(4).padding_y(2)
+                    Text("fixed text").width(64).padding_x(4).padding_y(2)
+                    Button("save file", on_click: { w = 160 }).width(64).padding_x(4).padding_y(2)
+                    Text("next")
+                    Text("fixed height").width(32).height(8)
+                    Text("zero content").width(8).padding_x(4)
+                }
+            }
+        }"#;
+        let analysis = analyze_source(src);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let mut live = LiveComponent::new(
+            analysis.document.components[0].clone(),
+            &analysis.module.components[0],
+        )
+        .unwrap();
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        for (parent_width, auto_height) in [(64.0, 20.0), (160.0, 10.0)] {
+            let mut remeasured = Vec::new();
+            let (list, hits) = build_frame(&mut live, viewport, None, None, |text, _, _, limit| {
+                let natural = text.len() as f32 * 8.0;
+                if let Some(width) = limit {
+                    assert_eq!(width, 56.0);
+                    remeasured.push(text.to_owned());
+                }
+                let width = limit.unwrap_or(natural);
+                Size {
+                    width: width.min(natural),
+                    height: (natural / width).ceil() * 10.0,
+                }
+            })
+            .unwrap();
+            let text_boxes: Vec<_> = list
+                .commands()
+                .iter()
+                .filter_map(|command| match command {
+                    PaintCommand::DrawText { rect, .. } => Some(*rect),
+                    _ => None,
+                })
+                .collect();
+            let [auto, fixed, button, next, short, empty] = text_boxes[..] else {
+                panic!("expected six labels, got {text_boxes:?}");
+            };
+            assert_eq!((auto.width, auto.height), (parent_width - 8.0, auto_height));
+            assert_eq!((fixed.width, fixed.height), (56.0, 20.0));
+            assert_eq!(fixed.y, auto.y + auto.height + 4.0);
+            assert_eq!(button, hits[0].rect.inset(4.0, 2.0));
+            assert_eq!((button.width, button.height), (56.0, 20.0));
+            assert_eq!(hits[0].rect.y, fixed.y + fixed.height + 2.0);
+            assert_eq!(next.y, hits[0].rect.y + hits[0].rect.height);
+            assert_eq!(hit_test_buttons(&hits, button.x, next.y - 1.0), Some(0));
+            assert_eq!(hit_test_buttons(&hits, button.x, next.y), None);
+            assert_eq!(short.height, 8.0);
+            assert_eq!(empty.width, 0.0);
+            let expected: &[&str] = if parent_width == 64.0 {
+                &["auto text", "fixed text", "save file"]
+            } else {
+                &["fixed text", "save file"]
+            };
+            assert_eq!(remeasured, expected);
+            live.run_action(hits[0].action.as_ref().unwrap()).unwrap();
+        }
     }
 
     #[test]
@@ -3054,7 +3240,7 @@ mod tests {
         assert_eq!(tiny_underflow as f32, 0.0_f32);
 
         let err =
-            checked_f32_value("Text", "size", tiny_underflow, POSITIVE_FONT_SIZE).unwrap_err();
+            checked_f32_value("Text", "size", tiny_underflow, PixelRange::FontSize).unwrap_err();
         assert!(err.contains("Text") && err.contains("size"), "{err}");
 
         // Smallest positive representable f32 and legal zero gap are accepted
@@ -3063,12 +3249,12 @@ mod tests {
                 "Text",
                 "size",
                 f64::from(f32::from_bits(1)),
-                POSITIVE_FONT_SIZE
+                PixelRange::FontSize
             ),
             Ok(f32::from_bits(1))
         );
         assert_eq!(
-            checked_f32_value("Column", "gap", 0.0, NON_NEGATIVE_DIM),
+            checked_f32_value("Column", "gap", 0.0, PixelRange::Dimension),
             Ok(0.0)
         );
 
@@ -3103,7 +3289,7 @@ mod tests {
         let (_, btns) = build_frame(&mut live, vp, None, None, dummy_measure).unwrap();
         live.run_action(btns[0].action.as_ref().unwrap()).unwrap();
         let measured = Cell::new(false);
-        let err = build_frame(&mut live, vp, None, None, |_, _, _| {
+        let err = build_frame(&mut live, vp, None, None, |_, _, _, _| {
             measured.set(true);
             Size {
                 width: 10.0,
@@ -3645,9 +3831,9 @@ mod tests {
             None,
             None,
             64,
-            |text, size, weight| {
+            |text, size, weight, width| {
                 measure_calls.set(measure_calls.get() + 1);
-                dummy_measure(text, size, weight)
+                dummy_measure(text, size, weight, width)
             },
         )
         .unwrap_err();
@@ -4032,7 +4218,7 @@ mod tests {
             None,
             None,
             12,
-            |text, size, _| Size {
+            |text, size, _, _| Size {
                 width: text.len() as f32 * size * 0.5,
                 height: size * 1.2,
             },
@@ -4061,7 +4247,7 @@ mod tests {
             None,
             None,
             10,
-            |text, size, _| Size {
+            |text, size, _, _| Size {
                 width: text.len() as f32 * size * 0.5,
                 height: size * 1.2,
             },
@@ -4340,7 +4526,7 @@ mod tests {
                 },
                 None,
                 None,
-                |text, size, _| Size {
+                |text, size, _, _| Size {
                     width: text.len() as f32 * size * 0.5,
                     height: size * 1.2,
                 },
@@ -4565,7 +4751,13 @@ mod tests {
                 self.health.clone()
             }
 
-            fn measure_text(&mut self, text: &str, font_size: f32, _: FontWeight) -> Size {
+            fn measure_text(
+                &mut self,
+                text: &str,
+                font_size: f32,
+                _: FontWeight,
+                _: Option<f32>,
+            ) -> Size {
                 Size {
                     width: text.len() as f32 * font_size * 0.5,
                     height: font_size * 1.2,

@@ -1,5 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+mod modules;
+mod numeric;
+pub use numeric::Number;
+mod style;
+pub use modules::{
+    analyze_entry, analyze_entry_with_style_source, analyze_file, analyze_module, FileResolver,
+    MemoryResolver, SourceResolver,
+};
+pub use style::{
+    Border, PixelRange, ResolvedStyle, StyleLength, StyleProperty, StyleSource, StyleTable,
+    StyleWeight, MAX_FONT_SIZE, MAX_LAYOUT_DIM,
+};
+
 use weft_syntax::{
     parse, BinOp, ComponentDecl, Diagnostic, Document, ElementNode, Expr, FieldDecl, FieldKind,
     Span, ViewBlockState,
@@ -117,6 +130,18 @@ pub struct AnalysisOutput {
 
 /// Parse and semantically analyze a `.wf` source string.
 pub fn analyze_source(src: &str) -> AnalysisOutput {
+    if src.len() > modules::FILE_BYTES {
+        let document = Document::default();
+        return AnalysisOutput {
+            module: compile(&document),
+            document,
+            diagnostics: vec![Diagnostic::coded(
+                "module.limit",
+                "module source byte limit exceeded",
+                Span::new(0, src.len()),
+            )],
+        };
+    }
     let parsed = parse(src);
     let module = compile(&parsed.document);
     let mut diagnostics = parsed.diagnostics;
@@ -132,6 +157,7 @@ pub fn analyze_source(src: &str) -> AnalysisOutput {
 #[derive(Debug, Clone)]
 pub struct CompiledModule {
     pub components: Vec<CompiledComponent>,
+    pub visible_styles: StyleTable,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -152,6 +178,8 @@ pub struct CompiledComponent {
     pub derived_order: Vec<String>,
     /// View bindings: (element tag + path) -> reactive dependencies it reads.
     pub view_bindings: Vec<ViewBinding>,
+    /// One flattened style per view node in AST preorder (including unbound nodes).
+    pub node_styles: Vec<ResolvedStyle>,
 }
 
 #[derive(Debug, Clone)]
@@ -162,23 +190,45 @@ pub struct ViewBinding {
 }
 
 pub fn compile(document: &Document) -> CompiledModule {
-    let mut diagnostics = Vec::new();
+    let diagnostics = document
+        .imports
+        .iter()
+        .map(|import| {
+            Diagnostic::coded(
+                "module.resolver",
+                "import requires a module source resolver",
+                import.span,
+            )
+        })
+        .collect();
+    compile_with_imports(document, StyleTable::new(), diagnostics, None)
+}
+
+fn compile_with_imports(
+    document: &Document,
+    imports: StyleTable,
+    mut diagnostics: Vec<Diagnostic>,
+    trace: Option<&mut style::StyleTrace>,
+) -> CompiledModule {
+    let visible_styles = style::resolve_definitions(document, imports, &mut diagnostics, trace);
     let mut seen_components = BTreeSet::new();
     let mut components = Vec::new();
 
     for comp in &document.components {
         if !seen_components.insert(comp.name.clone()) {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "name.duplicate",
                 format!("duplicate component `{}`", comp.name),
                 comp.span,
             ));
             continue;
         }
-        components.push(compile_component(comp, &mut diagnostics));
+        components.push(compile_component(comp, &visible_styles, &mut diagnostics));
     }
 
     CompiledModule {
         components,
+        visible_styles,
         diagnostics,
     }
 }
@@ -189,7 +239,11 @@ struct PendingField {
     ty: Option<ValueType>,
 }
 
-fn compile_component(comp: &ComponentDecl, diagnostics: &mut Vec<Diagnostic>) -> CompiledComponent {
+fn compile_component(
+    comp: &ComponentDecl,
+    styles: &StyleTable,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CompiledComponent {
     let mut scope: BTreeMap<String, PendingField> = BTreeMap::new();
     let mut declared_so_far: BTreeMap<String, PendingField> = BTreeMap::new();
     let mut derived_fields: Vec<&FieldDecl> = Vec::new();
@@ -198,7 +252,8 @@ fn compile_component(comp: &ComponentDecl, diagnostics: &mut Vec<Diagnostic>) ->
     // Pass 1: validate field uniqueness, type annotations, and prop/state initializers in source order.
     for field in &comp.fields {
         if scope.contains_key(&field.name) {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "name.duplicate",
                 format!("duplicate field `{}` in component", field.name),
                 field.span,
             ));
@@ -209,7 +264,8 @@ fn compile_component(comp: &ComponentDecl, diagnostics: &mut Vec<Diagnostic>) ->
             Some(name) => match ValueType::from_annotation(name) {
                 Some(ty) => Some(ty),
                 None => {
-                    diagnostics.push(Diagnostic::new(
+                    diagnostics.push(Diagnostic::coded(
+                        "type.unknown",
                         format!(
                             "unknown type `{name}` on field `{}` (expected int, float, string, or bool)",
                             field.name
@@ -231,7 +287,8 @@ fn compile_component(comp: &ComponentDecl, diagnostics: &mut Vec<Diagnostic>) ->
             let resolved_ty = match (annotated_ty, inferred_ty) {
                 (Some(ann), Some(inf)) => {
                     if !is_assignable(ann, inf) {
-                        diagnostics.push(Diagnostic::new(
+                        diagnostics.push(Diagnostic::coded(
+                            "type.mismatch",
                             format!(
                                 "type mismatch on field `{}`: declared `{}`, initializer has type `{}`",
                                 field.name,
@@ -247,7 +304,8 @@ fn compile_component(comp: &ComponentDecl, diagnostics: &mut Vec<Diagnostic>) ->
                 (None, Some(inf)) => Some(inf),
                 (None, None) => {
                     if field.ty.is_none() && field.init.is_none() {
-                        diagnostics.push(Diagnostic::new(
+                        diagnostics.push(Diagnostic::coded(
+                            "field.initializer",
                             format!(
                                 "field `{}` requires a type annotation or initializer",
                                 field.name
@@ -286,7 +344,8 @@ fn compile_component(comp: &ComponentDecl, diagnostics: &mut Vec<Diagnostic>) ->
         if let Some(init) = &field.init {
             init.collect_identifiers(&mut refs);
         } else {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "field.initializer",
                 format!(
                     "derived field `{}` must have an initializer expression",
                     field.name
@@ -319,7 +378,8 @@ fn compile_component(comp: &ComponentDecl, diagnostics: &mut Vec<Diagnostic>) ->
         match (annotated_ty, inferred_ty) {
             (Some(ann), Some(inf)) => {
                 if !is_assignable(ann, inf) {
-                    diagnostics.push(Diagnostic::new(
+                    diagnostics.push(Diagnostic::coded(
+                        "type.mismatch",
                         format!(
                             "type mismatch on derived field `{}`: declared `{}`, expression has type `{}`",
                             field.name,
@@ -342,25 +402,30 @@ fn compile_component(comp: &ComponentDecl, diagnostics: &mut Vec<Diagnostic>) ->
     // Pass 4: validate view tree elements (per-element positional args, named args, and children)
     // and collect reactive bindings.
     let mut view_bindings = Vec::new();
+    let mut node_styles = Vec::new();
     for (idx, node) in comp.view.iter().enumerate() {
         validate_and_collect_view(
             node,
             &format!("view[{idx}]"),
             &scope,
             &mut view_bindings,
+            styles,
+            &mut node_styles,
             diagnostics,
         );
     }
 
     match comp.view_state {
         ViewBlockState::Missing => {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "view.missing",
                 format!("component `{}` has no `view` block", comp.name),
                 Span::new(comp.span.start, comp.span.end),
             ));
         }
         ViewBlockState::Present if comp.view.is_empty() => {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "view.empty",
                 format!("component `{}` has an empty `view` block", comp.name),
                 Span::new(comp.span.start, comp.span.end),
             ));
@@ -387,6 +452,7 @@ fn compile_component(comp: &ComponentDecl, diagnostics: &mut Vec<Diagnostic>) ->
         derived_deps,
         derived_order: topo_order,
         view_bindings,
+        node_styles,
     }
 }
 
@@ -409,7 +475,8 @@ fn check_expr(
             expr.collect_identifiers(&mut refs);
             for ident in refs {
                 if !scope.contains_key(&ident) {
-                    diagnostics.push(Diagnostic::new(
+                    diagnostics.push(Diagnostic::coded(
+                        "name.undefined",
                         format!("undefined identifier `{ident}` in string interpolation"),
                         span,
                     ));
@@ -420,7 +487,8 @@ fn check_expr(
         Expr::Ident(name) => match scope.get(name) {
             Some(field) => field.ty,
             None => {
-                diagnostics.push(Diagnostic::new(
+                diagnostics.push(Diagnostic::coded(
+                    "name.undefined",
                     format!("undefined identifier `{name}`"),
                     span,
                 ));
@@ -436,7 +504,11 @@ fn check_expr(
                         if matches!(op, BinOp::Div)
                             && matches!(rhs.as_ref(), Expr::Int(0) | Expr::Float(0.0))
                         {
-                            diagnostics.push(Diagnostic::new("division by zero", span));
+                            diagnostics.push(Diagnostic::coded(
+                                "number.division_by_zero",
+                                "division by zero",
+                                span,
+                            ));
                         }
                         if lt == ValueType::Float || rt == ValueType::Float {
                             Some(ValueType::Float)
@@ -444,7 +516,8 @@ fn check_expr(
                             Some(ValueType::Int)
                         }
                     } else {
-                        diagnostics.push(Diagnostic::new(
+                        diagnostics.push(Diagnostic::coded(
+                            "type.mismatch",
                             format!(
                                 "binary operator `{op:?}` requires numeric operands, found `{}` and `{}`",
                                 lt.label(),
@@ -459,7 +532,8 @@ fn check_expr(
             }
         }
         Expr::ActionBlock(_) => {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "action.context",
                 "action block is only valid in event handlers such as `on_click`",
                 span,
             ));
@@ -571,7 +645,8 @@ fn analyze_derived_graph<'a>(
                         for &member in &component {
                             if cyclic.insert(member) {
                                 let span = spans.get(member).copied().unwrap_or_default();
-                                diagnostics.push(Diagnostic::new(
+                                diagnostics.push(Diagnostic::coded(
+                                    "reactive.cycle",
                                     format!(
                                         "circular dependency detected involving derived field `{member}`"
                                     ),
@@ -596,6 +671,8 @@ fn validate_and_collect_view(
     path: &str,
     scope: &BTreeMap<String, PendingField>,
     out: &mut Vec<ViewBinding>,
+    styles: &StyleTable,
+    node_styles: &mut Vec<ResolvedStyle>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let spec = lookup_builtin_element(&node.tag);
@@ -603,7 +680,8 @@ fn validate_and_collect_view(
         let count = node.positional_args.len();
         let (min_pos, max_pos) = spec.positional_range;
         if count < min_pos || count > max_pos {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "element.arity",
                 format!(
                     "element `{}` expects between {min_pos} and {max_pos} positional argument(s), found {count}",
                     node.tag
@@ -612,13 +690,15 @@ fn validate_and_collect_view(
             ));
         }
         if !spec.allows_children && !node.children.is_empty() {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "element.children",
                 format!("element `{}` does not accept child elements", node.tag),
                 node.span,
             ));
         }
     } else {
-        diagnostics.push(Diagnostic::new(
+        diagnostics.push(Diagnostic::coded(
+            "element.unknown",
             format!(
                 "unknown or unsupported element `{}` (supported: {})",
                 node.tag,
@@ -635,9 +715,12 @@ fn validate_and_collect_view(
     }
 
     let mut seen_named = BTreeSet::new();
-    for arg in &node.named_args {
+    let style = style::element_style(node, spec.map(|s| s.kind), styles, diagnostics);
+    node_styles.push(style);
+    for (index, arg) in node.named_args.iter().enumerate() {
         if !seen_named.insert(arg.name.as_str()) {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "argument.duplicate",
                 format!("duplicate argument `{}`", arg.name),
                 arg.span,
             ));
@@ -646,7 +729,8 @@ fn validate_and_collect_view(
         let mut supported_on_element = true;
         if let Some(spec) = &spec {
             if !spec.allowed_named.contains(&arg.name.as_str()) {
-                diagnostics.push(Diagnostic::new(
+                diagnostics.push(Diagnostic::coded(
+                    "argument.unsupported",
                     format!(
                         "argument `{}` is not supported on element `{}` (allowed: {})",
                         arg.name,
@@ -691,7 +775,8 @@ fn validate_and_collect_view(
             "gap" | "padding" | "width" | "height" | "size" => {
                 if let Some(ty) = check_expr(&arg.value, scope, arg.span, diagnostics) {
                     if supported_on_element && !ty.is_numeric() {
-                        diagnostics.push(Diagnostic::new(
+                        diagnostics.push(Diagnostic::coded(
+                            "type.mismatch",
                             format!(
                                 "argument `{}` expects a number, found `{}`",
                                 arg.name,
@@ -701,14 +786,26 @@ fn validate_and_collect_view(
                         ));
                     }
                 }
-                arg.value.collect_identifiers(&mut refs);
+                if arg.name == "gap"
+                    || [
+                        style.padding_x,
+                        style.padding_y,
+                        style.width,
+                        style.height,
+                        style.size,
+                    ]
+                    .contains(&Some(StyleLength::Argument(index)))
+                {
+                    arg.value.collect_identifiers(&mut refs);
+                }
             }
             "on_click" => {
                 validate_action(&arg.value, scope, arg.span, diagnostics);
             }
             other => {
                 if supported_on_element {
-                    diagnostics.push(Diagnostic::new(
+                    diagnostics.push(Diagnostic::coded(
+                        "argument.unknown",
                         format!("unknown argument `{other}`"),
                         arg.span,
                     ));
@@ -728,7 +825,15 @@ fn validate_and_collect_view(
     }
 
     for (idx, child) in node.children.iter().enumerate() {
-        validate_and_collect_view(child, &format!("{path}.{idx}"), scope, out, diagnostics);
+        validate_and_collect_view(
+            child,
+            &format!("{path}.{idx}"),
+            scope,
+            out,
+            styles,
+            node_styles,
+            diagnostics,
+        );
     }
 }
 
@@ -743,7 +848,8 @@ fn check_enum_arg(
     match expr {
         Expr::Ident(val) if allowed.contains(&val.as_str()) => {}
         Expr::Ident(val) => {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "argument.enum",
                 format!(
                     "invalid value `{val}` for `{arg_name}` (allowed: {})",
                     allowed.join(", ")
@@ -752,7 +858,8 @@ fn check_enum_arg(
             ));
         }
         _ => {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "argument.enum",
                 format!(
                     "argument `{arg_name}` expects one of: {}",
                     allowed.join(", ")
@@ -776,13 +883,15 @@ fn validate_action(
                 let rhs_ty = check_expr(&stmt.value, scope, stmt.span, diagnostics);
                 match scope.get(&stmt.target) {
                     None => {
-                        diagnostics.push(Diagnostic::new(
+                        diagnostics.push(Diagnostic::coded(
+                            "name.undefined",
                             format!("cannot assign to undefined field `{}`", stmt.target),
                             stmt.span,
                         ));
                     }
                     Some(field) if field.kind != FieldKind::State => {
-                        diagnostics.push(Diagnostic::new(
+                        diagnostics.push(Diagnostic::coded(
+                            "action.immutable",
                             format!(
                                 "cannot mutate {:?} field `{}`; only `state` fields can be assigned",
                                 field.kind, stmt.target
@@ -793,7 +902,8 @@ fn validate_action(
                     Some(field) => {
                         if let (Some(target_ty), Some(rhs_ty)) = (field.ty, rhs_ty) {
                             if !is_assignable(target_ty, rhs_ty) {
-                                diagnostics.push(Diagnostic::new(
+                                diagnostics.push(Diagnostic::coded(
+                                    "type.mismatch",
                                     format!(
                                         "cannot assign `{}` value to `state {}: {}`",
                                         rhs_ty.label(),
@@ -809,7 +919,8 @@ fn validate_action(
             }
         }
         _ => {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(Diagnostic::coded(
+                "action.context",
                 "`on_click` expects an action block such as `{ count = count + 1 }`",
                 span,
             ));

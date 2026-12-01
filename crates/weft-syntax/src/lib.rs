@@ -4,7 +4,8 @@ pub mod parser;
 
 pub use ast::{
     parse_string_segments, AssignStmt, BinOp, ComponentDecl, Document, ElementNode, Expr,
-    FieldDecl, FieldKind, NamedArg, StringSegment, ViewBlockState,
+    FieldDecl, FieldKind, ImportDecl, NamedArg, Rgba8, StringSegment, StyleDecl, StyleEntry,
+    StyleValue, ViewBlockState,
 };
 pub use lexer::{Lexer, Token, TokenKind};
 pub use parser::{
@@ -34,15 +35,25 @@ impl Span {
 /// Syntax diagnostic emitted by the lexer or parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
+    /// Stable machine-readable category, independent of the human-facing message.
+    pub code: &'static str,
     pub message: String,
     pub span: Span,
+    /// Root-relative module identity assigned by file-aware analysis.
+    pub file: Option<std::sync::Arc<std::path::Path>>,
 }
 
 impl Diagnostic {
     pub fn new(message: impl Into<String>, span: Span) -> Self {
+        Self::coded("syntax.expected", message, span)
+    }
+
+    pub fn coded(code: &'static str, message: impl Into<String>, span: Span) -> Self {
         Self {
+            code,
             message: message.into(),
             span,
+            file: None,
         }
     }
 }

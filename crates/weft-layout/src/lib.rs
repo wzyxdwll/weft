@@ -18,6 +18,18 @@ pub struct Rect {
 }
 
 impl Rect {
+    /// Inset opposite sides equally, collapsing at the center when padding exceeds an axis.
+    pub fn inset(self, horizontal: f32, vertical: f32) -> Self {
+        let dx = horizontal.min(self.width * 0.5);
+        let dy = vertical.min(self.height * 0.5);
+        Self {
+            x: self.x + dx,
+            y: self.y + dy,
+            width: self.width - dx * 2.0,
+            height: self.height - dy * 2.0,
+        }
+    }
+
     /// Half-open hit test (`[x, x + width) × [y, y + height)`), excluding zero/negative area.
     pub fn contains(&self, px: f32, py: f32) -> bool {
         self.width > 0.0
@@ -60,6 +72,9 @@ pub struct LayoutStyle {
     pub direction: FlexDirection,
     pub gap: f32,
     pub padding: f32,
+    /// Axis-specific overrides for the uniform padding.
+    pub padding_x: Option<f32>,
+    pub padding_y: Option<f32>,
     pub align_items: AlignItems,
     pub justify_content: JustifyContent,
     pub width: Option<f32>,
@@ -172,10 +187,10 @@ fn build_taffy_node(tree: &mut TaffyTree<Option<Size>>, spec: &LayoutNodeSpec) -
             height: tf::LengthPercentage::length(s.gap),
         },
         padding: tf::Rect {
-            left: tf::LengthPercentage::length(s.padding),
-            right: tf::LengthPercentage::length(s.padding),
-            top: tf::LengthPercentage::length(s.padding),
-            bottom: tf::LengthPercentage::length(s.padding),
+            left: tf::LengthPercentage::length(s.padding_x.unwrap_or(s.padding)),
+            right: tf::LengthPercentage::length(s.padding_x.unwrap_or(s.padding)),
+            top: tf::LengthPercentage::length(s.padding_y.unwrap_or(s.padding)),
+            bottom: tf::LengthPercentage::length(s.padding_y.unwrap_or(s.padding)),
         },
         size: tf::Size { width, height },
         ..Default::default()
@@ -259,6 +274,51 @@ pub fn compute_stack_layout(style: LayoutStyle, child_sizes: &[Size]) -> (Size, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn axis_padding_applies_to_container_and_intrinsically_measured_leaf_once() {
+        use tf::TaffyMaxContent;
+        let leaf = LayoutNodeSpec {
+            style: LayoutStyle {
+                padding: 8.0,
+                padding_x: Some(3.0),
+                ..Default::default()
+            },
+            intrinsic_size: Some(Size {
+                width: 20.0,
+                height: 10.0,
+            }),
+            children: vec![],
+        };
+        let root = LayoutNodeSpec {
+            style: LayoutStyle {
+                padding_x: Some(7.0),
+                padding_y: Some(5.0),
+                ..Default::default()
+            },
+            intrinsic_size: None,
+            children: vec![leaf],
+        };
+        let result = compute_layout_with_available(&root, tf::Size::MAX_CONTENT);
+        assert_eq!(
+            result.rect,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 40.0,
+                height: 36.0
+            }
+        );
+        assert_eq!(
+            result.children[0].rect,
+            Rect {
+                x: 7.0,
+                y: 5.0,
+                width: 26.0,
+                height: 26.0
+            }
+        );
+    }
 
     #[test]
     fn stacks_children_in_column_via_taffy() {

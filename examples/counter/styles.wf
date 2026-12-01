@@ -1,0 +1,22 @@
+pub style card {
+    padding: 32
+    bg: #1e293b
+    radius: 16
+    border: (1, #334155)
+}
+
+pub style btn {
+    radius: 10
+    padding: 12
+    width: 88
+    size: 15
+    color: #f8fafc
+    bg: #334155
+    hover_bg: #475569
+}
+
+pub style btn_primary {
+    use: btn
+    bg: #0ea5e9
+    hover_bg: #38bdf8
+}

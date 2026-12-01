@@ -24,18 +24,22 @@ This roadmap charts Weft's incremental evolution from an experimental desktop GP
 - [x] Arena-indexed `weft-runtime` Signals, Push-Pull `Memo` scheduling, per-path causal cycle pruning, and unwind poisoning (implemented in [docs/rfcs/0001-reactive-scheduling.md](docs/rfcs/0001-reactive-scheduling.md))
 - [x] `weft ast` / `weft check` / `weft ir` CLI commands and unit tests
 
+Baseline `8924eee` passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI for M0–M1.
+
 ### M1 — First Native GPU Window ✅
 - [x] `taffy 0.16` Flexbox layout in `weft-layout`
 - [x] `wgpu 30` + `vello 0.12` GPU 2D rendering and `parley 0.13` system font shaping in `weft-render` (gated behind `gpu` feature, with `Lost`/`Outdated`/`Timeout` recovery)
 - [x] Inline `.wf` action blocks (`on_click: { count = count + step }`)
 - [x] `weft run <file.wf>` native `winit 0.30` window with hit-testing, hover/press/blur handling, and headless frame-builder tests
 
-### M2a — `.wf` Style System & Cross-File Modules 🚧 *(Next — RFC 0002 first)*
-- [ ] Draft and accept `docs/rfcs/0002-wf-style-and-modules.md`
-- [ ] **Style Syntax**: `#rgb` / `#rrggbb` / `#rrggbbaa` color literals and leading-chain modifiers before `{` (`.padding`, `.padding_x`, `.padding_y`, `.width`, `.height`, `.bg`, `.hover_bg`, `.radius`, `.border`, `.size`, `.bold`, `.color`, `.use`)
-- [ ] **Style Reuse & Modules**: `style` / `pub style` blocks, intra-style `use:` inheritance, and unified `.wf` imports (`import "./styles.wf" { ... }`) with cycle detection
-- [ ] **Compile-Time Style Flattening**: Validate style references in `weft-compiler`, resolve deterministic override chains, and remove hardcoded card/button colors from `weft-cli`
-- [ ] **Definition of Done**: `examples/counter/` split into `styles.wf` + `app.wf`, passing `weft check`, headless style-resolution tests, and native GPU rendering
+### M2a — `.wf` Style System & Cross-File Modules ✅
+
+- [x] [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md) specifies colors, property signatures, precedence, visibility and module limits.
+- [x] Three sRGB hex formats, leading modifier chains, `style` / `pub style`, repeated `use:` inheritance and explicit named imports.
+- [x] The compiler checks module and style cycles and lowers each node to a `ResolvedStyle`. CLI and LSP share file-qualified diagnostics. The LSP host offers visible module styles.
+- [x] The two-file counter passes headless layout and paint-command tests and interactive Windows GPU validation. The example sources control normal, hover, text and border styling.
+
+The CLI also exposes versioned JSON diagnostics and initial-frame snapshots with per-node geometry, paint colors and style sources.
 
 ### M2b — State-Preserving Hot Reload (`weft dev`) *(RFC 0003 first)*
 - [ ] Draft and accept `docs/rfcs/0003-hot-reload-state-identity.md` specifying exact state preservation rules for unchanged fields, renamed fields, type changes, deleted fields, component identity, and old effect disposal
