@@ -41,12 +41,14 @@ Baseline `8924eee` passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI for M0–
 
 The CLI also exposes versioned JSON diagnostics and initial-frame snapshots with per-node geometry, paint colors and style sources.
 
-### M2b — State-Preserving Hot Reload (`weft dev`) *(RFC 0003 first)*
-- [ ] Draft and accept `docs/rfcs/0003-hot-reload-state-identity.md` specifying exact state preservation rules for unchanged fields, renamed fields, type changes, deleted fields, component identity, and old effect disposal
-- [ ] Add `weft dev <file.wf>` watching the entry file and all imported `.wf` modules
-- [ ] On valid edit: patch component definition, dispose obsolete effects, preserve compatible `state` values, and repaint within `<100ms` target on warm changes
-- [ ] On syntax/semantic error: print clear diagnostics and keep the last valid frame interactive
-- [ ] **Definition of Done**: Automated state-migration tests cover rename/type-change/delete/cleanup cases, plus interactive `weft dev` verification where editing `styles.wf` updates the window while preserving `count`
+### M2b — State-Preserving Hot Reload (`weft dev`) ✅
+
+- [x] [RFC 0003](docs/rfcs/0003-hot-reload-state-identity.md) defines component identity, state migration and old effect cleanup.
+- [x] `weft dev <file.wf>` watches the entry, transitive imports and missing dependencies. A background worker rechecks the graph on change.
+- [x] A successful frame submission installs the candidate component and hit map together. Compatible states keep their values. Syntax, semantic, initialization and frame errors keep the displayed component interactive.
+- [x] Automated tests cover field renames, type changes, deletion, cleanup and clicks during skipped submissions. The two-file counter passed the edit, invalid-save and repair sequence in a Windows GPU window.
+
+The warm desktop counter target is under 100 ms from saving a style to submitting the updated frame. The functional tests do not measure this interval.
 
 ### M3 — Language Expressiveness, Core Input/Scroll, Themes & Host Async Bridge
 - [ ] **Component Composition & Slots**: Child `component` invocation, `prop` passing, and default/named **`slot`** forwarding

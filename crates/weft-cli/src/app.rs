@@ -1,3 +1,6 @@
+mod reload;
+#[cfg(test)]
+mod reload_tests;
 pub(super) mod snapshot;
 
 use std::cell::RefCell;
@@ -8,6 +11,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
+use crate::dev::{Program, ProjectWatch, Revision, Watcher};
 use weft_compiler::{
     lookup_builtin_element, BuiltinElement, CompiledComponent, Number, PixelRange, ResolvedStyle,
     StyleLength, StyleWeight, ValueType, MAX_LAYOUT_DIM,
@@ -34,6 +38,7 @@ use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 #[derive(Debug, Clone, Copy)]
 enum AppEvent {
     DeviceHealthChanged,
+    SourceChanged,
 }
 
 fn write_diag_safe(writer: &mut impl Write, message: &str) {
@@ -454,11 +459,24 @@ impl LiveComponent {
         max_single_bytes: usize,
         max_total_bytes: usize,
     ) -> Result<Self, String> {
+        Self::instantiate(
+            Arc::new(decl),
+            compiled,
+            StringMemoryBudget::new(max_single_bytes, max_total_bytes),
+            HashMap::new(),
+        )
+    }
+
+    fn instantiate(
+        decl: Arc<ComponentDecl>,
+        compiled: &CompiledComponent,
+        string_budget: StringMemoryBudget,
+        mut preserved: HashMap<String, Value>,
+    ) -> Result<Self, String> {
         let mut runtime = Runtime::new();
         let mut signals: HashMap<String, SignalCell> = HashMap::new();
         let mut string_derived_memos = Vec::new();
         let mut field_types: HashMap<String, ValueType> = HashMap::new();
-        let string_budget = StringMemoryBudget::new(max_single_bytes, max_total_bytes);
         let quota_epoch = runtime.create_signal(0_u64);
         #[cfg(test)]
         let mut memo_capture_count = 0usize;
@@ -481,16 +499,17 @@ impl LiveComponent {
         for field in &decl.fields {
             let resolved_ty = field_types.get(&field.name).copied();
             if matches!(field.kind, FieldKind::Prop | FieldKind::State) {
-                let initial = match &field.init {
-                    Some(expr) => {
-                        let raw = eval_expr(expr, &mut runtime, &signals, &string_budget)
-                            .map_err(EvalError::into_message)?
-                            .coerce_to(resolved_ty);
-                        string_budget
-                            .commit_retained_value(raw, None)
-                            .map_err(EvalError::into_message)?
-                    }
-                    None => Value::default_for_type(resolved_ty),
+                let initial = if let Some(value) = preserved.remove(&field.name) {
+                    value
+                } else if let Some(expr) = &field.init {
+                    let raw = eval_expr(expr, &mut runtime, &signals, &string_budget)
+                        .map_err(EvalError::into_message)?
+                        .coerce_to(resolved_ty);
+                    string_budget
+                        .commit_retained_value(raw, None)
+                        .map_err(EvalError::into_message)?
+                } else {
+                    Value::default_for_type(resolved_ty)
                 };
                 let id = runtime.create_signal(Ok(initial));
                 signals.insert(field.name.clone(), id);
@@ -589,7 +608,7 @@ impl LiveComponent {
 
         let last_synced_release_epoch = string_budget.release_epoch();
         Ok(Self {
-            decl: Arc::new(decl),
+            decl,
             node_styles: Arc::from(compiled.node_styles.as_slice()),
             runtime,
             signals,
@@ -934,6 +953,11 @@ struct PointerState {
 }
 
 impl PointerState {
+    fn logical_position(&self, scale_factor: f64) -> Option<(f32, f32)> {
+        self.physical_pos
+            .map(|(x, y)| ((x / scale_factor) as f32, (y / scale_factor) as f32))
+    }
+
     fn clear(&mut self) -> bool {
         self.physical_pos = None;
         self.cursor_pos = None;
@@ -1084,6 +1108,52 @@ struct PreparedFrame {
     layout: LayoutNodeResult,
 }
 
+impl PreparedFrame {
+    fn button_at(&self, x: f32, y: f32) -> Option<usize> {
+        fn find(
+            elements: &[RenderElement],
+            layouts: &[LayoutNodeResult],
+            x: f32,
+            y: f32,
+        ) -> Option<usize> {
+            // Descend in reverse paint order, including children that overflow their parent.
+            elements
+                .iter()
+                .zip(layouts)
+                .rev()
+                .find_map(|(elem, layout)| match &elem.content {
+                    RenderContent::Children(children) => find(children, &layout.children, x, y),
+                    RenderContent::Label {
+                        button: Some((index, _)),
+                        ..
+                    } if layout.rect.contains(x, y) => Some(*index),
+                    _ => None,
+                })
+        }
+        find(&self.elements, &self.layout.children, x, y)
+    }
+
+    fn paint(
+        self,
+        hovered_button: Option<usize>,
+        pressed_button: Option<usize>,
+    ) -> Result<(DisplayList, Vec<HitButton>), String> {
+        let mut display_list = DisplayList::new();
+        let mut hit_buttons = Vec::new();
+        for (elem, res) in self.elements.into_iter().zip(&self.layout.children) {
+            emit_element(
+                elem,
+                res,
+                hovered_button,
+                pressed_button,
+                &mut display_list,
+                &mut hit_buttons,
+            )?;
+        }
+        Ok((display_list, hit_buttons))
+    }
+}
+
 fn build_frame_with_text_budget<M>(
     component: &mut LiveComponent,
     viewport: Size,
@@ -1095,23 +1165,8 @@ fn build_frame_with_text_budget<M>(
 where
     M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
 {
-    let PreparedFrame {
-        elements, layout, ..
-    } = prepare_frame(component, viewport, max_frame_text_bytes, measure_text)?;
-    let mut display_list = DisplayList::new();
-    let mut hit_buttons = Vec::new();
-    for (elem, res) in elements.into_iter().zip(layout.children.iter()) {
-        emit_element(
-            elem,
-            res,
-            hovered_button,
-            pressed_button,
-            &mut display_list,
-            &mut hit_buttons,
-        )?;
-    }
-
-    Ok((display_list, hit_buttons))
+    prepare_frame(component, viewport, max_frame_text_bytes, measure_text)?
+        .paint(hovered_button, pressed_button)
 }
 
 fn prepare_frame<M>(
@@ -1473,6 +1528,12 @@ enum RenderStepOutcome {
     ExitWithError,
 }
 
+struct FrameSubmission {
+    list: DisplayList,
+    buttons: Vec<HitButton>,
+    replacement: Option<(LiveComponent, Option<usize>)>,
+}
+
 /// Headless-testable coordinator ensuring atomic candidate-frame commit (matching the last
 /// successfully submitted frame on `FrameStatus::Rendered`, as native `wgpu::Queue::present`
 /// does not surface present-time compositor `Outdated`/`Lost` outcomes while the device remains
@@ -1480,6 +1541,8 @@ enum RenderStepOutcome {
 /// coordinates, and occlusion tracking.
 struct FrameCoordinator {
     component: LiveComponent,
+    entry: Option<std::path::PathBuf>,
+    pending: Option<Program>,
     hit_buttons: Vec<HitButton>,
     pointer: PointerState,
     /// Scale factor that was atomically committed alongside `hit_buttons` on the last
@@ -1519,6 +1582,8 @@ impl FrameCoordinator {
     fn with_frame_text_budget(component: LiveComponent, max_frame_text_bytes: usize) -> Self {
         Self {
             component,
+            entry: None,
+            pending: None,
             hit_buttons: Vec::new(),
             pointer: PointerState::default(),
             committed_scale_factor: 1.0,
@@ -1596,11 +1661,8 @@ impl FrameCoordinator {
         if self.is_scale_factor_pending() {
             return cleared;
         }
-        if let Some((px, py)) = self.pointer.physical_pos {
-            self.pointer.cursor_pos = Some((
-                (px / self.committed_scale_factor) as f32,
-                (py / self.committed_scale_factor) as f32,
-            ));
+        if let Some(pos) = self.pointer.logical_position(self.committed_scale_factor) {
+            self.pointer.cursor_pos = Some(pos);
             let mut changed = self.update_hover();
             if self.pointer.pressed_button.is_some()
                 && self.pointer.pressed_button != self.pointer.hovered_button
@@ -1618,15 +1680,47 @@ impl FrameCoordinator {
         &mut self,
         viewport: Size,
         observed_scale_factor: f64,
-        measure_text: M,
+        mut measure_text: M,
         diag_out: &mut impl Write,
-    ) -> Result<(DisplayList, Vec<HitButton>), RenderStepOutcome>
+    ) -> Result<FrameSubmission, RenderStepOutcome>
     where
         M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
     {
         // Sync window scale factor BEFORE any early return so a failed/NeedsRedraw candidate
         // frame at a newly observed DPI still suspends stale clicks immediately.
         let _ = self.sync_window_scale_factor(observed_scale_factor);
+        if let Some(program) = self.pending.as_ref().filter(|_| self.has_presented_frame) {
+            let preserve = self.entry.as_ref() == Some(&program.entry)
+                && self.component.decl.name == program.decl.name;
+            let candidate = self
+                .component
+                .migrate(program, preserve)
+                .and_then(|mut live| {
+                    let frame = prepare_frame(
+                        &mut live,
+                        viewport,
+                        self.max_frame_text_bytes,
+                        &mut measure_text,
+                    )?;
+                    let hover = self
+                        .pointer
+                        .logical_position(observed_scale_factor)
+                        .and_then(|(x, y)| frame.button_at(x, y));
+                    let (list, buttons) = frame.paint(hover, None)?;
+                    Ok(FrameSubmission {
+                        list,
+                        buttons,
+                        replacement: Some((live, hover)),
+                    })
+                });
+            match candidate {
+                Ok(frame) => return Ok(frame),
+                Err(err) => {
+                    write_diag_safe(diag_out, &format!("reload failed: {err}"));
+                    self.pending = None;
+                }
+            }
+        }
         match build_frame_with_text_budget(
             &mut self.component,
             viewport,
@@ -1635,7 +1729,11 @@ impl FrameCoordinator {
             self.max_frame_text_bytes,
             measure_text,
         ) {
-            Ok(built) => Ok(built),
+            Ok((list, buttons)) => Ok(FrameSubmission {
+                list,
+                buttons,
+                replacement: None,
+            }),
             Err(err) => {
                 if !self.has_presented_frame {
                     self.exit
@@ -1653,29 +1751,32 @@ impl FrameCoordinator {
 
     fn finish_present(
         &mut self,
-        candidate_buttons: Vec<HitButton>,
+        candidate: FrameSubmission,
         candidate_scale_factor: f64,
         status: Result<FrameStatus, String>,
     ) -> RenderStepOutcome {
         match status {
             Ok(FrameStatus::Rendered) => {
                 self.occluded = false;
-                self.hit_buttons = candidate_buttons;
+                self.hit_buttons = candidate.buttons;
+                if let Some((component, painted_hover)) = candidate.replacement {
+                    self.component = component;
+                    self.entry = self.pending.take().map(|program| program.entry);
+                    self.pointer.pressed_button = None;
+                    self.pointer.hovered_button = painted_hover;
+                }
                 if candidate_scale_factor.is_finite() && candidate_scale_factor > 0.0 {
                     self.committed_scale_factor = candidate_scale_factor;
                 }
                 self.has_presented_frame = true;
                 if !self.is_scale_factor_pending() {
-                    if let Some((px, py)) = self.pointer.physical_pos {
-                        self.pointer.cursor_pos = Some((
-                            (px / self.committed_scale_factor) as f32,
-                            (py / self.committed_scale_factor) as f32,
-                        ));
+                    if let Some(pos) = self.pointer.logical_position(self.committed_scale_factor) {
+                        self.pointer.cursor_pos = Some(pos);
                     }
                 }
                 let hover_changed = self.update_hover();
                 RenderStepOutcome::Continue {
-                    needs_redraw: hover_changed,
+                    needs_redraw: hover_changed || self.pending.is_some(),
                 }
             }
             Ok(FrameStatus::Occluded) => {
@@ -1750,13 +1851,13 @@ impl FrameCoordinator {
         M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
         P: FnOnce(&DisplayList) -> Result<FrameStatus, String>,
     {
-        let (display_list, candidate_buttons) =
+        let candidate =
             match self.prepare_candidate_frame(viewport, scale_factor, measure_text, diag_out) {
                 Ok(built) => built,
                 Err(outcome) => return outcome,
             };
-        let status = present(&display_list);
-        self.finish_present(candidate_buttons, scale_factor, status)
+        let status = present(&candidate.list);
+        self.finish_present(candidate, scale_factor, status)
     }
 
     fn on_mouse_pressed_at_scale(&mut self, scale_factor: f64) {
@@ -1811,6 +1912,10 @@ impl FrameCoordinator {
 
 /// Host seam shared directly by production `WeftApp::render` and headless redraw tests.
 trait RedrawHost {
+    fn take_reload(&mut self) -> Option<Revision> {
+        None
+    }
+
     fn poll_device_health(&mut self) -> Result<bool, String>;
     fn measure_text(
         &mut self,
@@ -1870,7 +1975,7 @@ fn drive_window_redraw(
         height: (f64::from(phys_height) / scale_factor) as f32,
     };
 
-    let (display_list, candidate_buttons) = match coordinator.prepare_candidate_frame(
+    let candidate = match coordinator.prepare_candidate_frame(
         viewport,
         scale_factor,
         |text, size, weight, width| host.measure_text(text, size, weight, width),
@@ -1880,18 +1985,31 @@ fn drive_window_redraw(
         Err(outcome) => return (outcome, true),
     };
 
-    let status = host.present_frame(&display_list, scale_factor);
-    let outcome = coordinator.finish_present(candidate_buttons, scale_factor, status);
+    // A newer result published during layout supersedes this candidate. Once handed to the
+    // presenter a submission is in flight; later edits are handled by the next redraw.
+    if candidate.replacement.is_some() {
+        if let Some(latest) = host.take_reload() {
+            coordinator.accept_reload(latest, diag_out);
+            return (RenderStepOutcome::Continue { needs_redraw: true }, true);
+        }
+    }
+    let status = host.present_frame(&candidate.list, scale_factor);
+    let outcome = coordinator.finish_present(candidate, scale_factor, status);
     (outcome, true)
 }
 
 struct GpuRedrawHost<'a> {
+    watcher: Option<&'a Watcher>,
     renderer: &'a mut Option<GpuWindowRenderer>,
     text_engine: &'a mut Option<TextEngine>,
     background: Color,
 }
 
 impl RedrawHost for GpuRedrawHost<'_> {
+    fn take_reload(&mut self) -> Option<Revision> {
+        self.watcher.and_then(Watcher::take)
+    }
+
     fn poll_device_health(&mut self) -> Result<bool, String> {
         match self.renderer.as_mut() {
             Some(r) => r.poll_device_health(),
@@ -1930,6 +2048,7 @@ impl RedrawHost for GpuRedrawHost<'_> {
 
 struct WeftApp {
     coordinator: FrameCoordinator,
+    watcher: Option<Watcher>,
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     renderer: Option<GpuWindowRenderer>,
@@ -1937,14 +2056,35 @@ struct WeftApp {
 }
 
 impl WeftApp {
-    fn new(component: LiveComponent, proxy: EventLoopProxy<AppEvent>) -> Self {
-        Self {
-            coordinator: FrameCoordinator::new(component),
+    fn new(
+        coordinator: FrameCoordinator,
+        proxy: EventLoopProxy<AppEvent>,
+        watch: Option<ProjectWatch>,
+    ) -> Result<Self, String> {
+        let source_proxy = proxy.clone();
+        let watcher = watch
+            .map(|watch| {
+                watch.start(move || source_proxy.send_event(AppEvent::SourceChanged).is_ok())
+            })
+            .transpose()
+            .map_err(|err| format!("failed to start file watcher: {err}"))?;
+        Ok(Self {
+            coordinator,
+            watcher,
             proxy,
             window: None,
             renderer: None,
             text_engine: None,
+        })
+    }
+
+    fn receive_reload(&mut self) -> bool {
+        if let Some(revision) = self.watcher.as_ref().and_then(Watcher::take) {
+            self.coordinator
+                .accept_reload(revision, &mut io::stderr().lock());
+            return true;
         }
+        false
     }
 
     fn sync_cursor(&self) {
@@ -1978,6 +2118,7 @@ impl WeftApp {
     }
 
     fn render(&mut self, event_loop: &ActiveEventLoop) {
+        self.receive_reload();
         let Some(window) = self.window.as_ref().map(Arc::clone) else {
             let _ = self.handle_device_health(event_loop);
             return;
@@ -1987,10 +2128,16 @@ impl WeftApp {
         let bg = Color::from_rgb8(24, 24, 24);
 
         let mut host = GpuRedrawHost {
+            watcher: self.watcher.as_ref(),
             renderer: &mut self.renderer,
             text_engine: &mut self.text_engine,
             background: bg,
         };
+        let prior_decl = self
+            .coordinator
+            .pending
+            .as_ref()
+            .map(|_| Arc::clone(&self.coordinator.component.decl));
         let mut stderr = io::stderr().lock();
         let (outcome, sync_cursor) = drive_window_redraw(
             &mut self.coordinator,
@@ -2001,6 +2148,9 @@ impl WeftApp {
             &mut stderr,
         );
         drop(stderr);
+        if prior_decl.is_some_and(|decl| decl.name != self.coordinator.component.decl.name) {
+            window.set_title(&format!("Weft — {}", self.coordinator.component.decl.name));
+        }
 
         match outcome {
             RenderStepOutcome::Continue { needs_redraw } => {
@@ -2031,6 +2181,13 @@ impl WeftApp {
 impl ApplicationHandler<AppEvent> for WeftApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
+            AppEvent::SourceChanged => {
+                if self.receive_reload() {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
             AppEvent::DeviceHealthChanged => {
                 let _ = self.handle_device_health(event_loop);
             }
@@ -2370,6 +2527,20 @@ where
 }
 
 pub fn run_component(decl: ComponentDecl, compiled: &CompiledComponent) -> Result<(), String> {
+    run_window(
+        || LiveComponent::new(decl, compiled).map(FrameCoordinator::new),
+        None,
+    )
+}
+
+pub(crate) fn run_dev(program: Program, watch: ProjectWatch) -> Result<(), String> {
+    run_window(|| FrameCoordinator::from_program(program), Some(watch))
+}
+
+fn run_window(
+    initialize: impl FnOnce() -> Result<FrameCoordinator, String>,
+    watch: Option<ProjectWatch>,
+) -> Result<(), String> {
     let is_unix_x11_target = cfg!(any(
         target_os = "linux",
         target_os = "dragonfly",
@@ -2384,13 +2555,13 @@ pub fn run_component(decl: ComponentDecl, compiled: &CompiledComponent) -> Resul
         std::env::var("DISPLAY").ok().as_deref(),
         std::env::var("WINIT_X11_SCALE_FACTOR").ok().as_deref(),
     )?;
-    let component = LiveComponent::new(decl, compiled)?;
+    let coordinator = initialize()?;
     let event_loop = run_with_suppressed_panic_hook("failed to create event loop", || {
         EventLoop::<AppEvent>::with_user_event().build()
     })?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let mut app = WeftApp::new(component, proxy);
+    let mut app = WeftApp::new(coordinator, proxy, watch)?;
     let result = event_loop.run_app(&mut app);
     app.coordinator.exit.finish(result)
 }

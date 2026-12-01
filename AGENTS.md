@@ -11,12 +11,13 @@ Shared engineering guidelines for human and AI contributors working in the **Wef
 
 ## Current Capabilities
 
-- **Status**: Experimental M0–M2a prototype with a styled, two-file desktop GPU counter and fine-grained Signals.
-- **Implemented CLI commands**: `weft ast`, `weft check`, `weft ir`, `weft run` and `weft snapshot` take a `.wf` entry path. `check --format json` emits file-indexed diagnostics. The headless snapshot supports node, viewport and style-source queries. See the [output contract](docs/architecture.md#machine-readable-debug-output).
+- **Status**: Experimental M0–M2b prototype with a styled, two-file desktop GPU counter and fine-grained Signals.
+- **Implemented CLI commands**: `weft ast`, `weft check`, `weft ir`, `weft run`, `weft dev` and `weft snapshot` take a `.wf` entry path. `check --format json` emits file-indexed diagnostics. The headless snapshot supports node, viewport and style-source queries. See the [output contract](docs/architecture.md#machine-readable-debug-output).
 - **Implemented `.wf` elements**: `Column`, `Row`, `Text`, `Button` (single source of truth: `weft_compiler::SUPPORTED_ELEMENTS`).
 - **Implemented styling and modules**. Three hex color forms, leading style modifiers, local/public styles, ordered `use:` inheritance and explicit cross-file style imports follow [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md).
 - **Verification**. Baseline `8924eee` passed Windows, Ubuntu and macOS CI and the Rust 1.89 MSRV job. GPU interaction is smoke-tested on Windows x64. CI exercises headless frame construction.
-- **Planned capabilities** include `weft dev` hot reload, `if`/`for`, `TextInput`, `ScrollView`, component composition, theme tokens, CSS Grid exposure, LSP transport, AOT codegen and mobile backends.
+- **Hot reload**. The dev host watches the bounded import graph and migrates compatible typed states at frame submission. Source and evaluation errors keep the current generation interactive. See [RFC 0003](docs/rfcs/0003-hot-reload-state-identity.md).
+- **Planned capabilities** include `if`/`for`, `TextInput`, `ScrollView`, component composition, theme tokens, CSS Grid exposure, LSP transport, AOT codegen and mobile backends.
 
 ## Crate Boundaries
 
@@ -43,7 +44,7 @@ cargo run --locked -p weft-cli -- check examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
 
-Changes touching GPU rendering, `wgpu` surface handling, or `winit` events must also be smoke-tested interactively with `cargo run -p weft-cli -- run examples/counter/app.wf` when a desktop display is available (record OS/GPU backend or explicitly note if not run).
+Changes touching GPU rendering, `wgpu` surface handling, or `winit` events must also be smoke-tested interactively with `cargo run -p weft-cli -- run examples/counter/app.wf` when a desktop display is available (record OS/GPU backend or explicitly note if not run). Changes to hot reload must also exercise `weft dev` with a valid style edit, an invalid save, an intervening click and a repair.
 
 ## Language and Runtime Invariants
 

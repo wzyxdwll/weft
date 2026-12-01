@@ -1,5 +1,6 @@
 mod app;
 mod args;
+mod dev;
 mod json;
 
 use args::Command;
@@ -69,6 +70,18 @@ where
     };
     let command = invocation.command;
     let path = invocation.path;
+    if command == Command::Dev {
+        let (watch, revision) = dev::ProjectWatch::load(path);
+        let result = revision
+            .and_then(|program| app::run_dev(program, watch).map_err(dev::DevError::Message));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                error.report(stderr);
+                ExitCode::FAILURE
+            }
+        };
+    }
     let read_error = |stdout: &mut _, stderr: &mut _, err: io::Error| {
         if invocation.json {
             return json_status(
@@ -128,6 +141,7 @@ where
         return report_diagnostics(&analysis.diagnostics, stderr);
     }
     match command {
+        Command::Dev => unreachable!("dev uses a tracked resolver at startup"),
         Command::Ast | Command::Ir => ExitCode::SUCCESS,
         Command::Check => {
             match write_line_safe(
@@ -251,6 +265,10 @@ fn print_usage(stderr: &mut impl Write) {
     let _ = write_line_safe(stderr, "  weft ast <file.wf>     Parse and print the AST");
     let _ = write_line_safe(
         stderr,
+        "  weft dev <file.wf>     Watch the entry and imported styles in a live GPU window",
+    );
+    let _ = write_line_safe(
+        stderr,
         "  weft check <file.wf> [--format text|json]   Run syntax + semantic diagnostics",
     );
     let _ = write_line_safe(
@@ -337,12 +355,12 @@ mod tests {
         assert!(String::from_utf8_lossy(&err).contains("failed to read"));
     }
 
-    struct UniqueTempDir {
-        path: std::path::PathBuf,
+    pub(crate) struct UniqueTempDir {
+        pub(crate) path: std::path::PathBuf,
     }
 
     impl UniqueTempDir {
-        fn new_in(parent: &Path) -> Self {
+        pub(crate) fn new_in(parent: &Path) -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static COUNTER: AtomicU64 = AtomicU64::new(1);
             let pid = std::process::id();
@@ -528,7 +546,7 @@ mod tests {
             "pub style card {} style unused { bg: false radius: -1 }",
         )
         .unwrap();
-        for cmd in ["check", "ir", "run"] {
+        for cmd in ["check", "ir", "run", "dev"] {
             let (status, _, err) = invoke(cmd, false);
             assert_eq!(status, ExitCode::FAILURE);
             assert_eq!(err.matches("styles.wf").count(), 1, "{err}");
@@ -550,20 +568,11 @@ mod tests {
     }
 
     #[cfg(any(unix, windows))]
-    #[test]
-    fn filesystem_resolver_checks_link_targets_against_entry_root() {
-        let dir = UniqueTempDir::new_in(&env::temp_dir());
-        let root = dir.path.join("project");
-        let outside = dir.path.join("outside");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("secret.wf"), "pub style secret {}").unwrap();
-        let entry = root.join("app.wf");
-        fs::write(&entry, r#"import "./alias/secret.wf" { secret }"#).unwrap();
+    pub(crate) fn link_dir(target: &Path, link: &Path) {
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
         #[cfg(windows)]
-        if let Err(e) = std::os::windows::fs::symlink_dir(&outside, root.join("alias")) {
+        if let Err(e) = std::os::windows::fs::symlink_dir(target, link) {
             // An unprivileged Windows account can exercise the same canonical-root
             // boundary with a directory junction. Pass paths as data to PowerShell.
             assert_eq!(
@@ -574,8 +583,8 @@ mod tests {
             let output = std::process::Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command",
                     "$ErrorActionPreference='Stop'\nNew-Item -ItemType Junction -Path $env:WEFT_TEST_LINK -Target $env:WEFT_TEST_TARGET | Out-Null"])
-                .env("WEFT_TEST_LINK", root.join("alias"))
-                .env("WEFT_TEST_TARGET", &outside)
+                .env("WEFT_TEST_LINK", link)
+                .env("WEFT_TEST_TARGET", target)
                 .output().unwrap();
             assert!(
                 output.status.success(),
@@ -583,6 +592,20 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn filesystem_resolver_checks_link_targets_against_entry_root() {
+        let dir = UniqueTempDir::new_in(&env::temp_dir());
+        let root = dir.path.join("project");
+        let outside = dir.path.join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.wf"), "pub style secret {}").unwrap();
+        let entry = root.join("app.wf");
+        fs::write(&entry, r#"import "./alias/secret.wf" { secret }"#).unwrap();
+        link_dir(&outside, &root.join("alias"));
         let out = weft_compiler::analyze_file(&entry).unwrap();
         assert!(out
             .diagnostics
