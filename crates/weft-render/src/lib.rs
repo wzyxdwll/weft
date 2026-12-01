@@ -13,7 +13,7 @@ use parley::{
     GenericFamily, Layout, LayoutContext, PositionedLayoutItem, StyleProperty,
 };
 #[cfg(feature = "gpu")]
-use vello::kurbo::{Affine, Diagonal2, RoundedRect, Stroke};
+use vello::kurbo::{Affine, Diagonal2, RoundedRect, Shape, Stroke};
 #[cfg(feature = "gpu")]
 use vello::peniko::{Color as PenikoColor, Fill};
 #[cfg(feature = "gpu")]
@@ -51,11 +51,15 @@ impl Color {
     }
 
     pub const fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
+        Self::from_rgba8([r, g, b, 255])
+    }
+
+    pub const fn from_rgba8([r, g, b, a]: [u8; 4]) -> Self {
         Self {
             r: r as f32 / 255.0,
             g: g as f32 / 255.0,
             b: b as f32 / 255.0,
-            a: 1.0,
+            a: a as f32 / 255.0,
         }
     }
 
@@ -105,6 +109,15 @@ pub enum PaintCommand {
         stroke_width: f32,
         color: Color,
     },
+    /// A rounded outer contour with an inset cutout. Preserves small corner
+    /// radii when a centered stroke's round joins would exceed the requested radius.
+    FillRoundedBorder {
+        rect: Rect,
+        radius: f32,
+        width: f32,
+        color: Color,
+    },
+    /// Shape and paint the label inside its content rectangle, clipping any glyph overflow.
     DrawText {
         rect: Rect,
         text: Arc<str>,
@@ -113,6 +126,21 @@ pub enum PaintCommand {
         color: Color,
         align: TextAlign,
     },
+}
+
+#[cfg(feature = "gpu")]
+fn kurbo_rect(rect: Rect) -> vello::kurbo::Rect {
+    vello::kurbo::Rect::new(
+        f64::from(rect.x),
+        f64::from(rect.y),
+        f64::from(rect.x) + f64::from(rect.width),
+        f64::from(rect.y) + f64::from(rect.height),
+    )
+}
+
+#[cfg(feature = "gpu")]
+fn rounded_shape(rect: Rect, radius: f32) -> RoundedRect {
+    kurbo_rect(rect).to_rounded_rect(f64::from(radius))
 }
 
 /// Recorded frame scene ready to be executed by a GPU backend.
@@ -128,6 +156,49 @@ impl DisplayList {
 
     pub fn push(&mut self, cmd: PaintCommand) {
         self.commands.push(cmd);
+    }
+
+    /// Paint the fill first, then the border entirely inside the outer rounded rectangle.
+    pub fn paint_box(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        fill: Option<Color>,
+        border: Option<(f32, Color)>,
+    ) {
+        let half = rect.width.min(rect.height) * 0.5;
+        let radius = radius.min(half);
+        if let Some(color) = fill {
+            self.push(PaintCommand::FillRoundedRect {
+                rect,
+                radius,
+                color,
+            });
+        }
+        if let Some((width, color)) = border.filter(|(w, _)| *w > 0.0 && half > 0.0) {
+            if width >= half {
+                self.push(PaintCommand::FillRoundedRect {
+                    rect,
+                    radius,
+                    color,
+                });
+            } else if radius < width * 0.5 {
+                self.push(PaintCommand::FillRoundedBorder {
+                    rect,
+                    radius,
+                    width,
+                    color,
+                });
+            } else {
+                let inset = width * 0.5;
+                self.push(PaintCommand::StrokeRoundedRect {
+                    rect: rect.inset(inset, inset),
+                    radius: radius - inset,
+                    stroke_width: width,
+                    color,
+                });
+            }
+        }
     }
 
     pub fn commands(&self) -> &[PaintCommand] {
@@ -1046,18 +1117,18 @@ impl TextEngine {
         align: TextAlign,
         scale_factor: f64,
     ) {
-        let max_w = if rect.width > 0.0 {
-            Some(rect.width)
-        } else {
-            None
-        };
-        let layout = self.build_layout(text, font_size, weight, max_w, align);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let layout = self.build_layout(text, font_size, weight, Some(rect.width), align);
 
         let y_offset = ((rect.height - layout.height()).max(0.0)) * 0.5;
-        let base_transform = Affine::scale(scale_factor)
-            * Affine::translate((f64::from(rect.x), f64::from(rect.y + y_offset)));
+        let scale = Affine::scale(scale_factor);
+        let base_transform =
+            scale * Affine::translate((f64::from(rect.x), f64::from(rect.y + y_offset)));
         let brush = color.to_peniko();
 
+        scene.push_clip_layer(Fill::NonZero, scale, &kurbo_rect(rect));
         for line in layout.lines() {
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
@@ -1095,6 +1166,7 @@ impl TextEngine {
                 }
             }
         }
+        scene.pop_layer();
     }
 }
 
@@ -1823,18 +1895,13 @@ impl GpuWindowRenderer {
 
         for cmd in display_list.commands() {
             match cmd {
+                PaintCommand::FillRoundedRect { color, .. } if color.a == 0.0 => continue,
                 PaintCommand::FillRoundedRect {
                     rect,
                     radius,
                     color,
                 } => {
-                    let shape = RoundedRect::new(
-                        f64::from(rect.x),
-                        f64::from(rect.y),
-                        f64::from(rect.x + rect.width),
-                        f64::from(rect.y + rect.height),
-                        f64::from(*radius),
-                    );
+                    let shape = rounded_shape(*rect, *radius);
                     self.scene
                         .fill(Fill::NonZero, scale, color.to_peniko(), None, &shape);
                 }
@@ -1844,13 +1911,7 @@ impl GpuWindowRenderer {
                     stroke_width,
                     color,
                 } => {
-                    let shape = RoundedRect::new(
-                        f64::from(rect.x),
-                        f64::from(rect.y),
-                        f64::from(rect.x + rect.width),
-                        f64::from(rect.y + rect.height),
-                        f64::from(*radius),
-                    );
+                    let shape = rounded_shape(*rect, *radius);
                     self.scene.stroke(
                         &Stroke::new(f64::from(*stroke_width)),
                         scale,
@@ -1858,6 +1919,21 @@ impl GpuWindowRenderer {
                         None,
                         &shape,
                     );
+                }
+                PaintCommand::FillRoundedBorder {
+                    rect,
+                    radius,
+                    width,
+                    color,
+                } => {
+                    let tolerance = 0.1 / scale_factor.clamp(1.0, 16.0);
+                    let mut ring = rounded_shape(*rect, *radius).to_path(tolerance);
+                    let inner = rect.inset(*width, *width);
+                    ring.extend(
+                        rounded_shape(inner, (radius - width).max(0.0)).path_elements(tolerance),
+                    );
+                    self.scene
+                        .fill(Fill::EvenOdd, scale, color.to_peniko(), None, &ring);
                 }
                 PaintCommand::DrawText {
                     rect,
@@ -1982,6 +2058,111 @@ impl LostSurfaceBackend for GpuWindowRenderer {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn overflowing_text_is_clipped_to_its_scaled_content_rect() {
+        let rect = Rect {
+            x: 11.0,
+            y: 13.0,
+            width: 24.0,
+            height: 7.0,
+        };
+        let mut scene = Scene::new();
+        let mut engine = TextEngine::new();
+        engine.encode_text(
+            &mut scene,
+            rect,
+            "UnbreakableWord wrapped words",
+            16.0,
+            FontWeight::Regular,
+            Color::WHITE,
+            TextAlign::Center,
+            2.0,
+        );
+
+        // Compare with the encoding of a single clip in window coordinates. No device is required.
+        let mut clip = Scene::new();
+        clip.push_clip_layer(
+            Fill::NonZero,
+            Affine::scale(2.0),
+            &vello::kurbo::Rect::new(11.0, 13.0, 35.0, 20.0),
+        );
+        clip.pop_layer();
+        let actual = scene.encoding();
+        let expected = clip.encoding();
+        assert!(actual.path_data.starts_with(&expected.path_data));
+        assert!(actual.transforms.starts_with(&expected.transforms));
+        assert!(actual.draw_tags.first() == expected.draw_tags.first());
+        assert!(actual.draw_tags.last() == expected.draw_tags.last());
+        assert_eq!(actual.n_open_clips, 0);
+
+        scene.reset();
+        engine.encode_text(
+            &mut scene,
+            Rect { width: 0.0, ..rect },
+            "hidden",
+            16.0,
+            FontWeight::Regular,
+            Color::WHITE,
+            TextAlign::Center,
+            2.0,
+        );
+        assert!(scene.encoding().is_empty());
+    }
+
+    #[test]
+    fn rounded_box_records_srgba_fill_and_inner_border_geometry() {
+        let rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 30.0,
+            height: 20.0,
+        };
+        let color = Color::from_rgba8([128, 255, 0, 64]);
+        assert_eq!(color, Color::rgba(128.0 / 255.0, 1.0, 0.0, 64.0 / 255.0));
+        let mut dl = DisplayList::new();
+        dl.paint_box(rect, 30.0, Some(color), Some((4.0, Color::WHITE)));
+        assert_eq!(
+            dl.commands(),
+            &[
+                PaintCommand::FillRoundedRect {
+                    rect,
+                    radius: 10.0,
+                    color
+                },
+                PaintCommand::StrokeRoundedRect {
+                    rect: rect.inset(2.0, 2.0),
+                    radius: 8.0,
+                    stroke_width: 4.0,
+                    color: Color::WHITE
+                },
+            ]
+        );
+        dl.clear();
+        dl.paint_box(rect, 2.0, None, Some((0.0, color)));
+        assert!(dl.commands().is_empty());
+        dl.paint_box(rect, 1.0, None, Some((4.0, color)));
+        assert_eq!(
+            dl.commands(),
+            &[PaintCommand::FillRoundedBorder {
+                rect,
+                radius: 1.0,
+                width: 4.0,
+                color
+            }]
+        );
+        dl.clear();
+        dl.paint_box(rect, 2.0, None, Some((64.0, color)));
+        assert_eq!(
+            dl.commands(),
+            &[PaintCommand::FillRoundedRect {
+                rect,
+                radius: 2.0,
+                color
+            }]
+        );
+    }
 
     #[test]
     fn records_and_clears_display_list_commands() {

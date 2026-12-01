@@ -11,18 +11,19 @@ Shared engineering guidelines for human and AI contributors working in the **Wef
 
 ## Current Capabilities
 
-- **Status**: Experimental prototype (desktop GPU counter + semantic compiler + fine-grained Signals).
-- **Implemented CLI commands**: `weft ast <file.wf>`, `weft check <file.wf>`, `weft ir <file.wf>`, `weft run <file.wf>`.
+- **Status**: Experimental M0–M2a prototype with a styled, two-file desktop GPU counter and fine-grained Signals.
+- **Implemented CLI commands**: `weft ast`, `weft check`, `weft ir`, `weft run` and `weft snapshot` take a `.wf` entry path. `check --format json` emits file-indexed diagnostics. The headless snapshot supports node, viewport and style-source queries. See the [output contract](docs/architecture.md#machine-readable-debug-output).
 - **Implemented `.wf` elements**: `Column`, `Row`, `Text`, `Button` (single source of truth: `weft_compiler::SUPPORTED_ELEMENTS`).
-- **Verified platforms**: Windows x64 local workspace build, unit tests, Rust 1.89 MSRV check, and interactive GPU rendering verified locally; Windows/Linux/macOS compilation and unit-test CI workflows are configured in `.github/workflows/ci.yml` and pending remote execution upon the first push (no headless GPU frame rendering in CI yet).
-- **Not yet implemented** (do not claim as working): `weft dev` hot reload, `#hex` literals, leading style modifiers, `style`/`.use()`, `import` modules, `if`/`for`, `TextInput`, `ScrollView`, CSS Grid exposure, `tower-lsp` transport, AOT codegen, mobile backends.
+- **Implemented styling and modules**. Three hex color forms, leading style modifiers, local/public styles, ordered `use:` inheritance and explicit cross-file style imports follow [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md).
+- **Verification**. Baseline `8924eee` passed Windows, Ubuntu and macOS CI and the Rust 1.89 MSRV job. GPU interaction is smoke-tested on Windows x64. CI exercises headless frame construction.
+- **Planned capabilities** include `weft dev` hot reload, `if`/`for`, `TextInput`, `ScrollView`, component composition, theme tokens, CSS Grid exposure, LSP transport, AOT codegen and mobile backends.
 
 ## Crate Boundaries
 
 Allowed dependency directions (must remain acyclic):
 
 - `weft-syntax`: Zero external dependencies; lightweight, error-resilient lexer/parser/AST suitable for both compiler and LSP.
-- `weft-compiler`: Depends only on `weft-syntax`. Owns semantic validation, `SUPPORTED_ELEMENTS`, `analyze_source()`, and IR lowering.
+- `weft-compiler`: Depends only on `weft-syntax`. Owns semantic validation, the element registry, bounded module loading, style flattening and IR lowering. Use `analyze_entry()` for the project entry, `analyze_module()` for a selected dependency within that project, and `analyze_source()` for a single buffer.
 - `weft-runtime`: Zero external dependencies; owns Arena-indexed Signals and reactive scheduling. Must not expose `Rc<RefCell<_>>` in public APIs.
 - `weft-layout`: Depends on `taffy`; owns layout geometry and Flexbox/Grid computation.
 - `weft-render`: Depends on `weft-layout`. Backend-agnostic `DisplayList`/`Color`/`PaintCommand` must stay usable with `--no-default-features`; GPU/windowing code stays gated behind the `gpu` feature.
@@ -45,6 +46,8 @@ cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 Changes touching GPU rendering, `wgpu` surface handling, or `winit` events must also be smoke-tested interactively with `cargo run -p weft-cli -- run examples/counter/app.wf` when a desktop display is available (record OS/GPU backend or explicitly note if not run).
 
 ## Language and Runtime Invariants
+
+- **Style resolution**. Verify every reachable module, preserve file-local diagnostic spans, and apply imports and styles within the entry root and resource limits. Keep static style values in the compiler IR and evaluate surviving reactive arguments in the runner.
 
 - **No silent semantic acceptance**: `weft check` must diagnose undefined identifiers, unknown types, type mismatches, unknown elements/arguments, invalid enum literals, `derived` dependency cycles, and assignments to non-`state` fields (`prop`/`derived`).
 - **Deterministic numeric evaluation**: Integer literal overflow emits a syntax diagnostic; runtime integer ops use consistent semantics across debug and release; division by zero returns an explicit error instead of silently producing `0`.

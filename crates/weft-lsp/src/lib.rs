@@ -1,5 +1,8 @@
-use std::sync::Arc;
-use weft_compiler::{analyze_source, ValueType, BUILTIN_ELEMENTS};
+use std::{io, path::Path, sync::Arc};
+use weft_compiler::{
+    analyze_entry, analyze_module, analyze_source, AnalysisOutput, SourceResolver, ValueType,
+    BUILTIN_ELEMENTS,
+};
 use weft_syntax::Diagnostic;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +21,7 @@ pub struct AnalysisResult {
 }
 
 /// Core language-server analysis host.
-/// Delegates syntax + semantic validation to `weft-compiler::analyze_source`.
+/// Delegates single-buffer and project analysis to `weft-compiler`.
 #[derive(Default)]
 pub struct AnalysisHost;
 
@@ -29,8 +32,30 @@ impl AnalysisHost {
 
     /// Analyze a `.wf` document, returning diagnostics and completion items.
     pub fn analyze(&self, src: &str) -> AnalysisResult {
-        let analysis = analyze_source(src);
+        Self::completions(analyze_source(src))
+    }
 
+    /// Analyze a file against the editor's document store or a filesystem resolver.
+    pub fn analyze_entry(
+        &self,
+        resolver: &dyn SourceResolver,
+        entry: &Path,
+    ) -> io::Result<AnalysisResult> {
+        Ok(Self::completions(analyze_entry(resolver, entry)?))
+    }
+
+    /// Return the edited module's completions and project diagnostics, resolving imports
+    /// within the original entry's root. Both paths are relative to the resolver.
+    pub fn analyze_module(
+        &self,
+        resolver: &dyn SourceResolver,
+        entry: &Path,
+        module: &Path,
+    ) -> io::Result<AnalysisResult> {
+        Ok(Self::completions(analyze_module(resolver, entry, module)?))
+    }
+
+    fn completions(analysis: AnalysisOutput) -> AnalysisResult {
         let mut completions: Vec<CompletionItem> = BUILTIN_ELEMENTS
             .iter()
             .map(|spec| CompletionItem {
@@ -40,6 +65,18 @@ impl AnalysisHost {
             })
             .collect();
 
+        // Module styles are visible in every component in this file. Emit each label once.
+        completions.extend(
+            analysis
+                .module
+                .visible_styles
+                .keys()
+                .map(|name| CompletionItem {
+                    label: name.to_string(),
+                    detail: "style".into(),
+                    component_name: None,
+                }),
+        );
         for comp in &analysis.module.components {
             let shared_comp_name: Arc<str> = Arc::from(comp.name.as_str());
             for (field, info) in &comp.reactive_fields {
@@ -62,6 +99,109 @@ impl AnalysisHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_completions_and_diagnostics_share_the_compiler_scope() {
+        let long = "style_name".repeat(1024);
+        let mut entry = format!("import \"palette.wf\" {{ {long} }} style local {{}} ");
+        for i in 0..80 {
+            entry.push_str(&format!("component C{i} {{ view {{ Text(\"x\") }} }} "));
+        }
+        let library = format!(
+            "pub style {long} {{}} style hidden {{}} pub style other {{}} style broken {{ {} }}",
+            "bg: false ".repeat(32)
+        );
+        let memory = weft_compiler::MemoryResolver {
+            files: [("app.wf".into(), entry), ("palette.wf".into(), library)].into(),
+        };
+        let entry = Path::new("app.wf");
+        let compiler = analyze_entry(&memory, entry).unwrap();
+        let out = AnalysisHost::new().analyze_entry(&memory, entry).unwrap();
+        assert_eq!(out.diagnostics, compiler.diagnostics);
+        assert_eq!(out.diagnostics.len(), 32);
+        let owner = out.diagnostics[0].file.as_ref().unwrap();
+        assert_eq!(owner.as_ref(), Path::new("palette.wf"));
+        assert!(out
+            .diagnostics
+            .iter()
+            .all(|d| Arc::ptr_eq(d.file.as_ref().unwrap(), owner)));
+        let styles: Vec<_> = out
+            .completions
+            .iter()
+            .filter(|c| c.detail == "style")
+            .collect();
+        assert_eq!(styles.len(), 2);
+        assert!(styles.iter().any(|c| c.label == long));
+        assert!(styles.iter().any(|c| c.label == "local"));
+        assert!(styles.iter().all(|c| c.component_name.is_none()));
+    }
+
+    #[test]
+    fn editing_a_nested_module_keeps_its_project_imports_and_owning_file_diagnostics() {
+        fn style_names(result: &AnalysisResult) -> Vec<&str> {
+            result
+                .completions
+                .iter()
+                .filter(|item| item.detail == "style")
+                .map(|item| item.label.as_str())
+                .collect()
+        }
+        let entry = Path::new("ui/app.wf");
+        let theme = Path::new("ui/themes/dark.wf");
+        let palette = Path::new("ui/palette.wf");
+        let entry_src = r#"import "themes/dark.wf" { dark } style entry_only {}"#;
+        let theme_src = r#"import "../palette.wf" { ink }
+            style local { padding: false }
+            pub style dark { use: ink }
+            component Preview { state count: int = 1 view { Text("{count}").use(dark) } }"#;
+        let palette_src = "pub style ink { color: #abc } pub style unselected {}
+            style hidden { bg: false radius: -1 }";
+        let memory = weft_compiler::MemoryResolver {
+            files: [
+                (entry.into(), entry_src.into()),
+                (theme.into(), theme_src.into()),
+                (palette.into(), palette_src.into()),
+            ]
+            .into(),
+        };
+        let host = AnalysisHost::new();
+        let app = host.analyze_entry(&memory, entry).unwrap();
+        let edited = host.analyze_module(&memory, entry, theme).unwrap();
+        assert_eq!(style_names(&app), ["dark", "entry_only"]);
+        assert_eq!(style_names(&edited), ["dark", "ink", "local"]);
+        assert!(edited.completions.iter().any(|item| {
+            item.label == "count" && item.component_name.as_deref() == Some("Preview")
+        }));
+        assert_eq!(edited.diagnostics, app.diagnostics);
+        assert_eq!(edited.diagnostics.len(), 3);
+
+        let palette_errors: Vec<_> = edited
+            .diagnostics
+            .iter()
+            .filter(|d| d.file.as_deref() == Some(palette))
+            .collect();
+        assert_eq!(palette_errors.len(), 2);
+        assert!(Arc::ptr_eq(
+            palette_errors[0].file.as_ref().unwrap(),
+            palette_errors[1].file.as_ref().unwrap()
+        ));
+        assert_eq!(
+            palette_errors
+                .iter()
+                .map(|d| &palette_src[d.span.start..d.span.end])
+                .collect::<Vec<_>>(),
+            ["bg: false", "radius: -1"]
+        );
+        let local_error = edited
+            .diagnostics
+            .iter()
+            .find(|d| d.file.as_deref() == Some(theme))
+            .unwrap();
+        assert_eq!(
+            &theme_src[local_error.span.start..local_error.span.end],
+            "padding: false"
+        );
+    }
 
     #[test]
     fn provides_supported_builtin_and_component_field_completions() {

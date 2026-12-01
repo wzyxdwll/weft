@@ -1,6 +1,7 @@
 use crate::{
     AssignStmt, BinOp, ComponentDecl, Diagnostic, Document, ElementNode, Expr, FieldDecl,
-    FieldKind, Lexer, NamedArg, Span, Token, TokenKind, ViewBlockState,
+    FieldKind, ImportDecl, Lexer, NamedArg, Span, StyleDecl, StyleEntry, StyleValue, Token,
+    TokenKind, ViewBlockState,
 };
 
 /// Default maximum syntactic nesting depth and AST expression height allowed by the parser.
@@ -51,6 +52,22 @@ struct Parser {
 }
 
 impl Parser {
+    fn keyword(&self, offset: usize, word: &str) -> bool {
+        matches!(&self.peek(offset).kind, TokenKind::Ident(name) if name == word)
+    }
+
+    // Contextual keywords preserve existing identifiers such as a field named `style`.
+    fn at_new_declaration(&self) -> bool {
+        let style_offset = usize::from(self.keyword(0, "pub"));
+        (self.keyword(style_offset, "style")
+            && matches!(self.peek(style_offset + 1).kind, TokenKind::Ident(_))
+            && self.peek(style_offset + 2).kind == TokenKind::LBrace)
+            || (self.keyword(0, "import")
+                && matches!(
+                    self.peek(1).kind,
+                    TokenKind::StringLit(_) | TokenKind::InvalidImportPath
+                ))
+    }
     fn peek(&self, offset: usize) -> &Token {
         self.tokens
             .get(self.pos + offset)
@@ -90,7 +107,7 @@ impl Parser {
 
     fn expect_ident(&mut self, label: &str) -> Option<(String, Span)> {
         match &self.current().kind {
-            TokenKind::Ident(_) => {
+            TokenKind::Ident(_) if !self.at_new_declaration() => {
                 let tok = self.bump();
                 if let TokenKind::Ident(name) = tok.kind {
                     Some((name, tok.span))
@@ -117,6 +134,7 @@ impl Parser {
         let mut stack = vec![close];
         self.bump();
         while !stack.is_empty()
+            && !self.at_new_declaration()
             && !matches!(self.current().kind, TokenKind::Eof | TokenKind::Component)
         {
             match self.current().kind {
@@ -156,6 +174,16 @@ impl Parser {
         if matches!(self.current().kind, TokenKind::LParen) {
             self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
         }
+        while self.current().kind == TokenKind::Dot {
+            self.bump();
+            if self.at_new_declaration() {
+                break;
+            }
+            if matches!(self.current().kind, TokenKind::Ident(_)) {
+                self.bump();
+            }
+            self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+        }
         if matches!(self.current().kind, TokenKind::LBrace) {
             self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
         }
@@ -168,6 +196,9 @@ impl Parser {
             TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash
         ) {
             self.bump();
+            if self.at_new_declaration() {
+                break;
+            }
             match self.current().kind {
                 TokenKind::LParen => self.skip_balanced(TokenKind::LParen, TokenKind::RParen),
                 TokenKind::LBrace => self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace),
@@ -184,21 +215,186 @@ impl Parser {
     }
 
     fn parse_document(&mut self) -> Document {
-        let mut components = Vec::new();
+        let mut document = Document::default();
         while !matches!(self.current().kind, TokenKind::Eof) {
             if matches!(self.current().kind, TokenKind::Component) {
                 if let Some(comp) = self.parse_component() {
-                    components.push(comp);
+                    document.components.push(comp);
+                }
+            } else if self.keyword(0, "import") {
+                if let Some(import) = self.parse_import() {
+                    document.imports.push(import);
+                }
+            } else if self.keyword(0, "style") || self.keyword(0, "pub") {
+                if let Some(style) = self.parse_style() {
+                    document.styles.push(style);
                 }
             } else {
                 let tok = self.bump();
                 self.parse_diagnostics.push(Diagnostic::new(
-                    "expected `component` declaration at top level",
+                    "expected component, style or import declaration at top level",
                     tok.span,
                 ));
             }
         }
-        Document { components }
+        document
+    }
+
+    fn parse_import(&mut self) -> Option<ImportDecl> {
+        let start = self.bump().span;
+        if self.current().kind == TokenKind::InvalidImportPath {
+            self.bump();
+            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            return None;
+        }
+        if !matches!(self.current().kind, TokenKind::StringLit(_)) {
+            self.parse_diagnostics.push(Diagnostic::new(
+                "expected quoted import path",
+                self.current().span,
+            ));
+            return None;
+        }
+        let TokenKind::StringLit(path) = self.bump().kind else {
+            unreachable!("matched quoted path")
+        };
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut names = Vec::new();
+        loop {
+            if self.at_new_declaration() {
+                break;
+            }
+            let Some(name) = self.expect_ident("imported style name") else {
+                break;
+            };
+            names.push(name);
+            if self.current().kind != TokenKind::Comma {
+                break;
+            }
+            self.bump();
+            if self.current().kind == TokenKind::RBrace {
+                break;
+            }
+        }
+        let end = self
+            .expect(&TokenKind::RBrace, "'}'")
+            .unwrap_or(self.prev_span());
+        Some(ImportDecl {
+            path,
+            names,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_style(&mut self) -> Option<StyleDecl> {
+        let public = self.keyword(0, "pub");
+        let start = self.bump().span;
+        if public {
+            if !self.keyword(0, "style") {
+                self.parse_diagnostics.push(Diagnostic::new(
+                    "expected `style` after `pub`",
+                    self.current().span,
+                ));
+                return None;
+            }
+            self.bump();
+        }
+        let (name, _) = self.expect_ident("style name")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut entries = Vec::new();
+        while !matches!(
+            self.current().kind,
+            TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+        ) && !self.at_new_declaration()
+        {
+            let Some((key, key_span)) = self.expect_ident("style property") else {
+                self.bump();
+                continue;
+            };
+            if self.expect(&TokenKind::Colon, "':'").is_none() {
+                continue;
+            }
+            let args = if self.current().kind == TokenKind::LParen {
+                self.style_args()
+            } else {
+                self.style_atom().into_iter().collect()
+            };
+            entries.push(StyleEntry {
+                name: key,
+                args,
+                span: key_span.merge(self.prev_span()),
+            });
+        }
+        let end = self
+            .expect(&TokenKind::RBrace, "'}'")
+            .unwrap_or(self.prev_span());
+        Some(StyleDecl {
+            name,
+            public,
+            entries,
+            span: start.merge(end),
+        })
+    }
+
+    fn style_atom(&mut self) -> Option<StyleValue> {
+        let negative = self.current().kind == TokenKind::Minus;
+        if negative {
+            self.bump();
+        }
+        let sign = if negative { -1.0 } else { 1.0 };
+        let value = match &self.current().kind {
+            TokenKind::IntLit(v) => StyleValue::Number(*v as f64 * sign),
+            TokenKind::FloatLit(v) => StyleValue::Number(*v * sign),
+            TokenKind::ColorLit(v) if !negative => StyleValue::Color(*v),
+            TokenKind::BoolLit(v) if !negative => StyleValue::Bool(*v),
+            TokenKind::Ident(v) if !negative && !self.at_new_declaration() => {
+                StyleValue::Name(v.clone())
+            }
+            _ => {
+                self.parse_diagnostics.push(Diagnostic::new(
+                    "expected literal style value or style name",
+                    self.current().span,
+                ));
+                return None;
+            }
+        };
+        self.bump();
+        Some(value)
+    }
+
+    fn style_args(&mut self) -> Vec<StyleValue> {
+        self.bump(); // '('
+        let mut args = Vec::new();
+        while self.current().kind != TokenKind::RParen {
+            let Some(arg) = self.style_atom() else { break };
+            args.push(arg);
+            if self.current().kind != TokenKind::Comma {
+                break;
+            }
+            self.bump();
+        }
+        self.expect(&TokenKind::RParen, "')'");
+        args
+    }
+
+    fn parse_modifiers(&mut self) -> Vec<StyleEntry> {
+        let mut modifiers = Vec::new();
+        while self.current().kind == TokenKind::Dot {
+            let start = self.bump().span;
+            let Some((name, _)) = self.expect_ident("modifier name") else {
+                break;
+            };
+            if self.current().kind != TokenKind::LParen {
+                self.expect(&TokenKind::LParen, "'('");
+                break;
+            }
+            let args = self.style_args();
+            modifiers.push(StyleEntry {
+                name,
+                args,
+                span: start.merge(self.prev_span()),
+            });
+        }
+        modifiers
     }
 
     fn parse_component(&mut self) -> Option<ComponentDecl> {
@@ -213,7 +409,8 @@ impl Parser {
         while !matches!(
             self.current().kind,
             TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
-        ) {
+        ) && !self.at_new_declaration()
+        {
             match self.current().kind {
                 TokenKind::Prop => {
                     if let Some(f) = self.parse_field(FieldKind::Prop) {
@@ -309,13 +506,18 @@ impl Parser {
         while !matches!(
             self.current().kind,
             TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
-        ) {
+        ) && !self.at_new_declaration()
+        {
+            let before = self.pos;
             if let Some(el) = self.parse_element() {
                 nodes.push(el);
-            } else if !matches!(
-                self.current().kind,
-                TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
-            ) {
+            } else if self.pos == before
+                && !self.at_new_declaration()
+                && !matches!(
+                    self.current().kind,
+                    TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+                )
+            {
                 self.bump();
             }
         }
@@ -338,7 +540,8 @@ impl Parser {
     fn parse_element(&mut self) -> Option<ElementNode> {
         if self.depth >= self.max_depth {
             let span = self.current().span;
-            self.parse_diagnostics.push(Diagnostic::new(
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
                 format!("maximum nesting depth ({}) exceeded", self.max_depth),
                 span,
             ));
@@ -358,7 +561,8 @@ impl Parser {
             while !matches!(
                 self.current().kind,
                 TokenKind::RParen | TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
-            ) {
+            ) && !self.at_new_declaration()
+            {
                 let before_pos = self.pos;
                 let is_named = matches!(self.peek(0).kind, TokenKind::Ident(_))
                     && matches!(self.peek(1).kind, TokenKind::Colon);
@@ -396,12 +600,17 @@ impl Parser {
             }
         }
 
+        let modifiers = self.parse_modifiers();
+        if let Some(last) = modifiers.last() {
+            end = last.span;
+        }
         if matches!(self.current().kind, TokenKind::LBrace) {
             self.bump();
             while !matches!(
                 self.current().kind,
                 TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
-            ) {
+            ) && !self.at_new_declaration()
+            {
                 let before_pos = self.pos;
                 if let Some(child) = self.parse_element() {
                     children.push(child);
@@ -425,6 +634,7 @@ impl Parser {
             tag,
             positional_args,
             named_args,
+            modifiers,
             children,
             span: start.merge(end),
         })
@@ -444,7 +654,8 @@ impl Parser {
             };
             let op_span = self.current().span;
             if lhs_h >= self.max_depth {
-                self.parse_diagnostics.push(Diagnostic::new(
+                self.parse_diagnostics.push(Diagnostic::coded(
+                    "syntax.depth",
                     format!("expression depth exceeds maximum ({})", self.max_depth),
                     op_span,
                 ));
@@ -455,7 +666,8 @@ impl Parser {
             let (rhs, rhs_h) = self.parse_multiplicative()?;
             let next_h = lhs_h.max(rhs_h) + 1;
             if next_h > self.max_depth {
-                self.parse_diagnostics.push(Diagnostic::new(
+                self.parse_diagnostics.push(Diagnostic::coded(
+                    "syntax.depth",
                     format!("expression depth exceeds maximum ({})", self.max_depth),
                     op_span,
                 ));
@@ -482,7 +694,8 @@ impl Parser {
             };
             let op_span = self.current().span;
             if lhs_h >= self.max_depth {
-                self.parse_diagnostics.push(Diagnostic::new(
+                self.parse_diagnostics.push(Diagnostic::coded(
+                    "syntax.depth",
                     format!("expression depth exceeds maximum ({})", self.max_depth),
                     op_span,
                 ));
@@ -493,7 +706,8 @@ impl Parser {
             let (rhs, rhs_h) = self.parse_primary()?;
             let next_h = lhs_h.max(rhs_h) + 1;
             if next_h > self.max_depth {
-                self.parse_diagnostics.push(Diagnostic::new(
+                self.parse_diagnostics.push(Diagnostic::coded(
+                    "syntax.depth",
                     format!("expression depth exceeds maximum ({})", self.max_depth),
                     op_span,
                 ));
@@ -512,7 +726,7 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Option<(Expr, usize)> {
         match &self.current().kind {
-            TokenKind::Ident(_) => {
+            TokenKind::Ident(_) if !self.at_new_declaration() => {
                 if let TokenKind::Ident(s) = self.bump().kind {
                     Some((Expr::Ident(s), 1))
                 } else {
@@ -550,7 +764,8 @@ impl Parser {
             TokenKind::LParen => {
                 let open_span = self.current().span;
                 if self.depth >= self.max_depth {
-                    self.parse_diagnostics.push(Diagnostic::new(
+                    self.parse_diagnostics.push(Diagnostic::coded(
+                        "syntax.depth",
                         format!("maximum nesting depth ({}) exceeded", self.max_depth),
                         open_span,
                     ));
@@ -577,7 +792,8 @@ impl Parser {
     fn parse_action_block(&mut self) -> Option<(Expr, usize)> {
         let open_span = self.current().span;
         if self.depth >= self.max_depth {
-            self.parse_diagnostics.push(Diagnostic::new(
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
                 format!("maximum nesting depth ({}) exceeded", self.max_depth),
                 open_span,
             ));
@@ -591,7 +807,8 @@ impl Parser {
         while !matches!(
             self.current().kind,
             TokenKind::RBrace | TokenKind::RParen | TokenKind::Component | TokenKind::Eof
-        ) {
+        ) && !self.at_new_declaration()
+        {
             let before_pos = self.pos;
             let Some((target, start)) = self.expect_ident("assignment target") else {
                 if matches!(
@@ -618,7 +835,8 @@ impl Parser {
             if let Some((value, val_h)) = self.parse_expr() {
                 let end = self.prev_span();
                 if val_h + 1 > self.max_depth {
-                    self.parse_diagnostics.push(Diagnostic::new(
+                    self.parse_diagnostics.push(Diagnostic::coded(
+                        "syntax.depth",
                         format!("expression depth exceeds maximum ({})", self.max_depth),
                         start.merge(end),
                     ));
@@ -630,14 +848,16 @@ impl Parser {
                         span: start.merge(end),
                     });
                 }
-            } else if !matches!(
-                self.current().kind,
-                TokenKind::Comma
-                    | TokenKind::RBrace
-                    | TokenKind::RParen
-                    | TokenKind::Component
-                    | TokenKind::Eof
-            ) {
+            } else if !self.at_new_declaration()
+                && !matches!(
+                    self.current().kind,
+                    TokenKind::Comma
+                        | TokenKind::RBrace
+                        | TokenKind::RParen
+                        | TokenKind::Component
+                        | TokenKind::Eof
+                )
+            {
                 self.bump();
             }
             if matches!(self.current().kind, TokenKind::Comma) {

@@ -1,6 +1,6 @@
 # RFC 0000: <Short Title>
 
-- **Status**: Draft | Proposed | Accepted | Superseded
+- **Status**: Draft | Proposed | Accepted | Implemented | Superseded
 - **Author(s)**: <name>
 - **Created**: YYYY-MM-DD
 - **Target Milestone**: M2a / M2b / M3 / ...
@@ -29,5 +29,5 @@ List concrete unit, integration, and manual/GPU verification cases required befo
 
 *Core RFC numbering:*
 - `0001-reactive-scheduling.md` (implemented: Push-Pull scheduling, per-path causal pruning, unwind safety)
-- `0002-wf-style-and-modules.md` (planned for M2a: style flattening, `#hex`, `.use()`, and `import` resolution)
+- [0002-wf-style-and-modules.md](0002-wf-style-and-modules.md) (implemented in M2a, covering hex colors, ordered style overlays and bounded module resolution)
 - `0003-hot-reload-state-identity.md` (planned for M2b: state preservation across field renames, type changes, deletions, and effect cleanup)

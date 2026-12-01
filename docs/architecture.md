@@ -6,21 +6,21 @@ This document intentionally separates **what is implemented today** from the **t
 
 ---
 
-## 1. Implemented Architecture Today (M0–M1 Prototype)
+## 1. Implemented Architecture Today (M0–M2a Prototype)
 
 ### Runtime Data Flow (Current)
 
 ```text
-  .wf Source File
+  .wf entry + imported modules
         │
         ▼
   [weft-syntax]      Lexer + error-resilient parser -> AST + syntax diagnostics
         │
         ▼
-  [weft-compiler]    analyze_source(): name/type/cycle/action validation + dep IR
+  [weft-compiler]    analyze_entry(): module graph, validation, style and dependency IR
         │            (shared by both `weft-cli` and `weft-lsp`)
         ▼
-  [weft-cli::app]    LiveComponent interprets AST against `weft-runtime` Signals
+  [weft-cli::app]    LiveComponent reads typed styles and evaluates bindings via Signals
         │            (breadth-first deduplicated flush, dynamic subscription cleanup)
         ▼
   [weft-layout]      Full Flexbox pass via `taffy 0.16` per redraw
@@ -44,18 +44,36 @@ weft-syntax ◄── weft-compiler ◄────── weft-lsp
                       └──► weft-render (gpu feature: vello, parley, winit, pollster)
 ```
 
+### Style compilation and ownership
+
+The filesystem resolver anchors a project at the canonical entry directory. The same bounded loader accepts in-memory editor documents. It parses each reachable file once and checks import cycles. An editor can select a dependency while keeping the project entry as the resolution root. Style completions include that file's local definitions and explicitly imported public styles. Diagnostics share their owning file identity and carry a byte span in that file.
+
+The compiler resolves definitions in dependency order using an explicit stack and a fixed-size overlay per style. It emits one `ResolvedStyle` per element in preorder. Legacy numeric bindings carry a named-argument index. The CLI evaluates surviving bindings when it builds a frame. Taffy receives horizontal and vertical padding and box dimensions. The display list receives straight sRGBA fills, inner borders and shaped text colors. Hover selects the button's alternate fill using the committed hit geometry. See [RFC 0002](rfcs/0002-wf-style-and-modules.md).
+
+The frame builder measures labels at their natural size, then uses the width Taffy assigns to the padded content box. If a narrower box changes an auto-height label's measured height, the builder runs layout once more before publishing the display list and hit targets. Vello clips each text run to its content rectangle, including labels with a fixed height.
+
+The M0–M1 baseline passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Interactive GPU coverage for M2a is local to Windows x64.
+
+### Machine-readable debug output
+
+`weft check FILE --format json` and `weft snapshot FILE` write one UTF-8 JSON document to stdout for a valid invocation. Both include `schema_version: 1` and `ok`. Success exits with 0. Analysis, entry I/O and snapshot failures exit with 1. Command usage and output-stream errors go to stderr. The system text stack may also log there, for example when word-segmentation data for a script is unavailable. Consumers read the JSON from stdout and use the exit code for status.
+
+- A diagnostic report has `files` and `diagnostics` arrays. Each diagnostic contains a stable `code`, `severity`, `message`, a zero-based `file` index and a half-open UTF-8 byte `span` with `start` and `end`. For example, importing a private style yields `module.private`. Successful checks return two empty arrays. Errors without a source range, such as `io.entry`, have a null span. Analysis reports root-relative paths with slash separators. Entry I/O errors identify the requested path.
+- A snapshot uses the first entry component and its initial state. The default viewport is 560 × 380 logical pixels. By default, `nodes` lists paths, tags and evaluated labels in view preorder. With `--node 'view[0].3.2'`, `node` gives the element, source span, resolved style, box rectangles and paint colors. Paths use zero-based child indices in this version of the source. Only buttons have a non-null `hit_rect`. Colors use lowercase `#rrggbbaa`. Auto dimensions and absent background or border properties are null. The `paint` object includes effective normal and hover fills after defaults.
+- `--explain PROPERTY` adds the winning writer's file, span and kind (`argument`, `modifier` or `definition`), plus the style name for a definition. An implicit value has a null source. Query `padding_x` and `padding_y` individually. The other slots are `width`, `height`, `bg`, `hover_bg`, `radius`, `border`, `size`, `weight` (also `bold`) and `color`. The compiler tracks one writer per visible style for the requested property during the same bounded module load.
+- Snapshots use the runner's Parley text engine, Taffy layout and wrap pass. The command runs without opening a window or acquiring a GPU device. Use the same viewport and system fonts to compare geometry across runs.
+
 ### Known Current Limitations
-- **Execution model**: `weft run` validates via `weft-compiler` and then interprets the parsed AST directly; the compiler IR currently records dependency metadata rather than executable bytecode/Rust code.
+- **Execution model**. The compiler IR contains flattened styles and reactive dependency metadata. The runner interprets expressions and event actions from the AST.
 - **Full-frame rebuild on redraw**: While `weft-runtime` tracks signal updates at fine granularity, each redraw still rebuilds the `TaffyTree` and `DisplayList` for the active component.
-- **Text measurement**: Text is currently measured unconstrained (`max_width: None`) before layout and wrapped to the final box rect during paint; tightly constrained containers can experience height mismatch until Taffy measure callbacks are wired in.
 - **Hit-test commit scope**: Interactive button hit targets commit atomically on `FrameStatus::Rendered` (the **last successfully submitted frame**); native `wgpu::Queue::present` discards present-time swapchain `Outdated`/`Lost` outcomes while the GPU device remains healthy, so M1 guarantees hit-target alignment with the last submitted frame rather than compositor scanout confirmation.
 - **Supported elements**: Only `Column`, `Row`, `Text`, and `Button` are implemented today (`weft_compiler::SUPPORTED_ELEMENTS`).
 
 ---
 
-## 2. Target Architecture (Roadmap M2–M13)
+## 2. Target Architecture (Roadmap M2b–M13)
 
-1. **Unified `.wf` Modules**: Cross-file `import`, `style`/`.use()` deterministic flattening, `theme` tokens, `slot` composition, and `context` injection.
+1. **Component composition and themes** add reactive theme tokens, slots and context injection to the module system.
 2. **Compiler-Driven Execution**:
    - **Development (`weft dev`)**: Incremental retained UI tree + state-preserving hot reload (`<100ms` target).
    - **Release (M11 AOT)**: Compile `.wf` directly into strongly typed Rust code to eliminate interpreter overhead.

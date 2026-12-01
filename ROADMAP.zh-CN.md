@@ -24,18 +24,22 @@
 - [x] Arena 索引 `weft-runtime` Signals、Push-Pull `Memo` 调度、按路径因果环裁剪与展开毒化（已实现，见 [docs/rfcs/0001-reactive-scheduling.md](docs/rfcs/0001-reactive-scheduling.md)）
 - [x] `weft ast` / `weft check` / `weft ir` CLI 命令与单元测试
 
+M0–M1 基线 `8924eee` 已通过 Windows、Ubuntu、macOS 和 Rust 1.89 MSRV CI。
+
 ### M1 — 首个原生 GPU 窗口跑通 ✅
 - [x] `weft-layout` 接入 `taffy 0.16` Flexbox 布局引擎
 - [x] `weft-render` 接入 `wgpu 30` + `vello 0.12` + `parley 0.13`（通过 `gpu` feature 隔离纯场景指令，支持 `Lost`/`Outdated`/`Timeout` 恢复）
 - [x] `.wf` 内联动作块（`on_click: { count = count + step }`）
 - [x] `weft run <file.wf>` 原生 `winit 0.30` 窗口、点击命中、悬停/按压/失焦状态清理与无头帧构建测试
 
-### M2a — `.wf` 样式系统与跨文件模块 🚧 *（下一步：先写 RFC 0002）*
-- [ ] 起草并确认 `docs/rfcs/0002-wf-style-and-modules.md`
-- [ ] **样式语法**：支持 `#rgb`/`#rrggbb`/`#rrggbbaa` 颜色与前置链式修饰符（挂在 `{` 前：`.padding/.padding_x/.padding_y/.width/.height/.bg/.hover_bg/.radius/.border/.size/.bold/.color/.use`）
-- [ ] **样式复用与模块**：支持 `style` / `pub style` 块、块内 `use:` 继承，以及统一 `.wf` 后缀的 `import "./styles.wf" { ... }` 跨文件导入与循环导入检测
-- [ ] **编译期样式拍平**：在 `weft-compiler` 静态校验样式引用并确定性拍平覆盖链，移除 `weft-cli` 硬编码配色
-- [ ] **验收标准**：`examples/counter/` 拆分为 `styles.wf` + `app.wf`，通过 `weft check`、无头样式求解测试与原生 GPU 渲染
+### M2a — `.wf` 样式系统与跨文件模块 ✅
+
+- [x] [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md) 定义颜色、属性签名、覆盖顺序、导出可见性和模块资源上限。
+- [x] 支持三种 sRGB 十六进制颜色、前置修饰链、`style` / `pub style`、多次 `use:` 继承和显式命名导入。
+- [x] 编译器检测模块和样式环，将每个节点拍平为 `ResolvedStyle`。CLI 和 LSP 共用带文件来源的诊断，LSP 提供当前模块可见的样式名。
+- [x] 双文件计数器通过无头布局、绘制指令及 Windows GPU 交互验证。常态、悬停、文字和边框样式由示例源码控制。
+
+CLI 同时提供带版本号的 JSON 诊断和初始帧快照，可按节点查询几何、绘制颜色和样式来源。
 
 ### M2b — 保状态热重载（`weft dev`）*（先写 RFC 0003）*
 - [ ] 起草并确认 `docs/rfcs/0003-hot-reload-state-identity.md`，明确字段不变、改名、类型变化、删除、组件身份与旧 effect 清理规则

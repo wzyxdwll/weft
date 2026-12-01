@@ -1,0 +1,455 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use weft_syntax::{Diagnostic, Document, ElementNode, Expr, Rgba8, Span, StyleEntry, StyleValue};
+
+use crate::{BuiltinElement, Number};
+
+pub const MAX_LAYOUT_DIM: f64 = 1_000_000.0;
+pub const MAX_FONT_SIZE: f64 = 10_000.0;
+
+/// Static styles use pixels. M1 numeric expressions refer to their node's named argument.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StyleLength {
+    Px(f32),
+    Argument(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleWeight {
+    Regular,
+    Medium,
+    Bold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Border {
+    pub width: f32,
+    pub color: Rgba8,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ResolvedStyle {
+    pub padding_x: Option<StyleLength>,
+    pub padding_y: Option<StyleLength>,
+    pub width: Option<StyleLength>,
+    pub height: Option<StyleLength>,
+    pub bg: Option<Rgba8>,
+    pub hover_bg: Option<Rgba8>,
+    pub radius: Option<f32>,
+    pub border: Option<Border>,
+    pub size: Option<StyleLength>,
+    pub weight: Option<StyleWeight>,
+    pub color: Option<Rgba8>,
+}
+
+impl ResolvedStyle {
+    fn overlay(&mut self, next: Self) {
+        self.padding_x = next.padding_x.or(self.padding_x);
+        self.padding_y = next.padding_y.or(self.padding_y);
+        self.width = next.width.or(self.width);
+        self.height = next.height.or(self.height);
+        self.bg = next.bg.or(self.bg);
+        self.hover_bg = next.hover_bg.or(self.hover_bg);
+        self.radius = next.radius.or(self.radius);
+        self.border = next.border.or(self.border);
+        self.size = next.size.or(self.size);
+        self.weight = next.weight.or(self.weight);
+        self.color = next.color.or(self.color);
+    }
+}
+
+pub type StyleTable = BTreeMap<Arc<str>, ResolvedStyle>;
+
+/// One independently writable slot of a flattened style. Uniform padding writes two slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StyleProperty(&'static str);
+
+impl StyleProperty {
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = if name == "bold" { "weight" } else { name };
+        [
+            "padding_x",
+            "padding_y",
+            "width",
+            "height",
+            "bg",
+            "hover_bg",
+            "radius",
+            "border",
+            "size",
+            "weight",
+            "color",
+        ]
+        .into_iter()
+        .find(|&slot| slot == name)
+        .map(Self)
+    }
+
+    pub fn name(self) -> &'static str {
+        self.0
+    }
+
+    fn written_by(self, name: &str) -> bool {
+        self.0 == name
+            || matches!(
+                (self.0, name),
+                ("padding_x" | "padding_y", "padding") | ("weight", "bold")
+            )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleSource {
+    pub file: Arc<Path>,
+    pub span: Span,
+    /// Owning style definition, or None for a write on the element itself.
+    pub definition: Option<Arc<str>>,
+    pub kind: &'static str,
+}
+
+/// Constructed only for an explicit query. A shared ancestor costs one source record per
+/// binding, independent of the number of paths to it.
+pub(crate) struct StyleTrace {
+    pub property: StyleProperty,
+    pub file: Arc<Path>,
+    pub names: BTreeMap<Arc<str>, StyleSource>,
+}
+
+impl StyleTrace {
+    fn entries(
+        &self,
+        entries: &[StyleEntry],
+        definition: Option<&Arc<str>>,
+    ) -> Option<StyleSource> {
+        entries.iter().rev().find_map(|entry| {
+            if let ("use", [StyleValue::Name(name)]) = (entry.name.as_str(), entry.args.as_slice())
+            {
+                return self.names.get(name.as_str()).cloned();
+            }
+            self.property.written_by(&entry.name).then(|| StyleSource {
+                file: self.file.clone(),
+                span: entry.span,
+                definition: definition.cloned(),
+                kind: if definition.is_some() {
+                    "definition"
+                } else {
+                    "modifier"
+                },
+            })
+        })
+    }
+
+    pub fn on_element(&self, node: &ElementNode) -> Option<StyleSource> {
+        self.entries(&node.modifiers, None).or_else(|| {
+            let arg = node
+                .named_args
+                .iter()
+                .rev()
+                .find(|a| self.property.written_by(&a.name))?;
+            Some(StyleSource {
+                file: self.file.clone(),
+                span: arg.span,
+                definition: None,
+                kind: "argument",
+            })
+        })
+    }
+}
+
+/// Dependency-first postorder. Report each gray edge at its reference, including self-edges.
+pub(crate) fn dependency_order(
+    edges: &[Vec<(usize, Span)>],
+    mut cycle: impl FnMut(usize, Span),
+) -> Vec<usize> {
+    let mut state = vec![0; edges.len()];
+    let mut order = Vec::with_capacity(edges.len());
+    let mut stack = Vec::new();
+    for root in 0..edges.len() {
+        if state[root] != 0 {
+            continue;
+        }
+        state[root] = 1;
+        stack.push((root, 0));
+        while let Some((node, cursor)) = stack.last_mut() {
+            if let Some(&(child, span)) = edges[*node].get(*cursor) {
+                *cursor += 1;
+                match state[child] {
+                    0 => {
+                        state[child] = 1;
+                        stack.push((child, 0));
+                    }
+                    1 => cycle(*node, span),
+                    _ => {}
+                }
+            } else {
+                state[*node] = 2;
+                order.push(*node);
+                stack.pop();
+            }
+        }
+    }
+    order
+}
+
+pub(crate) fn resolve_definitions(
+    document: &Document,
+    mut scope: StyleTable,
+    diagnostics: &mut Vec<Diagnostic>,
+    mut trace: Option<&mut StyleTrace>,
+) -> StyleTable {
+    let mut ids = BTreeMap::new();
+    for (i, decl) in document.styles.iter().enumerate() {
+        if scope.contains_key(decl.name.as_str()) || ids.contains_key(decl.name.as_str()) {
+            diagnostics.push(Diagnostic::coded(
+                "style.duplicate",
+                format!("duplicate style binding `{}`", decl.name),
+                decl.span,
+            ));
+        } else {
+            ids.insert(decl.name.as_str(), i);
+        }
+    }
+    let edges: Vec<_> = document
+        .styles
+        .iter()
+        .map(|decl| {
+            decl.entries
+                .iter()
+                .filter_map(|e| match (e.name.as_str(), e.args.as_slice()) {
+                    ("use", [StyleValue::Name(name)]) => {
+                        ids.get(name.as_str()).map(|&i| (i, e.span))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    let order = dependency_order(&edges, |_, span| {
+        diagnostics.push(Diagnostic::coded(
+            "style.cycle",
+            "circular style inheritance",
+            span,
+        ));
+    });
+    // Reserve local names so a diagnosed cycle does not also appear as an unknown name.
+    for &name in ids.keys() {
+        scope.insert(Arc::from(name), ResolvedStyle::default());
+    }
+    for i in order {
+        let decl = &document.styles[i];
+        let mut style = ResolvedStyle::default();
+        for e in &decl.entries {
+            match property(e, &scope, false) {
+                Ok(patch) => style.overlay(patch),
+                Err(error) => diagnostics.push(error.diagnostic(e.span)),
+            }
+        }
+        if ids.get(decl.name.as_str()) == Some(&i) {
+            *scope
+                .get_mut(decl.name.as_str())
+                .expect("reserved local style") = style;
+            if let Some(trace) = trace.as_deref_mut() {
+                let (name, _) = scope
+                    .get_key_value(decl.name.as_str())
+                    .expect("reserved local style");
+                if let Some(source) = trace.entries(&decl.entries, Some(name)) {
+                    trace.names.insert(name.clone(), source);
+                }
+            }
+        }
+    }
+    scope
+}
+
+/// The bounds match the native layout and font engines, including narrowing underflow.
+#[derive(Clone, Copy)]
+pub enum PixelRange {
+    Dimension,
+    FontSize,
+}
+impl PixelRange {
+    pub fn check(self, value: f64) -> Result<f32, &'static str> {
+        let px = value as f32;
+        match self {
+            Self::Dimension if (0.0..=MAX_LAYOUT_DIM).contains(&value) => Ok(px),
+            Self::FontSize if px > 0.0 && value <= MAX_FONT_SIZE => Ok(px),
+            Self::Dimension => Err("dimension must be finite and in [0, 1000000]"),
+            Self::FontSize => {
+                Err("font size must be in (0, 10000] and representable as positive f32")
+            }
+        }
+    }
+    fn for_property(name: &str) -> Self {
+        if name == "size" {
+            Self::FontSize
+        } else {
+            Self::Dimension
+        }
+    }
+}
+
+struct PropertyError(&'static str, String);
+
+impl PropertyError {
+    fn diagnostic(self, span: Span) -> Diagnostic {
+        Diagnostic::coded(self.0, self.1, span)
+    }
+}
+
+impl From<&'static str> for PropertyError {
+    fn from(message: &'static str) -> Self {
+        Self("style.value", message.into())
+    }
+}
+
+fn property(
+    entry: &StyleEntry,
+    scope: &StyleTable,
+    modifier: bool,
+) -> Result<ResolvedStyle, PropertyError> {
+    use StyleValue::{Bool, Color, Name, Number};
+    let mut style = ResolvedStyle::default();
+    match (entry.name.as_str(), entry.args.as_slice()) {
+        ("padding" | "padding_x" | "padding_y" | "width" | "height" | "size", [Number(n)]) => {
+            let length = StyleLength::Px(PixelRange::for_property(&entry.name).check(*n)?);
+            write_length(&mut style, &entry.name, length);
+        }
+        ("radius", [Number(n)]) => style.radius = Some(PixelRange::Dimension.check(*n)?),
+        ("border", [Number(n), Color(color)]) => {
+            style.border = Some(Border {
+                width: PixelRange::Dimension.check(*n)?,
+                color: *color,
+            })
+        }
+        ("bg", [Color(c)]) => style.bg = Some(*c),
+        ("hover_bg", [Color(c)]) => style.hover_bg = Some(*c),
+        ("color", [Color(c)]) => style.color = Some(*c),
+        ("bold", []) if modifier => style.weight = Some(StyleWeight::Bold),
+        ("bold", [Bool(b)]) if !modifier => {
+            style.weight = Some(if *b {
+                StyleWeight::Bold
+            } else {
+                StyleWeight::Regular
+            })
+        }
+        ("use", [Name(name)]) => {
+            return scope.get(name.as_str()).copied().ok_or_else(|| {
+                PropertyError("style.unknown_reference", format!("unknown style `{name}`"))
+            })
+        }
+        (key, _) => {
+            let expected = match key {
+                "padding" | "padding_x" | "padding_y" | "width" | "height" | "radius" | "size" => {
+                    "one number"
+                }
+                "bg" | "hover_bg" | "color" => "one hex color",
+                "border" => "a width and a hex color",
+                "bold" if modifier => "zero arguments",
+                "bold" => "one boolean",
+                "use" => "one style name",
+                _ => {
+                    return Err(PropertyError(
+                        "style.unknown_property",
+                        format!("unknown style property `{key}`"),
+                    ))
+                }
+            };
+            return Err(PropertyError(
+                "style.signature",
+                format!("style property `{key}` expects {expected}"),
+            ));
+        }
+    }
+    Ok(style)
+}
+
+fn write_length(style: &mut ResolvedStyle, name: &str, value: StyleLength) {
+    match name {
+        "padding" => {
+            style.padding_x = Some(value);
+            style.padding_y = Some(value);
+        }
+        "padding_x" => style.padding_x = Some(value),
+        "padding_y" => style.padding_y = Some(value),
+        "width" => style.width = Some(value),
+        "height" => style.height = Some(value),
+        "size" => style.size = Some(value),
+        _ => unreachable!("numeric style property"),
+    }
+}
+
+pub(crate) fn element_style(
+    node: &ElementNode,
+    kind: Option<BuiltinElement>,
+    scope: &StyleTable,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> ResolvedStyle {
+    let mut style = ResolvedStyle::default();
+    for (i, arg) in node.named_args.iter().enumerate() {
+        match arg.name.as_str() {
+            "padding" | "width" | "height" | "size" | "gap" => {
+                let px = Number::constant(&arg.value).and_then(|value| {
+                    value
+                        .map(|n| PixelRange::for_property(&arg.name).check(n.as_f64()))
+                        .transpose()
+                });
+                let value = match px {
+                    Ok(Some(px)) => StyleLength::Px(px),
+                    Ok(None) => StyleLength::Argument(i),
+                    Err(e) => {
+                        diagnostics.push(Diagnostic::coded(
+                            "style.value",
+                            format!("argument `{}`: {e}", arg.name),
+                            arg.span,
+                        ));
+                        continue;
+                    }
+                };
+                if arg.name != "gap" {
+                    write_length(&mut style, &arg.name, value);
+                }
+            }
+            "weight" => {
+                if let Expr::Ident(s) = &arg.value {
+                    style.weight = match s.as_str() {
+                        "regular" => Some(StyleWeight::Regular),
+                        "medium" => Some(StyleWeight::Medium),
+                        "bold" => Some(StyleWeight::Bold),
+                        _ => None,
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    for entry in &node.modifiers {
+        match property(entry, scope, true) {
+            Ok(patch) => {
+                if kind.is_some()
+                    && kind != Some(BuiltinElement::Button)
+                    && patch.hover_bg.is_some()
+                {
+                    diagnostics.push(Diagnostic::coded(
+                        "style.target",
+                        "hover_bg requires a Button",
+                        entry.span,
+                    ));
+                }
+                if matches!(kind, Some(BuiltinElement::Column | BuiltinElement::Row))
+                    && (patch.size.is_some() || patch.weight.is_some() || patch.color.is_some())
+                {
+                    diagnostics.push(Diagnostic::coded(
+                        "style.target",
+                        "text styling requires Text or Button",
+                        entry.span,
+                    ));
+                }
+                style.overlay(patch);
+            }
+            Err(error) => diagnostics.push(error.diagnostic(entry.span)),
+        }
+    }
+    style
+}

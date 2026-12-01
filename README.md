@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **Status: Experimental Prototype (M0–M1)** — Currently a working desktop GPU counter prototype backed by a `.wf` parser/semantic checker, Arena-indexed Signals runtime, `taffy` Flexbox layout, and `wgpu`/`vello`/`parley` rendering.
+> **Experimental prototype · M0–M2a**. The desktop GPU counter is a two-file `.wf` program. The compiler resolves style inheritance and imports. Signals, Taffy and Vello update the native window.
 
 **Weft** is an open-source (**MIT OR Apache-2.0**) effort to build a **GPU-first declarative UI framework** and dedicated **`.wf` UI language** in **Rust**, targeting desktop productivity tools, data-intensive software, and cross-platform apps.
 
@@ -22,40 +22,28 @@ cargo run --locked -p weft-cli -- run examples/counter/app.wf
 # Run syntax + semantic diagnostics (types, cycles, undefined names, derived mutation)
 cargo run --locked -p weft-cli -- check examples/counter/app.wf
 
-# Inspect parsed AST or lowered reactive dependency IR
+# Inspect the entry AST or the resolved style and dependency IR
 cargo run --locked -p weft-cli -- ast examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
 
-Current implemented `.wf` example (`examples/counter/app.wf`):
+The counter's view and click actions live in [app.wf](examples/counter/app.wf). Its colors, borders and spacing live in [styles.wf](examples/counter/styles.wf). `check`, `ir` and `run` validate the entry and its dependencies. `ast` shows the syntax tree of the named file.
 
-```weft
-component Counter {
-    prop title: string = "Weft Native GPU Counter"
-    state count: int = 0
-    state step: int = 1
-    derived doubled: int = count * 2
+**Current scope**
 
-    view {
-        Column(gap: 16, padding: 32, align: center) {
-            Text(title, size: 24, weight: bold)
-            Text("Count: {count}", size: 36, weight: bold)
-            Text("Doubled: {doubled}  |  Step: {step}", size: 15)
+- The four elements are `Column`, `Row`, `Text` and `Button`. Each redraw reads resolved styles and reactive values and rebuilds the layout tree and display list.
+- The M0–M1 baseline (`8924eee`) passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Interactive GPU validation runs locally on Windows x64.
+- M2b targets hot reload. M3 covers themes, component composition, input and scrolling. See the [roadmap](ROADMAP.md).
 
-            Row(gap: 12) {
-                Button("-1", on_click: { count = count - step })
-                Button("+1", on_click: { count = count + step })
-                Button("Reset", on_click: { count = 0 })
-            }
-        }
-    }
-}
+## Headless debugging
+
+```bash
+cargo run --locked -p weft-cli -- check examples/counter/app.wf --format json
+cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf
+cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf --node 'view[0].3.2' --explain hover_bg
 ```
 
-**Current Limitations**:
-- Only `Column`, `Row`, `Text`, and `Button` elements are implemented today.
-- `weft run` validates via `weft-compiler` and interprets the AST directly; each redraw rebuilds the `TaffyTree` and `DisplayList`.
-- Style blocks (`style`/`.use()`), `#hex` colors, cross-file `import`, `weft dev` hot reload, `TextInput`, `ScrollView`, AOT codegen, and mobile backends are planned in [ROADMAP.md](ROADMAP.md), not yet implemented.
+The first command produces one JSON report. Each diagnostic identifies its file and UTF-8 byte range. The second lists the paths, tags and evaluated labels of the initial frame. The third inspects the Reset button. Its normal fill is `#991b1bff` and its hover fill is `#475569ff`, inherited from `btn` in `styles.wf`. The snapshot includes its layout, content and hit rectangles in logical pixels. Pass `--viewport 480x320` to inspect a different size. See the [machine output contract](docs/architecture.md#machine-readable-debug-output).
 
 ---
 
@@ -77,7 +65,9 @@ Now that Rust has modular graphics and text primitives (`wgpu`, `vello`, `taffy`
 
 ---
 
-## Target `.wf` Syntax Preview *(Planned for M2a)*
+## Counter styles and modules
+
+Named arguments supply the starting values. Each `use:`, `.use(...)` and modifier applies at its written position. The last write to each property wins. Reset inherits the standard button's font size, radius and hover color, then overrides its background. See [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md) for property signatures, bounds and import rules.
 
 ```weft
 // styles.wf
@@ -91,6 +81,9 @@ pub style card {
 pub style btn {
     radius: 10
     padding: 12
+    width: 88
+    size: 15
+    color: #f8fafc
     bg: #334155
     hover_bg: #475569
 }
@@ -116,6 +109,8 @@ component Counter {
         Column(gap: 16, align: center).use(card) {
             Text(title).size(24).bold().color(#f8fafc)
             Text("Count: {count}").size(36).bold().color(#38bdf8)
+            Text("Doubled: {doubled}  |  Step: {step}").size(15).color(#94a3b8)
+
             Row(gap: 12) {
                 Button("-1", on_click: { count = count - step }).use(btn)
                 Button("+1", on_click: { count = count + step }).use(btn_primary)
@@ -134,17 +129,17 @@ component Counter {
 weft/
 ├── crates/
 │   ├── weft-syntax/     # `.wf` lexer, error-resilient parser, AST
-│   ├── weft-compiler/   # Semantic validation, element registry, dependency IR
+│   ├── weft-compiler/   # Semantic validation, module loading, style and dependency IR
 │   ├── weft-runtime/    # Arena-based fine-grained reactive Signals runtime
 │   ├── weft-layout/     # Flexbox layout wrapper built on `taffy`
 │   ├── weft-render/     # `DisplayList` IR + `gpu` feature (`wgpu`/`vello`/`parley`)
 │   ├── weft-lsp/        # Language server analysis host (transport planned in M10)
 │   └── weft-cli/        # `weft` CLI (`run`, `check`, `ast`, `ir`)
 ├── examples/
-│   └── counter/app.wf   # Working native GPU counter prototype
+│   └── counter/         # Native GPU counter (app.wf and styles.wf)
 ├── docs/
 │   ├── architecture.md / architecture.zh-CN.md
-│   └── rfcs/ (0000-template.md, 0001-reactive-scheduling.md)
+│   └── rfcs/ (0000-template.md, 0001-reactive-scheduling.md, 0002-wf-style-and-modules.md)
 ├── AGENTS.md            # Shared engineering guidelines for AI/human contributors
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md

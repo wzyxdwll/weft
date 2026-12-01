@@ -1,4 +1,4 @@
-use crate::{Diagnostic, Span};
+use crate::{Diagnostic, Rgba8, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -9,9 +9,12 @@ pub enum TokenKind {
     View,
     Ident(String),
     StringLit(String),
+    InvalidImportPath,
     IntLit(i64),
     FloatLit(f64),
     BoolLit(bool),
+    ColorLit(Rgba8),
+    Dot,
     LBrace,
     RBrace,
     LParen,
@@ -49,6 +52,7 @@ impl<'a> Lexer<'a> {
 
     pub fn tokenize(mut self) -> (Vec<Token>, Vec<Diagnostic>) {
         let mut tokens = Vec::new();
+        let mut broken_path: Option<(usize, usize)> = None;
         loop {
             self.skip_whitespace_and_comments();
             let start = self.pos;
@@ -61,6 +65,11 @@ impl<'a> Lexer<'a> {
             };
 
             let kind = match ch {
+                '#' => self.lex_color(),
+                '.' => {
+                    self.bump();
+                    TokenKind::Dot
+                }
                 '{' => {
                     self.bump();
                     TokenKind::LBrace
@@ -105,12 +114,32 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::Slash
                 }
-                '"' => self.lex_string(),
+                '"' => {
+                    // Import paths have literal separators, even before the closing quote.
+                    let path = matches!(tokens.last().map(|t| &t.kind), Some(TokenKind::Ident(s)) if s == "import");
+                    if path {
+                        let kind = self.lex_import_path();
+                        broken_path = (kind == TokenKind::InvalidImportPath
+                            && matches!(self.peek_char(), Some('\r' | '\n')))
+                        .then_some((tokens.len(), self.diagnostics.len()));
+                        kind
+                    } else if let Some((index, diagnostic_count)) = broken_path.take() {
+                        // Fold a continuation and its misplaced closing quote into the bad token.
+                        self.bump();
+                        tokens.truncate(index + 1);
+                        tokens[index].span.end = self.pos;
+                        self.diagnostics.truncate(diagnostic_count);
+                        continue;
+                    } else {
+                        self.lex_string()
+                    }
+                }
                 c if c.is_ascii_digit() => self.lex_number(),
                 c if is_ident_start(c) => self.lex_ident_or_keyword(),
                 other => {
                     self.bump();
-                    self.diagnostics.push(Diagnostic::new(
+                    self.diagnostics.push(Diagnostic::coded(
+                        "syntax.character",
                         format!("unexpected character '{other}'"),
                         Span::new(start, self.pos),
                     ));
@@ -118,6 +147,16 @@ impl<'a> Lexer<'a> {
                 }
             };
 
+            // A new style or component declaration ends any recovery from the preceding import.
+            if broken_path.is_some() && kind == TokenKind::LBrace {
+                if let [.., declaration, name] = tokens.as_slice() {
+                    let starts_declaration = declaration.kind == TokenKind::Component
+                        || matches!(&declaration.kind, TokenKind::Ident(word) if word == "style");
+                    if starts_declaration && matches!(name.kind, TokenKind::Ident(_)) {
+                        broken_path = None;
+                    }
+                }
+            }
             tokens.push(Token {
                 kind,
                 span: Span::new(start, self.pos),
@@ -157,6 +196,26 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    fn lex_import_path(&mut self) -> TokenKind {
+        let start = self.pos;
+        self.bump(); // opening '"'
+        let contents = self.pos;
+        let rest = &self.src[contents..];
+        self.pos += rest.find(['"', '\r', '\n']).unwrap_or(rest.len());
+        let end = self.pos;
+        if self.peek_char() == Some('"') {
+            self.bump();
+            TokenKind::StringLit(self.src[contents..end].into())
+        } else {
+            self.diagnostics.push(Diagnostic::coded(
+                "syntax.import_path",
+                "unterminated import path",
+                Span::new(start, end),
+            ));
+            TokenKind::InvalidImportPath
+        }
+    }
+
     fn lex_string(&mut self) -> TokenKind {
         let start = self.pos;
         self.bump(); // opening '"'
@@ -178,7 +237,8 @@ impl<'a> Lexer<'a> {
                 other => value.push(other),
             }
         }
-        self.diagnostics.push(Diagnostic::new(
+        self.diagnostics.push(Diagnostic::coded(
+            "syntax.string",
             "unterminated string literal",
             Span::new(start, self.pos),
         ));
@@ -204,7 +264,8 @@ impl<'a> Lexer<'a> {
             match text.parse::<f64>() {
                 Ok(v) if v.is_finite() => TokenKind::FloatLit(v),
                 _ => {
-                    self.diagnostics.push(Diagnostic::new(
+                    self.diagnostics.push(Diagnostic::coded(
+                        "syntax.number",
                         format!("invalid or out-of-range float literal `{text}`"),
                         span,
                     ));
@@ -215,7 +276,8 @@ impl<'a> Lexer<'a> {
             match text.parse::<i64>() {
                 Ok(v) => TokenKind::IntLit(v),
                 Err(_) => {
-                    self.diagnostics.push(Diagnostic::new(
+                    self.diagnostics.push(Diagnostic::coded(
+                        "syntax.number",
                         format!("integer literal `{text}` is out of range for i64"),
                         span,
                     ));
@@ -223,6 +285,45 @@ impl<'a> Lexer<'a> {
                 }
             }
         }
+    }
+
+    fn lex_color(&mut self) -> TokenKind {
+        let start = self.pos;
+        self.bump();
+        while self
+            .peek_char()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+        {
+            self.bump();
+        }
+        let digits = &self.src.as_bytes()[start + 1..self.pos];
+        let mut rgba = [255; 4];
+        let error = if !digits.iter().all(u8::is_ascii_hexdigit) {
+            Some("invalid hexadecimal digit in color literal")
+        } else if !matches!(digits.len(), 3 | 6 | 8) {
+            Some("color literal expects 3, 6 or 8 hexadecimal digits")
+        } else {
+            let nibble = |b: u8| {
+                if b.is_ascii_digit() {
+                    b - b'0'
+                } else {
+                    b.to_ascii_lowercase() - b'a' + 10
+                }
+            };
+            let width = if digits.len() == 3 { 1 } else { 2 };
+            for (channel, chunk) in rgba.iter_mut().zip(digits.chunks_exact(width)) {
+                *channel = nibble(chunk[0]) * 16 + nibble(chunk[width - 1]);
+            }
+            None
+        };
+        if let Some(message) = error {
+            self.diagnostics.push(Diagnostic::coded(
+                "syntax.color",
+                message,
+                Span::new(start, self.pos),
+            ));
+        }
+        TokenKind::ColorLit(Rgba8(rgba))
     }
 
     fn lex_ident_or_keyword(&mut self) -> TokenKind {

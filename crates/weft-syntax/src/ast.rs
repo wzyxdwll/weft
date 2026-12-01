@@ -1,8 +1,45 @@
 use crate::Span;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Document {
     pub components: Vec<ComponentDecl>,
+    pub styles: Vec<StyleDecl>,
+    pub imports: Vec<ImportDecl>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportDecl {
+    pub path: String,
+    pub names: Vec<(String, Span)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleDecl {
+    pub name: String,
+    pub public: bool,
+    pub entries: Vec<StyleEntry>,
+    pub span: Span,
+}
+
+/// One ordered property write, shared by style blocks and element modifiers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleEntry {
+    pub name: String,
+    pub args: Vec<StyleValue>,
+    pub span: Span,
+}
+
+/// Straight sRGB bytes in red, green, blue, alpha order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rgba8(pub [u8; 4]);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StyleValue {
+    Number(f64),
+    Color(Rgba8),
+    Name(String),
+    Bool(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +79,7 @@ pub struct ElementNode {
     pub tag: String,
     pub positional_args: Vec<Expr>,
     pub named_args: Vec<NamedArg>,
+    pub modifiers: Vec<StyleEntry>,
     pub children: Vec<ElementNode>,
     pub span: Span,
 }

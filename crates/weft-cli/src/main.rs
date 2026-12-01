@@ -1,13 +1,19 @@
 mod app;
+mod args;
+mod json;
+
+use args::Command;
 
 use std::env;
 use std::ffi::OsString;
+#[cfg(test)]
 use std::fs;
 use std::io::{self, Write};
+#[cfg(test)]
 use std::path::Path;
 use std::process::ExitCode;
 
-use weft_compiler::analyze_source;
+use weft_compiler::{analyze_entry, analyze_entry_with_style_source, FileResolver};
 use weft_syntax::parse;
 
 fn main() -> ExitCode {
@@ -15,24 +21,6 @@ fn main() -> ExitCode {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     run_cli(&args, &mut stdout, &mut stderr)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Command {
-    Ast,
-    Check,
-    Ir,
-    Run,
-}
-
-fn parse_command(raw: &OsString) -> Option<Command> {
-    match raw.to_str()? {
-        "ast" => Some(Command::Ast),
-        "check" => Some(Command::Check),
-        "ir" => Some(Command::Ir),
-        "run" => Some(Command::Run),
-        _ => None,
-    }
 }
 
 /// Escape embedded CR/LF line breaks so runtime CLI error diagnostics stay strictly single-line
@@ -71,123 +59,119 @@ fn run_cli_with_runner<F>(
 where
     F: FnOnce(weft_syntax::ComponentDecl, &weft_compiler::CompiledComponent) -> Result<(), String>,
 {
-    if args.len() != 3 {
-        if args.len() > 3 {
-            let _ = write_line_safe(
-                stderr,
-                "error: too many arguments (expected `<command> <file.wf>`)",
-            );
-        }
-        print_usage(stderr);
-        return ExitCode::FAILURE;
-    }
-
-    let Some(command) = parse_command(&args[1]) else {
-        let _ = write_line_safe(
-            stderr,
-            &format!("error: unknown command `{}`", args[1].to_string_lossy()),
-        );
-        print_usage(stderr);
-        return ExitCode::FAILURE;
-    };
-
-    let path = Path::new(&args[2]);
-    let src = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) => {
-            let _ = write_line_safe(
-                stderr,
-                &format!("error: failed to read `{}`: {err}", path.display()),
-            );
+    let invocation = match args::parse(args) {
+        Ok(options) => options,
+        Err(message) => {
+            let _ = write_line_safe(stderr, &format!("error: {message}"));
+            print_usage(stderr);
             return ExitCode::FAILURE;
         }
     };
-
-    match command {
-        Command::Ast => {
-            let parsed = parse(&src);
-            if let Err(err) = write_line_safe(stdout, &format!("{:#?}", parsed.document)) {
-                let _ = write_line_safe(stderr, &format!("error: failed to write output: {err}"));
-                return ExitCode::FAILURE;
-            }
-            if !parsed.diagnostics.is_empty() {
-                let _ = write_line_safe(stderr, "\nDiagnostics:");
-                for diag in &parsed.diagnostics {
-                    let _ = write_line_safe(
-                        stderr,
-                        &format!(
-                            "  [{}..{}] {}",
-                            diag.span.start, diag.span.end, diag.message
-                        ),
-                    );
-                }
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
+    let command = invocation.command;
+    let path = invocation.path;
+    let read_error = |stdout: &mut _, stderr: &mut _, err: io::Error| {
+        if invocation.json {
+            return json_status(
+                json::error(stdout, "io.entry", path, &err.to_string()),
+                stderr,
+                false,
+            );
         }
+        let _ = write_line_safe(
+            stderr,
+            &format!("error: failed to read `{}`: {err}", path.display()),
+        );
+        ExitCode::FAILURE
+    };
+    let files = match FileResolver::new(path) {
+        Ok(files) => files,
+        Err(err) => return read_error(stdout, stderr, err),
+    };
+    if command == Command::Ast {
+        let src = match files.read_entry() {
+            Ok(src) => src,
+            Err(err) => return read_error(stdout, stderr, err),
+        };
+        let parsed = parse(&src);
+        if let Err(err) = write_line_safe(stdout, &format!("{:#?}", parsed.document)) {
+            let _ = write_line_safe(stderr, &format!("error: failed to write output: {err}"));
+            return ExitCode::FAILURE;
+        }
+        return report_diagnostics(&parsed.diagnostics, stderr);
+    }
+
+    let result = match (&invocation.snapshot.node, invocation.snapshot.property) {
+        (Some(node), Some(property)) => {
+            analyze_entry_with_style_source(&files, files.entry(), 0, &node.indices, property)
+        }
+        _ => analyze_entry(&files, files.entry()).map(|analysis| (analysis, None)),
+    };
+    let (analysis, source) = match result {
+        Ok(result) => result,
+        Err(err) => return read_error(stdout, stderr, err),
+    };
+    if invocation.json && (command == Command::Check || !analysis.diagnostics.is_empty()) {
+        let result = json::diagnostics(stdout, &analysis.diagnostics, files.entry());
+        return json_status(result, stderr, analysis.diagnostics.is_empty());
+    }
+    if command == Command::Ir {
+        let ir = format!(
+            "components {:#?}\nstyles {:#?}",
+            analysis.module.components, analysis.module.visible_styles
+        );
+        if let Err(err) = write_line_safe(stdout, &ir) {
+            let _ = write_line_safe(stderr, &format!("error: failed to write output: {err}"));
+            return ExitCode::FAILURE;
+        }
+    }
+    if !analysis.diagnostics.is_empty() {
+        return report_diagnostics(&analysis.diagnostics, stderr);
+    }
+    match command {
+        Command::Ast | Command::Ir => ExitCode::SUCCESS,
         Command::Check => {
-            let analysis = analyze_source(&src);
-            if analysis.diagnostics.is_empty() {
-                if let Err(err) = write_line_safe(
-                    stdout,
-                    &format!(
-                        "ok: `{}` passed syntax and semantic checks.",
-                        path.display()
-                    ),
-                ) {
+            match write_line_safe(
+                stdout,
+                &format!(
+                    "ok: `{}` passed syntax and semantic checks.",
+                    path.display()
+                ),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
                     let _ =
                         write_line_safe(stderr, &format!("error: failed to write output: {err}"));
-                    return ExitCode::FAILURE;
+                    ExitCode::FAILURE
                 }
-                ExitCode::SUCCESS
-            } else {
-                for diag in &analysis.diagnostics {
-                    let _ = write_line_safe(
-                        stderr,
-                        &format!(
-                            "error [{}..{}]: {}",
-                            diag.span.start, diag.span.end, diag.message
-                        ),
-                    );
-                }
-                ExitCode::FAILURE
             }
         }
-        Command::Ir => {
-            let analysis = analyze_source(&src);
-            if let Err(err) = write_line_safe(stdout, &format!("{:#?}", analysis.module.components))
-            {
-                let _ = write_line_safe(stderr, &format!("error: failed to write output: {err}"));
-                return ExitCode::FAILURE;
+        Command::Snapshot => {
+            let result = match (
+                analysis.document.components.into_iter().next(),
+                analysis.module.components.first(),
+            ) {
+                (Some(component), Some(compiled)) => app::snapshot::capture(
+                    component,
+                    compiled,
+                    files.entry(),
+                    &invocation.snapshot,
+                    source.as_ref(),
+                ),
+                _ => Err(app::snapshot::Failure(
+                    "snapshot.component",
+                    "no component in entry module".into(),
+                )),
+            };
+            match result {
+                Ok(report) => json_status(write_line_safe(stdout, &report), stderr, true),
+                Err(app::snapshot::Failure(code, message)) => json_status(
+                    json::error(stdout, code, files.entry(), &message),
+                    stderr,
+                    false,
+                ),
             }
-            if !analysis.diagnostics.is_empty() {
-                for diag in &analysis.diagnostics {
-                    let _ = write_line_safe(
-                        stderr,
-                        &format!(
-                            "error [{}..{}]: {}",
-                            diag.span.start, diag.span.end, diag.message
-                        ),
-                    );
-                }
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
         }
         Command::Run => {
-            let analysis = analyze_source(&src);
-            if !analysis.diagnostics.is_empty() {
-                for diag in &analysis.diagnostics {
-                    let _ = write_line_safe(
-                        stderr,
-                        &format!(
-                            "error [{}..{}]: {}",
-                            diag.span.start, diag.span.end, diag.message
-                        ),
-                    );
-                }
-                return ExitCode::FAILURE;
-            }
             let Some(component) = analysis.document.components.into_iter().next() else {
                 let _ = write_line_safe(
                     stderr,
@@ -215,6 +199,47 @@ where
     }
 }
 
+fn json_status(output: io::Result<()>, stderr: &mut impl Write, success: bool) -> ExitCode {
+    if let Err(error) = output {
+        if error.kind() != io::ErrorKind::BrokenPipe {
+            let _ = write_line_safe(stderr, &format!("error: failed to write output: {error}"));
+            return ExitCode::FAILURE;
+        }
+    }
+    if success {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn report_diagnostics(
+    diagnostics: &[weft_syntax::Diagnostic],
+    stderr: &mut impl Write,
+) -> ExitCode {
+    let mut previous = None;
+    for diag in diagnostics {
+        if diag.file.as_deref() != previous {
+            previous = diag.file.as_deref();
+            if let Some(file) = previous {
+                let _ = write_line_safe(stderr, &file.display().to_string());
+            }
+        }
+        let _ = write_line_safe(
+            stderr,
+            &format!(
+                "error [{}..{}]: {}",
+                diag.span.start, diag.span.end, diag.message
+            ),
+        );
+    }
+    if diagnostics.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn print_usage(stderr: &mut impl Write) {
     let _ = write_line_safe(stderr, "Weft CLI (`.wf` UI language & GPU engine)");
     let _ = write_line_safe(stderr, "");
@@ -226,11 +251,15 @@ fn print_usage(stderr: &mut impl Write) {
     let _ = write_line_safe(stderr, "  weft ast <file.wf>     Parse and print the AST");
     let _ = write_line_safe(
         stderr,
-        "  weft check <file.wf>   Run syntax + semantic diagnostics",
+        "  weft check <file.wf> [--format text|json]   Run syntax + semantic diagnostics",
     );
     let _ = write_line_safe(
         stderr,
-        "  weft ir <file.wf>      Inspect lowered reactive dependency graph",
+        "  weft ir <file.wf>      Inspect reactive dependencies and flattened styles",
+    );
+    let _ = write_line_safe(
+        stderr,
+        "  weft snapshot <file.wf> [--viewport WIDTHxHEIGHT] [--node PATH [--explain PROPERTY]]",
     );
 }
 
@@ -333,6 +362,232 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn json_check_preserves_exit_codes_and_reports_real_modules() {
+        let dir = UniqueTempDir::new_in(&env::temp_dir());
+        let entry = dir.path.join("app.wf");
+        let lib = dir.path.join("styles.wf");
+        let args = [
+            "weft".into(),
+            "check".into(),
+            "--format".into(),
+            "json".into(),
+            entry.as_os_str().into(),
+        ];
+        let invoke = || {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_cli(&args, &mut out, &mut err);
+            assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+            (code, String::from_utf8(out).unwrap())
+        };
+        let (code, report) = invoke();
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(report.contains(r#""code":"io.entry""#) && report.contains(r#""span":null"#));
+        fs::write(&entry, r#"import "styles.wf" { card }"#).unwrap();
+        let bad = "// 注释\npub style card { bg: false }";
+        fs::write(&lib, bad).unwrap();
+        let (code, report) = invoke();
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(report.contains(r#""files":["styles.wf"]"#), "{report}");
+        assert!(report.contains(r#""code":"style.signature","severity":"error","file":0"#));
+        let start = bad.find("bg: false").unwrap();
+        assert!(report.contains(&json::span_json(weft_syntax::Span::new(start, start + 9))));
+        fs::write(&lib, "pub style card { bg: #abc }").unwrap();
+        assert_eq!(
+            invoke(),
+            (
+                ExitCode::SUCCESS,
+                "{\"schema_version\":1,\"ok\":true,\"files\":[],\"diagnostics\":[]}\n".into()
+            )
+        );
+
+        let mut pipe = BrokenPipeWriter;
+        assert_eq!(
+            run_cli(&args, &mut pipe, &mut Vec::new()),
+            ExitCode::SUCCESS
+        );
+        fs::write(&lib, bad).unwrap();
+        assert_eq!(
+            run_cli(&args, &mut pipe, &mut Vec::new()),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn snapshot_errors_are_machine_readable_before_window_startup() {
+        let dir = UniqueTempDir::new_in(&env::temp_dir());
+        let entry = dir.path.join("app.wf");
+        let invoke = |src, options: &[&str], expected: &str| {
+            fs::write(&entry, src).unwrap();
+            let mut args = vec!["weft".into(), "snapshot".into(), entry.as_os_str().into()];
+            args.extend(options.iter().map(OsString::from));
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_cli_with_runner(&args, &mut out, &mut err, |_, _| {
+                panic!("snapshot started a window")
+            });
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(err.is_empty());
+            let report = String::from_utf8(out).unwrap();
+            assert!(
+                report.contains(&format!(r#""code":"{expected}""#)),
+                "{report}"
+            );
+        };
+        invoke("style local {}", &[], "snapshot.component");
+        invoke(
+            "component C { view { Row } }",
+            &["--node", "view[1]"],
+            "snapshot.node",
+        );
+        invoke(
+            "component C { view { Row.use(missing) } }",
+            &[],
+            "style.unknown_reference",
+        );
+        invoke(
+            "component C { state w = 0 view { Row(width: 1/w) } }",
+            &[],
+            "snapshot.frame",
+        );
+    }
+
+    #[test]
+    fn file_commands_share_styles_and_reject_invalid_imports_before_starting_a_window() {
+        let dir = UniqueTempDir::new_in(&env::temp_dir());
+        let entry = dir.path.join("app.wf");
+        let styles = dir.path.join("styles.wf");
+        fs::write(
+            &entry,
+            r#"import "./styles.wf" { card } component C { view { Column.use(card) } }"#,
+        )
+        .unwrap();
+        fs::write(&styles, "pub style card { bg: #abc }").unwrap();
+        let invoke = |cmd: &str, allow_run: bool| {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let status = run_cli_with_runner(
+                &["weft".into(), cmd.into(), entry.as_os_str().into()],
+                &mut out,
+                &mut err,
+                |_, c| {
+                    assert!(allow_run, "invalid imports must prevent native startup");
+                    assert_eq!(
+                        c.node_styles[0].bg,
+                        Some(weft_syntax::Rgba8([170, 187, 204, 255]))
+                    );
+                    Ok(())
+                },
+            );
+            (
+                status,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        for (cmd, needle) in [
+            ("ast", "ImportDecl"),
+            ("ir", "ResolvedStyle"),
+            ("check", "passed"),
+            ("snapshot", r#""path":"view[0]","tag":"Column""#),
+            ("run", ""),
+        ] {
+            let (status, out, err) = invoke(cmd, true);
+            assert_eq!(status, ExitCode::SUCCESS, "{err}");
+            assert!(out.contains(needle));
+            if cmd == "ir" {
+                assert!(out.lines().any(|line| line.starts_with("styles ")));
+            }
+        }
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = run_cli(
+            &[
+                "weft".into(),
+                "snapshot".into(),
+                entry.as_os_str().into(),
+                "--node".into(),
+                "view[0]".into(),
+                "--explain".into(),
+                "bg".into(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(
+            status,
+            ExitCode::SUCCESS,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let snapshot = String::from_utf8(out).unwrap();
+        assert!(snapshot.contains(r#""kind":"definition","definition":"card","file":"styles.wf""#));
+        assert!(snapshot.contains(r##""bg":"#aabbccff""##));
+        fs::write(
+            &styles,
+            "pub style card {} style unused { bg: false radius: -1 }",
+        )
+        .unwrap();
+        for cmd in ["check", "ir", "run"] {
+            let (status, _, err) = invoke(cmd, false);
+            assert_eq!(status, ExitCode::FAILURE);
+            assert_eq!(err.matches("styles.wf").count(), 1, "{err}");
+            assert!(
+                err.contains("expects one hex color") && err.contains("dimension"),
+                "{err}"
+            );
+        }
+        fs::write(&styles, [255, 254]).unwrap();
+        let (status, _, err) = invoke("check", false);
+        assert_eq!(status, ExitCode::FAILURE);
+        assert!(err.contains("cannot import") && err.contains("styles.wf"));
+
+        fs::write(&entry, "import \"a\tb.wf\" { card }").unwrap();
+        let (status, _, err) = invoke("check", false);
+        assert_eq!(status, ExitCode::FAILURE);
+        assert_eq!(err.lines().count(), 2, "{err}");
+        assert!(err.contains(r"a\tb.wf"), "{err}");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn filesystem_resolver_checks_link_targets_against_entry_root() {
+        let dir = UniqueTempDir::new_in(&env::temp_dir());
+        let root = dir.path.join("project");
+        let outside = dir.path.join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.wf"), "pub style secret {}").unwrap();
+        let entry = root.join("app.wf");
+        fs::write(&entry, r#"import "./alias/secret.wf" { secret }"#).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_dir(&outside, root.join("alias")) {
+            // An unprivileged Windows account can exercise the same canonical-root
+            // boundary with a directory junction. Pass paths as data to PowerShell.
+            assert_eq!(
+                e.raw_os_error(),
+                Some(1314),
+                "failed to create test symlink: {e}"
+            );
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'\nNew-Item -ItemType Junction -Path $env:WEFT_TEST_LINK -Target $env:WEFT_TEST_TARGET | Out-Null"])
+                .env("WEFT_TEST_LINK", root.join("alias"))
+                .env("WEFT_TEST_TARGET", &outside)
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "junction setup: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let out = weft_compiler::analyze_file(&entry).unwrap();
+        assert!(out
+            .diagnostics
+            .iter()
+            .any(|d| d.message.contains("escapes the entry directory")));
     }
 
     #[test]
