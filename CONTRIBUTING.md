@@ -34,13 +34,30 @@ Run these checks before opening a Pull Request:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo test -p weft-engine --locked
 cargo check -p weft-render --no-default-features --locked
 cargo run --locked -p weft-cli -- check examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
 
+If you change any `Cargo.toml` or `Cargo.lock`, also run the engine dependency gate (bash; on Windows use Git Bash). The gate fails if either dependency tree contains `winit`, `wgpu`, `vello`, `parley` or `pollster`:
+
+```bash
+(
+  set -o pipefail
+  normal=$(cargo tree -p weft-engine -e normal --locked --quiet --color never --prefix none) || exit $?
+  all_targets=$(cargo tree -p weft-engine -e normal,build,dev --target all --locked --quiet --color never --prefix none) || exit $?
+  printf '%s\n' "$normal" "$all_targets" |
+    awk '$1 ~ /^(winit|wgpu|vello|parley|pollster)$/ && !seen[$1,$2]++ {
+      print "forbidden weft-engine dependency: " $0
+      bad = 1
+    }
+    END { exit bad + 0 }'
+)
+```
+
 - **Lockfile policy**: `Cargo.lock` is tracked in Git for reproducible builds. Only modify `Cargo.lock` when intentionally changing dependencies.
-- **Regression tests**: Every bug fix in `weft-syntax`, `weft-compiler`, `weft-runtime`, `weft-layout`, or `weft-render` should include a unit test covering the failure case.
+- **Regression tests**: Every bug fix in `weft-syntax`, `weft-compiler`, `weft-runtime`, `weft-engine`, `weft-layout`, or `weft-render` should include a unit test covering the failure case.
 - **GPU smoke testing**: Changes to `weft-render` (`gpu` feature) or `winit` event handling should be tested interactively with `weft run examples/counter/app.wf` (note your OS and GPU backend in the PR description).
 
 ---

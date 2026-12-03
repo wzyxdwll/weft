@@ -1,0 +1,20 @@
+[package]
+name = "weft-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+weft-syntax.workspace = true
+weft-compiler.workspace = true
+weft-runtime.workspace = true
+weft-layout.workspace = true
+weft-render.workspace = true

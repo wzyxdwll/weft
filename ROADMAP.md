@@ -52,12 +52,31 @@ The same four CI jobs passed on the M2b implementation at `b35aeb7`. [M2b CI](ht
 
 The warm two-file counter target is under 100 ms from saving a style to submitting the updated frame. On Windows x64 with a GTX 1660 SUPER using Vulkan, 80 saves gave P50 19.51 ms and P95 40.02 ms. [Measurement conditions and samples](docs/rfcs/0003-hot-reload-state-identity.md#warm-save-to-submit-timing)
 
-### M3 — Language Expressiveness, Core Input/Scroll, Themes & Host Async Bridge
+### M2.5 — Foundation (refactor only)
+- [x] **Characterization Baseline**: Deterministic frame goldens (fake text measurer), evaluation/diagnostic parity table, action failure characterization, and CLI JSON contract
+- [x] **Source Locations**: Expression and template spans, lexical error recovery without derivative errors, and `path:line:col` CLI text diagnostics
+- [x] **Validated Executable IR**: Only an error-free module graph yields a runnable program. The LSP host keeps partial analysis, and `ast` prints the recovered syntax tree of one file.
+- [x] **Host on Validated IR**: `weft run`, `weft dev`, and `weft snapshot` execute the validated IR
+- [x] **Windowless `weft-engine` Crate**: Extract instantiation, evaluation, frame preparation, committed input, and reload migration into a windowless `weft-engine` crate
+- [x] **Language & Security Docs**: [Language reference](docs/language.md), [resource budgets and threat model](docs/threat-model.md)
+
+Non-goals: no `.wf` grammar or semantic changes, no visual changes, no scheduler changes.
+
+All six items are implemented and pass the local validation matrix on Windows x64. After the engine extraction, the native `run` and `dev` smoke tests passed on Windows x64 with AMD Radeon graphics on Vulkan. CI for M2.5 is pending; the milestone is marked complete when CI passes on the merged result.
+
+### M3a — Composition, Control Flow & Host Contract
+- [ ] **Host API & Type-System RFC**: Host contract and type-system extensions (`props`, callbacks, `list`, `record`, `option`)
+- [ ] **Instance Identity**: Stable per-instance identity across component trees and updates
+- [ ] **Reactive Runtime RFC**: Reactive scopes, slot reclamation, and opt-in equality cutoff
 - [ ] **Component Composition & Slots**: Child `component` invocation, `prop` passing, and default/named **`slot`** forwarding
 - [ ] **Context & Lifecycle**: Cross-tree `context` injection and `on_mount` / `on_unmount` cleanup hooks
-- [ ] **Control Flow & Expressions**: `if / else`, keyed `for item in list`, and comparison/logical operators
-- [ ] **Essential Input & Scroll Primitives**: Basic single-line `TextInput` (keyboard entry, caret, backspace) and basic `ScrollView` (clip + wheel scroll) so real interactive apps are buildable
-- [ ] **Theme Tokens**: Reactive `theme dark` / `theme light` tokens for live theme switching without rebuilding the component tree
+- [ ] **Control Flow & Expressions**: `if / else`, keyed `for item in list`, and comparison, logical, and unary operators
+
+### M3b — Interaction, Input, Scroll & Themes
+- [ ] **Flex Layout & Text Measurement**: Flex `grow`/`shrink`/`min`/`max` with width-aware text measurement
+- [ ] **Focus & Keyboard Activation**: Focus handling and keyboard activation for interactive controls
+- [ ] **Essential Input & Scroll Primitives**: Basic single-line `TextInput` (keyboard entry, caret, backspace, and IME preedit/commit; full IME stays in M5) and basic `ScrollView` (paint and hit-test clipping + wheel scroll) so real interactive apps are buildable
+- [ ] **Theme Tokens**: Reactive `theme dark` / `theme light` tokens for live theme switching without rebuilding the component tree, moving current visual defaults into the theme
 - [ ] **Host Async Data Bridge**: Thread-safe Host ↔ UI channels for streaming updates, async task states (`Loading / Ready / Error`), and cancellation
 - [ ] **Definition of Done**: A working light/dark-themed Todo desktop app (typing new items, scrolling long lists, toggling completion, async persistence)
 

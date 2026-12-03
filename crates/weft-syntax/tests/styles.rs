@@ -166,15 +166,22 @@ fn unterminated_import_paths_hand_back_following_declarations_and_strings() {
             assert!(out.document.styles[0].public);
             let last = &out.document.components[0];
             assert_eq!(last.name, "Last");
-            assert_eq!(
-                last.view[0].positional_args,
-                [weft_syntax::Expr::String("one\ntwo".into())]
-            );
+            assert_eq!(last.view[0].positional_args.len(), 1);
+            assert!(matches!(
+                &last.view[0].positional_args[0].kind,
+                weft_syntax::ExprKind::String(s) if s.as_str() == "one\ntwo"
+            ));
         }
     }
     let cleared_by_component = parse("import \"bad\ncomponent C { view { Text(\"a\nb\") } }");
     assert_eq!(
-        cleared_by_component.document.components[0].view[0].positional_args,
-        [weft_syntax::Expr::String("a\nb".into())]
+        cleared_by_component.document.components[0].view[0]
+            .positional_args
+            .len(),
+        1
     );
+    assert!(matches!(
+        &cleared_by_component.document.components[0].view[0].positional_args[0].kind,
+        weft_syntax::ExprKind::String(s) if s.as_str() == "a\nb"
+    ));
 }

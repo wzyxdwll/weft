@@ -33,7 +33,10 @@ fn polls_transitive_content_missing_inputs_and_the_current_graph_only() {
     let incoming = dir.path.join("atomic-save.tmp");
     fs::write(&incoming, THEME.replace("token.wf", "added.wf")).unwrap();
     fs::rename(incoming, &theme).unwrap();
-    assert!(matches!(watch.poll(), Some(Err(DevError::Diagnostics(_)))));
+    assert!(matches!(
+        watch.poll(),
+        Some(Err(DevError::Diagnostics { .. }))
+    ));
     assert!(watch.poll().is_none());
     fs::write(dir.path.join("added.wf"), TOKEN).unwrap();
     assert!(watch.poll().unwrap().is_ok());
@@ -131,7 +134,7 @@ fn rapid_saves_replace_a_full_mailbox_and_wake_once_until_drained() {
     assert!(watch.poll_and_wake(&slot, &wake));
     assert_eq!(wakes.get(), 1);
     let error = slot.lock().unwrap().take().unwrap().unwrap_err();
-    let DevError::Diagnostics(diagnostics) = error else {
+    let DevError::Diagnostics { diagnostics, .. } = error else {
         panic!("expected the latest source diagnostic")
     };
     assert!(diagnostics
@@ -148,7 +151,7 @@ fn rapid_saves_replace_a_full_mailbox_and_wake_once_until_drained() {
     assert!(watch.poll_and_wake(&slot, &wake));
     assert_eq!(wakes.get(), 2);
     let latest = slot.lock().unwrap().take().unwrap().unwrap();
-    assert_eq!(latest.decl.name, "Latest");
+    assert_eq!(latest.component_name(), "Latest");
     assert!(watch.poll_and_wake(&slot, &wake));
     assert_eq!(wakes.get(), 2);
     assert!(slot.lock().unwrap().is_none());
@@ -174,14 +177,17 @@ fn follows_retargeted_canonical_entry_and_import_aliases_even_for_identical_byte
     let (mut imports, initial) = ProjectWatch::load(&root);
     initial.unwrap();
     let (mut entry, initial) = ProjectWatch::load(&link.join("app.wf"));
-    let original_entry = initial.unwrap().entry;
+    let original_entry = initial.unwrap().entry().to_path_buf();
     #[cfg(unix)]
     fs::remove_file(&link).unwrap();
     #[cfg(windows)]
     fs::remove_dir(&link).unwrap();
     link_dir(&second, &link);
     imports.poll().unwrap().unwrap();
-    assert_ne!(original_entry, entry.poll().unwrap().unwrap().entry);
+    assert_ne!(
+        original_entry.as_path(),
+        entry.poll().unwrap().unwrap().entry()
+    );
     assert!(imports.poll().is_none());
     assert!(entry.poll().is_none());
 }

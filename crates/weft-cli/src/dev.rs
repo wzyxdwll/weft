@@ -11,27 +11,32 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use weft_compiler::{analyze_entry, CompiledComponent, FileResolver, SourceResolver};
-use weft_syntax::{ComponentDecl, Diagnostic};
-
-#[derive(Debug)]
-pub(crate) struct Program {
-    pub(crate) entry: PathBuf,
-    pub(crate) decl: Arc<ComponentDecl>,
-    pub(crate) compiled: CompiledComponent,
-}
+use weft_compiler::{analyze_entry, FileResolver, SourceResolver};
+use weft_engine::{ReloadUpdate, Revision};
+use weft_syntax::Diagnostic;
 
 #[derive(Debug)]
 pub(crate) enum DevError {
-    Diagnostics(Vec<Diagnostic>),
+    Diagnostics {
+        typed_entry: PathBuf,
+        entry_id: PathBuf,
+        diagnostics: Vec<Diagnostic>,
+        sources: BTreeMap<Arc<Path>, Arc<str>>,
+    },
     Message(String),
 }
 
 impl DevError {
     pub(crate) fn report(self, out: &mut impl Write) {
         match self {
-            Self::Diagnostics(diagnostics) => {
-                let _ = crate::report_diagnostics(&diagnostics, out);
+            Self::Diagnostics {
+                typed_entry,
+                entry_id,
+                diagnostics,
+                sources,
+            } => {
+                let _ =
+                    crate::report_diagnostics(&diagnostics, &sources, &typed_entry, &entry_id, out);
             }
             Self::Message(message) => {
                 let _ = crate::write_line_safe(
@@ -43,7 +48,20 @@ impl DevError {
     }
 }
 
-pub(crate) type Revision = Result<Program, DevError>;
+pub(crate) type WatchResult = Result<Revision, DevError>;
+
+pub(crate) fn into_reload_update(
+    result: WatchResult,
+    diagnostics: &mut impl Write,
+) -> ReloadUpdate {
+    match result {
+        Ok(revision) => ReloadUpdate::Ready(revision),
+        Err(error) => {
+            error.report(diagnostics);
+            ReloadUpdate::Invalidated
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct IoFailure(io::ErrorKind, String);
@@ -194,11 +212,11 @@ pub(crate) struct ProjectWatch {
 }
 
 impl ProjectWatch {
-    pub(crate) fn load(path: &Path) -> (Self, Revision) {
+    pub(crate) fn load(path: &Path) -> (Self, WatchResult) {
         Self::analyze(path, FileResolver::new(path))
     }
 
-    fn analyze(path: &Path, files: io::Result<FileResolver>) -> (Self, Revision) {
+    fn analyze(path: &Path, files: io::Result<FileResolver>) -> (Self, WatchResult) {
         let identity = files
             .as_ref()
             .map(FileResolver::entry_path)
@@ -215,21 +233,21 @@ impl ProjectWatch {
                     .map_err(error)
                     .and_then(|result| {
                         if !result.diagnostics.is_empty() {
-                            return Err(DevError::Diagnostics(result.diagnostics));
+                            return Err(DevError::Diagnostics {
+                                typed_entry: path.to_owned(),
+                                entry_id: files.entry().to_owned(),
+                                diagnostics: result.diagnostics,
+                                sources: result.sources,
+                            });
                         }
-                        let first = result
-                            .document
-                            .components
-                            .into_iter()
-                            .zip(result.module.components)
-                            .next();
-                        let (decl, compiled) = first.ok_or_else(|| {
-                            DevError::Message(format!("no component found in `{}`", path.display()))
+                        let program = result.program.ok_or_else(|| {
+                            DevError::Message(format!(
+                                "validated program missing for `{}`",
+                                path.display()
+                            ))
                         })?;
-                        Ok(Program {
-                            entry: files.entry_path(),
-                            decl: Arc::new(decl),
-                            compiled,
+                        Revision::new(files.entry_path(), Arc::new(program)).ok_or_else(|| {
+                            DevError::Message(format!("no component found in `{}`", path.display()))
                         })
                     });
                 (resolver.inputs.into_inner(), revision)
@@ -246,7 +264,7 @@ impl ProjectWatch {
         )
     }
 
-    pub(crate) fn poll(&mut self) -> Option<Revision> {
+    pub(crate) fn poll(&mut self) -> Option<WatchResult> {
         let files = FileResolver::new(&self.path);
         let unchanged = match (&files, &self.identity) {
             (Ok(files), Ok(entry)) => &files.entry_path() == entry && self.inputs.unchanged(files),
@@ -263,7 +281,11 @@ impl ProjectWatch {
 
     /// Keep the latest observed revision. Only an empty mailbox needs a new wakeup.
     /// A failed wakeup means the event loop has closed.
-    fn poll_and_wake(&mut self, slot: &Mutex<Option<Revision>>, wake: &impl Fn() -> bool) -> bool {
+    fn poll_and_wake(
+        &mut self,
+        slot: &Mutex<Option<WatchResult>>,
+        wake: &impl Fn() -> bool,
+    ) -> bool {
         let Some(revision) = self.poll() else {
             return true;
         };
@@ -302,11 +324,11 @@ impl ProjectWatch {
 pub(crate) struct Watcher {
     stop: Option<mpsc::Sender<()>>,
     worker: Option<JoinHandle<()>>,
-    slot: Arc<Mutex<Option<Revision>>>,
+    slot: Arc<Mutex<Option<WatchResult>>>,
 }
 
 impl Watcher {
-    pub(crate) fn take(&self) -> Option<Revision> {
+    pub(crate) fn take(&self) -> Option<WatchResult> {
         self.slot.lock().expect("reload mailbox").take()
     }
 }

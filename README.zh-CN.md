@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-> **实验性原型 · M0–M2b**　桌面 GPU 计数器使用双文件 `.wf` 程序。编译器解析样式继承和模块导入，运行时用 Signals、Taffy 和 Vello 更新窗口。
+> **实验性原型 · M0–M2.5**　桌面 GPU 计数器使用双文件 `.wf` 程序。编译器校验模块图、解析样式继承与模块导入并产出可执行程序，无窗口引擎用 Signals 和 Taffy 求值并构帧，Vello 负责绘制原生窗口。
 
 **Weft** 是一个采用 **MIT OR Apache-2.0** 彻底开源的项目，使用 **Rust** 构建 **GPU 优先的声明式 UI 框架** 与专属 **`.wf` UI 语言**，长期面向桌面生产力工具、数据密集型软件与多端跨平台应用。
 
@@ -25,7 +25,7 @@ cargo run --locked -p weft-cli -- dev examples/counter/app.wf
 # 运行语法 + 语义诊断（类型检查、环依赖、未定义名称、禁止修改 derived）
 cargo run --locked -p weft-cli -- check examples/counter/app.wf
 
-# 查看入口 AST 或拍平的样式与依赖 IR
+# 查看入口 AST 或已校验的可执行 IR
 cargo run --locked -p weft-cli -- ast examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
@@ -36,7 +36,7 @@ cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 
 - 支持 `Column`、`Row`、`Text`、`Button`。每次重绘读取已拍平的样式和响应式值，重建 Taffy 布局树和显示列表。
 - M2a 与 M2b 的实现均已通过 Windows、Ubuntu、macOS 及 Rust 1.89 MSRV CI。原生 GPU 在 Windows x64 本地验证。[M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
-- 在 `weft dev` 中点击 +1，再修改 `styles.wf` 的卡片背景，窗口会带着当前计数重绘。保存无效样式时，终端会报告文件位置，按钮仍可操作。M3 规划主题、组件组合、输入和滚动。详见[路线图](ROADMAP.zh-CN.md)。
+- 在 `weft dev` 中点击 +1，再修改 `styles.wf` 的卡片背景，窗口会带着当前计数重绘。保存无效样式时，终端会报告文件位置，按钮仍可操作。M2.5 在不改变语言与视觉表现的前提下，将执行迁至经校验的可执行程序和无窗口 `weft-engine` crate；随后 M3 规划主题、组件组合、输入和滚动。详见[路线图](ROADMAP.zh-CN.md)。
 
 ## 无头调试
 
@@ -46,7 +46,7 @@ cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf
 cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf --node 'view[0].3.2' --explain hover_bg
 ```
 
-第一条命令输出一份 JSON 报告，每条诊断指向所属文件及其 UTF-8 字节区间。第二条列出初始帧中的节点路径、标签和求值后的文字。第三条查询 Reset 按钮。它的常态填充为 `#991b1bff`，悬停填充 `#475569ff` 来自 `styles.wf` 中的 `btn`。快照给出按钮的布局框、内容框和命中框，单位为逻辑像素。传入 `--viewport 480x320` 可检查其他尺寸。详见[机器可读调试输出](docs/architecture.zh-CN.md#机器可读调试输出)。
+第一条命令输出一份 JSON 报告，每条诊断指向所属文件及其 UTF-8 字节区间。第二条列出初始帧中的节点路径、标签和求值后的文字。第三条查询 Reset 按钮。它的常态填充为 `#991b1bff`，悬停填充 `#475569ff` 来自 `styles.wf` 中的 `btn`。快照给出按钮的布局框、内容框和命中框，单位为逻辑像素。传入 `--viewport 480x320` 可检查其他尺寸。详见[机器可读调试输出](docs/architecture.zh-CN.md#机器可读调试输出)。快照不打开窗口也不申请 GPU 设备，它使用与窗口相同的 Parley 文本引擎测量文字，而 `weft-render` 仅在启用 `gpu` feature 时构建该引擎，因此构建 `weft-cli` 仍会编译 GPU 依赖栈。
 
 ---
 
@@ -137,12 +137,16 @@ weft/
 │   ├── weft-layout/     # 基于 `taffy` 的 Flexbox 布局封装
 │   ├── weft-render/     # `DisplayList` IR + `gpu` feature（`wgpu`/`vello`/`parley`）
 │   ├── weft-lsp/        # 语言服务器分析宿主（stdio 协议层规划于 M10）
-│   └── weft-cli/        # `weft` 命令行工具（`run` / `check` / `ast` / `ir`）
+│   ├── weft-engine/     # 无窗口引擎：实例化、求值、构帧、输入提交与热重载
+│   └── weft-cli/        # `weft` 命令行工具与原生宿主（`run` / `dev` / `check` / `ast` / `ir` / `snapshot`）
 ├── examples/
 │   └── counter/         # 原生 GPU 计数器（app.wf 和 styles.wf）
 ├── docs/
 │   ├── architecture.md / architecture.zh-CN.md
-│   └── rfcs/ (0000-template.md, 0001-reactive-scheduling.md, 0002-wf-style-and-modules.md)
+│   ├── language.md / language.zh-CN.md
+│   ├── threat-model.md / threat-model.zh-CN.md
+│   ├── benchmarks/      # 热重载实测耗时样本
+│   └── rfcs/ (README.md, 0000-template.md, 0001-reactive-scheduling.md, 0002-wf-style-and-modules.md, 0003-hot-reload-state-identity.md)
 ├── AGENTS.md            # 人机共享工程规范
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md
@@ -155,6 +159,9 @@ weft/
 ## 相关文档
 
 - 架构说明（已实现 vs 目标）：[docs/architecture.zh-CN.md](docs/architecture.zh-CN.md)
+- 语言参考：[docs/language.zh-CN.md](docs/language.zh-CN.md)
+- 资源预算与威胁模型：[docs/threat-model.zh-CN.md](docs/threat-model.zh-CN.md)
+- RFC 索引：[docs/rfcs/README.md](docs/rfcs/README.md)
 - 演进路线（M0 ~ M13）：[ROADMAP.zh-CN.md](ROADMAP.zh-CN.md)
 - 贡献指南：[CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)
 - 安全策略：[SECURITY.md](SECURITY.md)

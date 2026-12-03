@@ -34,13 +34,30 @@ cargo run --locked -p weft-cli -- run examples/counter/app.wf
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo test -p weft-engine --locked
 cargo check -p weft-render --no-default-features --locked
 cargo run --locked -p weft-cli -- check examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
 
+如果修改了任何 `Cargo.toml` 或 `Cargo.lock`，还需运行引擎依赖门禁（需 bash；Windows 上请用 Git Bash）。只要任一依赖树包含 `winit`、`wgpu`、`vello`、`parley` 或 `pollster`，检查就会失败：
+
+```bash
+(
+  set -o pipefail
+  normal=$(cargo tree -p weft-engine -e normal --locked --quiet --color never --prefix none) || exit $?
+  all_targets=$(cargo tree -p weft-engine -e normal,build,dev --target all --locked --quiet --color never --prefix none) || exit $?
+  printf '%s\n' "$normal" "$all_targets" |
+    awk '$1 ~ /^(winit|wgpu|vello|parley|pollster)$/ && !seen[$1,$2]++ {
+      print "forbidden weft-engine dependency: " $0
+      bad = 1
+    }
+    END { exit bad + 0 }'
+)
+```
+
 - **锁文件策略**：根 `Cargo.lock` 纳入 Git 跟踪以保证可复现构建，仅在有意变更依赖时更新。
-- **回归测试**：修复 `weft-syntax`、`weft-compiler`、`weft-runtime`、`weft-layout` 或 `weft-render` 的缺陷时，请补充对应的单元测试。
+- **回归测试**：修复 `weft-syntax`、`weft-compiler`、`weft-runtime`、`weft-engine`、`weft-layout` 或 `weft-render` 的缺陷时，请补充对应的单元测试。
 - **GPU 冒烟测试**：涉及 `weft-render`（`gpu` feature）或 `winit` 事件循环的改动，请在桌面环境实测 `weft run examples/counter/app.wf` 并在 PR 中注明系统与 GPU 后端。
 
 ---

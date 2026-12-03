@@ -54,6 +54,24 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Test windowless weft-engine alone
+        run: cargo test -p weft-engine --locked
+
+      - name: Run the weft-engine dependency gate
+        shell: bash
+        run: |
+          (
+            set -o pipefail
+            normal=$(cargo tree -p weft-engine -e normal --locked --quiet --color never --prefix none) || exit $?
+            all_targets=$(cargo tree -p weft-engine -e normal,build,dev --target all --locked --quiet --color never --prefix none) || exit $?
+            printf '%s\n' "$normal" "$all_targets" |
+              awk '$1 ~ /^(winit|wgpu|vello|parley|pollster)$/ && !seen[$1,$2]++ {
+                print "forbidden weft-engine dependency: " $0
+                bad = 1
+              }
+              END { exit bad + 0 }'
+          )
+
       - name: Check headless weft-render (no GPU feature)
         run: cargo check -p weft-render --no-default-features --locked
 

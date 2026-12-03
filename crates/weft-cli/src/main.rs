@@ -5,17 +5,22 @@ mod json;
 
 use args::Command;
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::ffi::OsString;
 #[cfg(test)]
 use std::fs;
 use std::io::{self, Write};
-#[cfg(test)]
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use weft_compiler::{analyze_entry, analyze_entry_with_style_source, FileResolver};
-use weft_syntax::parse;
+use weft_compiler::program::ComponentId;
+use weft_compiler::{
+    analyze_entry, analyze_entry_with_style_source, ExecutableProgram, FileResolver,
+};
+use weft_syntax::{parse, Span};
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().collect();
@@ -58,7 +63,7 @@ fn run_cli_with_runner<F>(
     run_component: F,
 ) -> ExitCode
 where
-    F: FnOnce(weft_syntax::ComponentDecl, &weft_compiler::CompiledComponent) -> Result<(), String>,
+    F: FnOnce(Arc<ExecutableProgram>, ComponentId) -> Result<(), String>,
 {
     let invocation = match args::parse(args) {
         Ok(options) => options,
@@ -110,7 +115,9 @@ where
             let _ = write_line_safe(stderr, &format!("error: failed to write output: {err}"));
             return ExitCode::FAILURE;
         }
-        return report_diagnostics(&parsed.diagnostics, stderr);
+        let mut sources = BTreeMap::new();
+        sources.insert(Arc::from(files.entry()), Arc::from(src));
+        return report_diagnostics(&parsed.diagnostics, &sources, path, files.entry(), stderr);
     }
 
     let result = match (&invocation.snapshot.node, invocation.snapshot.property) {
@@ -127,22 +134,35 @@ where
         let result = json::diagnostics(stdout, &analysis.diagnostics, files.entry());
         return json_status(result, stderr, analysis.diagnostics.is_empty());
     }
-    if command == Command::Ir {
-        let ir = format!(
-            "components {:#?}\nstyles {:#?}",
-            analysis.module.components, analysis.module.visible_styles
-        );
-        if let Err(err) = write_line_safe(stdout, &ir) {
-            let _ = write_line_safe(stderr, &format!("error: failed to write output: {err}"));
-            return ExitCode::FAILURE;
-        }
-    }
     if !analysis.diagnostics.is_empty() {
-        return report_diagnostics(&analysis.diagnostics, stderr);
+        return report_diagnostics(
+            &analysis.diagnostics,
+            &analysis.sources,
+            path,
+            files.entry(),
+            stderr,
+        );
     }
     match command {
         Command::Dev => unreachable!("dev uses a tracked resolver at startup"),
-        Command::Ast | Command::Ir => ExitCode::SUCCESS,
+        Command::Ast => ExitCode::SUCCESS,
+        Command::Ir => {
+            let Some(program) = analysis.program.as_ref() else {
+                let _ = write_line_safe(
+                    stderr,
+                    &format!("error: validated program missing for `{}`", path.display()),
+                );
+                return ExitCode::FAILURE;
+            };
+            match write_line_safe(stdout, &program.to_string()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    let _ =
+                        write_line_safe(stderr, &format!("error: failed to write output: {err}"));
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Check => {
             match write_line_safe(
                 stdout,
@@ -160,20 +180,23 @@ where
             }
         }
         Command::Snapshot => {
-            let result = match (
-                analysis.document.components.into_iter().next(),
-                analysis.module.components.first(),
-            ) {
-                (Some(component), Some(compiled)) => app::snapshot::capture(
-                    component,
-                    compiled,
-                    files.entry(),
-                    &invocation.snapshot,
-                    source.as_ref(),
-                ),
-                _ => Err(app::snapshot::Failure(
-                    "snapshot.component",
-                    "no component in entry module".into(),
+            let result = match analysis.program {
+                Some(program) => match program.runnable_component() {
+                    Some(component) => app::snapshot::capture(
+                        Arc::new(program),
+                        component,
+                        files.entry(),
+                        &invocation.snapshot,
+                        source.as_ref(),
+                    ),
+                    None => Err(app::snapshot::Failure(
+                        "snapshot.component",
+                        "no component in entry module".into(),
+                    )),
+                },
+                None => Err(app::snapshot::Failure(
+                    "snapshot.frame",
+                    format!("validated program missing for `{}`", path.display()),
                 )),
             };
             match result {
@@ -186,24 +209,21 @@ where
             }
         }
         Command::Run => {
-            let Some(component) = analysis.document.components.into_iter().next() else {
+            let Some(program) = analysis.program else {
+                let _ = write_line_safe(
+                    stderr,
+                    &format!("error: validated program missing for `{}`", path.display()),
+                );
+                return ExitCode::FAILURE;
+            };
+            let Some(component) = program.runnable_component() else {
                 let _ = write_line_safe(
                     stderr,
                     &format!("error: no component found in `{}`", path.display()),
                 );
                 return ExitCode::FAILURE;
             };
-            let Some(compiled) = analysis.module.components.first() else {
-                let _ = write_line_safe(
-                    stderr,
-                    &format!(
-                        "error: compiled component metadata missing for `{}`",
-                        path.display()
-                    ),
-                );
-                return ExitCode::FAILURE;
-            };
-            if let Err(err) = run_component(component, compiled) {
+            if let Err(err) = run_component(Arc::new(program), component) {
                 let single_line = sanitize_single_line(&format!("runtime error: {err}"));
                 let _ = write_line_safe(stderr, &single_line);
                 return ExitCode::FAILURE;
@@ -227,25 +247,109 @@ fn json_status(output: io::Result<()>, stderr: &mut impl Write, success: bool) -
     }
 }
 
-fn report_diagnostics(
-    diagnostics: &[weft_syntax::Diagnostic],
-    stderr: &mut impl Write,
-) -> ExitCode {
-    let mut previous = None;
-    for diag in diagnostics {
-        if diag.file.as_deref() != previous {
-            previous = diag.file.as_deref();
-            if let Some(file) = previous {
-                let _ = write_line_safe(stderr, &file.display().to_string());
+struct LineIndex {
+    line_starts: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(src: &str) -> Self {
+        let mut line_starts = vec![0];
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\r' => {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    line_starts.push(i);
+                }
+                b'\n' => {
+                    i += 1;
+                    line_starts.push(i);
+                }
+                _ => i += 1,
             }
         }
-        let _ = write_line_safe(
-            stderr,
-            &format!(
-                "error [{}..{}]: {}",
-                diag.span.start, diag.span.end, diag.message
-            ),
+        Self { line_starts }
+    }
+
+    fn line_col(&self, src: &str, offset: usize) -> Option<(usize, usize)> {
+        if offset > src.len() {
+            return None;
+        }
+        let mut safe_offset = offset;
+        while safe_offset > 0 && !src.is_char_boundary(safe_offset) {
+            safe_offset -= 1;
+        }
+        let line_idx = self
+            .line_starts
+            .partition_point(|&start| start <= safe_offset)
+            .saturating_sub(1);
+        let line_start = self.line_starts[line_idx];
+        let col = src[line_start..safe_offset].chars().count() + 1;
+        Some((line_idx + 1, col))
+    }
+}
+
+/// Resolve a root-relative diagnostic module path to a user-openable path derived from
+/// the entry argument as typed (never exposing the canonical root).
+fn display_diagnostic_path<'a>(
+    typed_entry: &'a Path,
+    entry_id: &Path,
+    file: &Path,
+) -> Cow<'a, Path> {
+    if file == entry_id {
+        return Cow::Borrowed(typed_entry);
+    }
+    match typed_entry.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => Cow::Owned(parent.join(file)),
+        _ => Cow::Owned(file.to_path_buf()),
+    }
+}
+
+fn format_text_diagnostic(
+    path: &Path,
+    code: &str,
+    span: Option<Span>,
+    message: &str,
+    source: Option<(&str, &LineIndex)>,
+) -> String {
+    if let (Some(span), Some((src, index))) = (span, source) {
+        if let Some((line, col)) = index.line_col(src, span.start) {
+            return format!("{}:{line}:{col}: error[{code}]: {message}", path.display());
+        }
+    }
+    format!("{}: error[{code}]: {message}", path.display())
+}
+
+fn report_diagnostics(
+    diagnostics: &[weft_syntax::Diagnostic],
+    sources: &BTreeMap<Arc<Path>, Arc<str>>,
+    typed_entry: &Path,
+    entry_id: &Path,
+    stderr: &mut impl Write,
+) -> ExitCode {
+    let mut line_indices: HashMap<&Path, LineIndex> = HashMap::new();
+    for diag in diagnostics {
+        let file = diag.file.as_deref().unwrap_or(entry_id);
+        let source = sources.get(file).map(|src| {
+            let index = line_indices
+                .entry(file)
+                .or_insert_with(|| LineIndex::new(src));
+            (src.as_ref(), &*index)
+        });
+        let display_path = display_diagnostic_path(typed_entry, entry_id, file);
+        let line = format_text_diagnostic(
+            &display_path,
+            diag.code,
+            Some(diag.span),
+            &diag.message,
+            source,
         );
+        let _ = write_line_safe(stderr, &line);
     }
     if diagnostics.is_empty() {
         ExitCode::SUCCESS
@@ -489,10 +593,10 @@ mod tests {
                 &["weft".into(), cmd.into(), entry.as_os_str().into()],
                 &mut out,
                 &mut err,
-                |_, c| {
+                |program, comp_id| {
                     assert!(allow_run, "invalid imports must prevent native startup");
                     assert_eq!(
-                        c.node_styles[0].bg,
+                        program.component(comp_id).nodes()[0].style().bg(),
                         Some(weft_syntax::Rgba8([170, 187, 204, 255]))
                     );
                     Ok(())
@@ -506,17 +610,14 @@ mod tests {
         };
         for (cmd, needle) in [
             ("ast", "ImportDecl"),
-            ("ir", "ResolvedStyle"),
+            ("ir", "bg=#aabbccff"),
             ("check", "passed"),
             ("snapshot", r#""path":"view[0]","tag":"Column""#),
             ("run", ""),
         ] {
             let (status, out, err) = invoke(cmd, true);
             assert_eq!(status, ExitCode::SUCCESS, "{err}");
-            assert!(out.contains(needle));
-            if cmd == "ir" {
-                assert!(out.lines().any(|line| line.starts_with("styles ")));
-            }
+            assert!(out.contains(needle), "cmd={cmd} stdout: {out}");
         }
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let status = run_cli(
@@ -547,13 +648,23 @@ mod tests {
         )
         .unwrap();
         for cmd in ["check", "ir", "run", "dev"] {
-            let (status, _, err) = invoke(cmd, false);
+            let (status, out, err) = invoke(cmd, false);
             assert_eq!(status, ExitCode::FAILURE);
-            assert_eq!(err.matches("styles.wf").count(), 1, "{err}");
+            if cmd == "ir" {
+                assert!(
+                    out.is_empty(),
+                    "invalid graph must print zero bytes on stdout for `weft ir`, got: {out}"
+                );
+            }
+            assert_eq!(err.matches("styles.wf").count(), 2, "{err}");
             assert!(
-                err.contains("expects one hex color") && err.contains("dimension"),
+                err.contains(&format!(
+                    "{}:1:34: error[style.signature]:",
+                    styles.display()
+                )) && err.contains(&format!("{}:1:44: error[style.value]:", styles.display())),
                 "{err}"
             );
+            assert!(!err.contains(r"\\?\"), "{err}");
         }
         fs::write(&styles, [255, 254]).unwrap();
         let (status, _, err) = invoke("check", false);
@@ -563,7 +674,11 @@ mod tests {
         fs::write(&entry, "import \"a\tb.wf\" { card }").unwrap();
         let (status, _, err) = invoke("check", false);
         assert_eq!(status, ExitCode::FAILURE);
-        assert_eq!(err.lines().count(), 2, "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(
+            err.starts_with(&format!("{}:1:1: error[module.import]:", entry.display())),
+            "{err}"
+        );
         assert!(err.contains(r"a\tb.wf"), "{err}");
     }
 
@@ -770,10 +885,7 @@ mod tests {
 
     fn run_cli_subprocess_child<F>(runner: F) -> !
     where
-        F: FnOnce(
-            weft_syntax::ComponentDecl,
-            &weft_compiler::CompiledComponent,
-        ) -> Result<(), String>,
+        F: FnOnce(Arc<ExecutableProgram>, ComponentId) -> Result<(), String>,
     {
         let dir = UniqueTempDir::new_in(&env::temp_dir());
         let wf_path = dir.path.join("app.wf");
@@ -947,7 +1059,7 @@ mod tests {
         const CHILD: &str = "WEFT_TEST_EVENT_LOOP_TEARDOWN";
         if let Ok(mode) = env::var(CHILD) {
             run_cli_subprocess_child(|_, _| {
-                let mut exit = app::AppExit::default();
+                let mut exit = weft_engine::AppExit::default();
                 if mode == "both" {
                     let startup = app::run_guarded_startup_sequence(
                         || Ok(()),
@@ -1037,5 +1149,211 @@ mod tests {
             "runtime error: failed to initialize GPU renderer: primary GPU adapter init failure\n",
             "gpu_fail_window_drop_panic",
         );
+    }
+
+    #[test]
+    fn display_diagnostic_path_uses_typed_entry_and_parent_join() {
+        let entry_id = Path::new("app.wf");
+        let import_rel = Path::new("lib").join("styles.wf");
+
+        // Relative entry `proj/app.wf` prints as typed for entry, and parent.join(rel) for imports.
+        let rel_entry = Path::new("proj/app.wf");
+        assert_eq!(
+            display_diagnostic_path(rel_entry, entry_id, entry_id).as_ref(),
+            rel_entry
+        );
+        assert_eq!(
+            display_diagnostic_path(rel_entry, entry_id, &import_rel).as_ref(),
+            Path::new("proj").join(&import_rel)
+        );
+
+        // Bare entry file name has empty parent, so imports stay root-relative.
+        let bare_entry = Path::new("app.wf");
+        assert_eq!(
+            display_diagnostic_path(bare_entry, entry_id, entry_id).as_ref(),
+            bare_entry
+        );
+        assert_eq!(
+            display_diagnostic_path(bare_entry, entry_id, &import_rel).as_ref(),
+            import_rel
+        );
+
+        // Dot-prefixed relative entry preserves `./` prefix for entry and joins `.` for imports.
+        let dot_entry = Path::new(".").join("app.wf");
+        assert_eq!(
+            display_diagnostic_path(&dot_entry, entry_id, entry_id).as_ref(),
+            dot_entry
+        );
+        assert_eq!(
+            display_diagnostic_path(&dot_entry, entry_id, &import_rel).as_ref(),
+            Path::new(".").join(&import_rel)
+        );
+    }
+
+    #[test]
+    fn text_diagnostics_report_crlf_unicode_positions_and_json_keeps_v1_byte_spans() {
+        let dir = UniqueTempDir::new_in(&env::temp_dir());
+        let lib_dir = dir.path.join("lib");
+        fs::create_dir(&lib_dir).unwrap();
+        let entry = dir.path.join("app.wf");
+        let styles = lib_dir.join("styles.wf");
+
+        let app_src =
+            "import \"lib/styles.wf\" { card }\r\ncomponent App { view { Column.use(card) } }\r\n";
+        let styles_src = concat!(
+            "// 注释 line 1\r\n",
+            "pub style card { bg: #123 }\r\n",
+            "component Broken { view { Text(\"中文😀 {missing}\") } }\r\n",
+        );
+        fs::write(&entry, app_src).unwrap();
+        fs::write(&styles, styles_src).unwrap();
+
+        let missing_start = styles_src.find("missing").unwrap();
+        let missing_end = missing_start + "missing".len();
+        assert_eq!(&styles_src[missing_start..missing_end], "missing");
+
+        let expected_prefix = format!(
+            "{}:3:38: error[name.undefined]: ",
+            dir.path.join("lib").join("styles.wf").display()
+        );
+        for cmd in ["check", "ir", "run", "dev"] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let status = run_cli_with_runner(
+                &["weft".into(), cmd.into(), entry.as_os_str().into()],
+                &mut out,
+                &mut err,
+                |_, _| panic!("invalid project must not start runner"),
+            );
+            assert_eq!(status, ExitCode::FAILURE, "cmd={cmd}");
+            let err_text = String::from_utf8(err).unwrap();
+            assert_eq!(err_text.lines().count(), 1, "cmd={cmd}: {err_text}");
+            assert!(
+                err_text.starts_with(&expected_prefix),
+                "cmd={cmd}: expected prefix `{expected_prefix}`, got `{err_text}`"
+            );
+            assert!(!err_text.contains(r"\\?\"), "cmd={cmd}: {err_text}");
+        }
+
+        // JSON check for the exact same project keeps schema v1 root-relative `/`-separated file
+        // index and raw UTF-8 byte span.
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        let status = run_cli(
+            &[
+                "weft".into(),
+                "check".into(),
+                "--format".into(),
+                "json".into(),
+                entry.as_os_str().into(),
+            ],
+            &mut json_out,
+            &mut json_err,
+        );
+        assert_eq!(status, ExitCode::FAILURE);
+        assert!(json_err.is_empty());
+        let report = String::from_utf8(json_out).unwrap();
+        assert!(
+            report.contains(r#""schema_version":1,"ok":false"#),
+            "{report}"
+        );
+        assert!(report.contains(r#""files":["lib/styles.wf"]"#), "{report}");
+        assert!(
+            report.contains(r#""code":"name.undefined","severity":"error","file":0"#),
+            "{report}"
+        );
+        assert!(
+            report.contains(&json::span_json(Span::new(missing_start, missing_end))),
+            "{report}"
+        );
+
+        // `weft ast` prints the entry argument as typed with `<line>:<col>: error[<code>]:`.
+        let ast_entry = dir.path.join("ast_bad.wf");
+        let ast_src = concat!(
+            "// 注释\r\n",
+            "component Bad { state ok: string = \"中😀\" derived x: bool = 1 > 2 view { Text(\"x\") } }\r\n",
+        );
+        fs::write(&ast_entry, ast_src).unwrap();
+        let mut ast_out = Vec::new();
+        let mut ast_err = Vec::new();
+        let ast_status = run_cli(
+            &["weft".into(), "ast".into(), ast_entry.as_os_str().into()],
+            &mut ast_out,
+            &mut ast_err,
+        );
+        assert_eq!(ast_status, ExitCode::FAILURE);
+        let ast_err_text = String::from_utf8(ast_err).unwrap();
+        assert_eq!(ast_err_text.lines().count(), 1, "{ast_err_text}");
+        let expected_ast_prefix =
+            format!("{}:2:61: error[syntax.character]: ", ast_entry.display());
+        assert!(
+            ast_err_text.starts_with(&expected_ast_prefix),
+            "expected prefix `{expected_ast_prefix}`, got `{ast_err_text}`"
+        );
+        assert!(!ast_err_text.contains(r"\\?\"), "{ast_err_text}");
+    }
+
+    #[test]
+    fn text_diagnostics_compute_positions_from_analyzed_revision_and_handle_spanless() {
+        let dir = UniqueTempDir::new_in(&env::temp_dir());
+        let lib_dir = dir.path.join("lib");
+        fs::create_dir(&lib_dir).unwrap();
+        let entry = dir.path.join("app.wf");
+        let styles = lib_dir.join("styles.wf");
+
+        let app_src =
+            "import \"lib/styles.wf\" { card }\r\ncomponent App { view { Column.use(card) } }\r\n";
+        let valid_styles = "pub style card { bg: #123 }\r\n";
+        let broken_styles = "// 注释\r\npub style card { bg: #123 }\r\ncomponent Bad { view { Text(\"中😀 {missing}\") } }\r\n";
+        fs::write(&entry, app_src).unwrap();
+        fs::write(&styles, valid_styles).unwrap();
+
+        let (mut watch, initial) = dev::ProjectWatch::load(&entry);
+        assert!(initial.is_ok());
+
+        // Break the imported file so `watch.poll()` returns a reload diagnostic revision.
+        fs::write(&styles, broken_styles).unwrap();
+        let err = watch
+            .poll()
+            .expect("expected reload revision")
+            .expect_err("expected reload diagnostics");
+
+        // Mutate and remove files on disk BEFORE reporting to prove printing never re-reads disk.
+        fs::write(&styles, "pub style card { bg: #fff }\n").unwrap();
+        fs::remove_file(&styles).unwrap();
+        fs::remove_file(&entry).unwrap();
+
+        let mut rendered = Vec::new();
+        err.report(&mut rendered);
+        let rendered_text = String::from_utf8(rendered).unwrap();
+        assert_eq!(rendered_text.lines().count(), 1, "{rendered_text}");
+        let expected_prefix = format!(
+            "{}:3:34: error[name.undefined]: ",
+            dir.path.join("lib").join("styles.wf").display()
+        );
+        assert!(
+            rendered_text.starts_with(&expected_prefix),
+            "expected prefix `{expected_prefix}`, got `{rendered_text}`"
+        );
+        assert!(!rendered_text.contains(r"\\?\"), "{rendered_text}");
+
+        // Without a span (or without source text), print `<path>: error[<code>]: <message>`.
+        let spanless = format_text_diagnostic(
+            Path::new("styles.wf"),
+            "io.entry",
+            None,
+            "entry unreadable",
+            None,
+        );
+        assert_eq!(spanless, "styles.wf: error[io.entry]: entry unreadable");
+
+        let no_source = format_text_diagnostic(
+            Path::new("styles.wf"),
+            "name.undefined",
+            Some(Span::new(0, 4)),
+            "undefined",
+            None,
+        );
+        assert_eq!(no_source, "styles.wf: error[name.undefined]: undefined");
     }
 }

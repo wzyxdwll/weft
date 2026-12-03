@@ -1,5 +1,5 @@
 use crate::{
-    AssignStmt, BinOp, ComponentDecl, Diagnostic, Document, ElementNode, Expr, FieldDecl,
+    AssignStmt, BinOp, ComponentDecl, Diagnostic, Document, ElementNode, Expr, ExprKind, FieldDecl,
     FieldKind, ImportDecl, Lexer, NamedArg, Span, StyleDecl, StyleEntry, StyleValue, Token,
     TokenKind, ViewBlockState,
 };
@@ -68,9 +68,48 @@ impl Parser {
                     TokenKind::StringLit(_) | TokenKind::InvalidImportPath
                 ))
     }
-    fn peek(&self, offset: usize) -> &Token {
+    /// Raw index of the next non-`InvalidChar` token at or after `idx`.
+    fn next_significant(&self, mut idx: usize) -> usize {
+        while let Some(tok) = self.tokens.get(idx) {
+            if tok.kind == TokenKind::InvalidChar {
+                idx += 1;
+            } else {
+                break;
+            }
+        }
+        idx
+    }
+
+    /// Raw token directly at the cursor without skipping `InvalidChar`.
+    /// Used only by the expression parser at primary start and directly after an operand.
+    fn raw_current(&self) -> &Token {
         self.tokens
-            .get(self.pos + offset)
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().expect("lexer always emits Eof"))
+    }
+
+    /// Consume the raw token at `self.pos` without skipping `InvalidChar`.
+    fn bump_raw(&mut self) -> Token {
+        let tok = self.raw_current().clone();
+        if !matches!(tok.kind, TokenKind::Eof) {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    /// Look ahead `offset` significant (non-`InvalidChar`) tokens from the cursor.
+    fn peek(&self, offset: usize) -> &Token {
+        let mut idx = self.next_significant(self.pos);
+        for _ in 0..offset {
+            match self.tokens.get(idx) {
+                Some(tok) if !matches!(tok.kind, TokenKind::Eof) => {
+                    idx = self.next_significant(idx + 1);
+                }
+                _ => break,
+            }
+        }
+        self.tokens
+            .get(idx)
             .unwrap_or_else(|| self.tokens.last().expect("lexer always emits Eof"))
     }
 
@@ -78,20 +117,23 @@ impl Parser {
         self.peek(0)
     }
 
+    /// Span of the most recently consumed non-`InvalidChar` token.
     fn prev_span(&self) -> Span {
-        if self.pos > 0 {
-            self.tokens[self.pos - 1].span
-        } else {
-            self.current().span
+        let mut idx = self.pos;
+        while idx > 0 {
+            idx -= 1;
+            let tok = &self.tokens[idx];
+            if tok.kind != TokenKind::InvalidChar {
+                return tok.span;
+            }
         }
+        self.current().span
     }
 
+    /// Skip any `InvalidChar` trivia and consume the next significant token.
     fn bump(&mut self) -> Token {
-        let tok = self.current().clone();
-        if !matches!(tok.kind, TokenKind::Eof) {
-            self.pos += 1;
-        }
-        tok
+        self.pos = self.next_significant(self.pos);
+        self.bump_raw()
     }
 
     fn expect(&mut self, expected: &TokenKind, label: &str) -> Option<Span> {
@@ -206,7 +248,8 @@ impl Parser {
                 | TokenKind::StringLit(_)
                 | TokenKind::IntLit(_)
                 | TokenKind::FloatLit(_)
-                | TokenKind::BoolLit(_) => {
+                | TokenKind::BoolLit(_)
+                | TokenKind::InvalidNumber => {
                     self.bump();
                 }
                 _ => break,
@@ -279,7 +322,7 @@ impl Parser {
             .expect(&TokenKind::RBrace, "'}'")
             .unwrap_or(self.prev_span());
         Some(ImportDecl {
-            path,
+            path: path.value,
             names,
             span: start.merge(end),
         })
@@ -344,6 +387,7 @@ impl Parser {
         let value = match &self.current().kind {
             TokenKind::IntLit(v) => StyleValue::Number(*v as f64 * sign),
             TokenKind::FloatLit(v) => StyleValue::Number(*v * sign),
+            TokenKind::InvalidNumber => StyleValue::Error,
             TokenKind::ColorLit(v) if !negative => StyleValue::Color(*v),
             TokenKind::BoolLit(v) if !negative => StyleValue::Bool(*v),
             TokenKind::Ident(v) if !negative && !self.at_new_declaration() => {
@@ -480,7 +524,7 @@ impl Parser {
 
         let init = if matches!(self.current().kind, TokenKind::Eq) {
             self.bump();
-            let expr = self.parse_expr().map(|(e, _)| e);
+            let expr = self.parse_expr().map(|(e, _, _)| e);
             end = self.prev_span();
             expr
         } else {
@@ -569,7 +613,7 @@ impl Parser {
                 if is_named {
                     if let Some((arg_name, arg_start)) = self.expect_ident("argument name") {
                         self.bump(); // ':'
-                        if let Some((value, _)) = self.parse_expr() {
+                        if let Some((value, _, _)) = self.parse_expr() {
                             let arg_end = self.prev_span();
                             named_args.push(NamedArg {
                                 name: arg_name,
@@ -578,7 +622,7 @@ impl Parser {
                             });
                         }
                     }
-                } else if let Some((expr, _)) = self.parse_expr() {
+                } else if let Some((expr, _, _)) = self.parse_expr() {
                     positional_args.push(expr);
                 }
 
@@ -640,19 +684,57 @@ impl Parser {
         })
     }
 
-    fn parse_expr(&mut self) -> Option<(Expr, usize)> {
-        self.parse_additive()
+    fn can_start_recovery_operand(&self) -> bool {
+        match &self.raw_current().kind {
+            TokenKind::Ident(_) => {
+                !self.at_new_declaration()
+                    && !matches!(self.peek(1).kind, TokenKind::Eq | TokenKind::Colon)
+            }
+            TokenKind::StringLit(_)
+            | TokenKind::IntLit(_)
+            | TokenKind::FloatLit(_)
+            | TokenKind::BoolLit(_)
+            | TokenKind::InvalidNumber
+            | TokenKind::LParen => true,
+            _ => false,
+        }
     }
 
-    fn parse_additive(&mut self) -> Option<(Expr, usize)> {
-        let (mut lhs, mut lhs_h) = self.parse_multiplicative()?;
+    fn parse_expr(&mut self) -> Option<(Expr, usize, Span)> {
+        let (mut expr, mut height, mut outer_span) = self.parse_additive()?;
+        if self.raw_current().kind == TokenKind::InvalidChar {
+            let start = outer_span;
+            let mut end = start;
+            while self.raw_current().kind == TokenKind::InvalidChar {
+                while matches!(
+                    self.raw_current().kind,
+                    TokenKind::InvalidChar | TokenKind::Eq
+                ) {
+                    end = self.bump_raw().span;
+                }
+                if self.can_start_recovery_operand() {
+                    if let Some((_, _, rhs_outer)) = self.parse_additive() {
+                        end = rhs_outer;
+                    }
+                }
+            }
+            let span = start.merge(end);
+            expr = Expr::new(ExprKind::Error, span);
+            height = 1;
+            outer_span = span;
+        }
+        Some((expr, height, outer_span))
+    }
+
+    fn parse_additive(&mut self) -> Option<(Expr, usize, Span)> {
+        let (mut lhs, mut lhs_h, mut lhs_outer) = self.parse_multiplicative()?;
         loop {
-            let op = match self.current().kind {
+            let op = match self.raw_current().kind {
                 TokenKind::Plus => BinOp::Add,
                 TokenKind::Minus => BinOp::Sub,
                 _ => break,
             };
-            let op_span = self.current().span;
+            let op_span = self.raw_current().span;
             if lhs_h >= self.max_depth {
                 self.parse_diagnostics.push(Diagnostic::coded(
                     "syntax.depth",
@@ -662,8 +744,8 @@ impl Parser {
                 self.skip_flat_expr_tail();
                 break;
             }
-            self.bump();
-            let (rhs, rhs_h) = self.parse_multiplicative()?;
+            self.bump_raw();
+            let (rhs, rhs_h, rhs_outer) = self.parse_multiplicative()?;
             let next_h = lhs_h.max(rhs_h) + 1;
             if next_h > self.max_depth {
                 self.parse_diagnostics.push(Diagnostic::coded(
@@ -674,25 +756,30 @@ impl Parser {
                 self.skip_flat_expr_tail();
                 break;
             }
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            let span = lhs_outer.merge(rhs_outer);
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
+            lhs_outer = span;
             lhs_h = next_h;
         }
-        Some((lhs, lhs_h))
+        Some((lhs, lhs_h, lhs_outer))
     }
 
-    fn parse_multiplicative(&mut self) -> Option<(Expr, usize)> {
-        let (mut lhs, mut lhs_h) = self.parse_primary()?;
+    fn parse_multiplicative(&mut self) -> Option<(Expr, usize, Span)> {
+        let (mut lhs, mut lhs_h, mut lhs_outer) = self.parse_primary()?;
         loop {
-            let op = match self.current().kind {
+            let op = match self.raw_current().kind {
                 TokenKind::Star => BinOp::Mul,
                 TokenKind::Slash => BinOp::Div,
                 _ => break,
             };
-            let op_span = self.current().span;
+            let op_span = self.raw_current().span;
             if lhs_h >= self.max_depth {
                 self.parse_diagnostics.push(Diagnostic::coded(
                     "syntax.depth",
@@ -702,8 +789,8 @@ impl Parser {
                 self.skip_flat_expr_tail();
                 break;
             }
-            self.bump();
-            let (rhs, rhs_h) = self.parse_primary()?;
+            self.bump_raw();
+            let (rhs, rhs_h, rhs_outer) = self.parse_primary()?;
             let next_h = lhs_h.max(rhs_h) + 1;
             if next_h > self.max_depth {
                 self.parse_diagnostics.push(Diagnostic::coded(
@@ -714,52 +801,83 @@ impl Parser {
                 self.skip_flat_expr_tail();
                 break;
             }
-            lhs = Expr::Binary {
-                op,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            };
+            let span = lhs_outer.merge(rhs_outer);
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            );
+            lhs_outer = span;
             lhs_h = next_h;
         }
-        Some((lhs, lhs_h))
+        Some((lhs, lhs_h, lhs_outer))
     }
 
-    fn parse_primary(&mut self) -> Option<(Expr, usize)> {
+    fn parse_primary(&mut self) -> Option<(Expr, usize, Span)> {
+        if self.raw_current().kind == TokenKind::InvalidChar {
+            let start = self.bump_raw().span;
+            let mut end = start;
+            while matches!(
+                self.raw_current().kind,
+                TokenKind::InvalidChar | TokenKind::Eq
+            ) {
+                end = self.bump_raw().span;
+            }
+            if self.can_start_recovery_operand() {
+                if let Some((_, _, rhs_outer)) = self.parse_primary() {
+                    end = rhs_outer;
+                }
+            }
+            let span = start.merge(end);
+            return Some((Expr::new(ExprKind::Error, span), 1, span));
+        }
         match &self.current().kind {
             TokenKind::Ident(_) if !self.at_new_declaration() => {
-                if let TokenKind::Ident(s) = self.bump().kind {
-                    Some((Expr::Ident(s), 1))
+                let tok = self.bump();
+                if let TokenKind::Ident(s) = tok.kind {
+                    Some((Expr::new(ExprKind::Ident(s), tok.span), 1, tok.span))
                 } else {
                     unreachable!()
                 }
             }
             TokenKind::StringLit(_) => {
-                if let TokenKind::StringLit(s) = self.bump().kind {
-                    Some((Expr::String(s), 1))
+                let tok = self.bump();
+                if let TokenKind::StringLit(s) = tok.kind {
+                    Some((Expr::new(ExprKind::String(s), tok.span), 1, tok.span))
                 } else {
                     unreachable!()
                 }
             }
             TokenKind::IntLit(_) => {
-                if let TokenKind::IntLit(v) = self.bump().kind {
-                    Some((Expr::Int(v), 1))
+                let tok = self.bump();
+                if let TokenKind::IntLit(v) = tok.kind {
+                    Some((Expr::new(ExprKind::Int(v), tok.span), 1, tok.span))
                 } else {
                     unreachable!()
                 }
             }
             TokenKind::FloatLit(_) => {
-                if let TokenKind::FloatLit(v) = self.bump().kind {
-                    Some((Expr::Float(v), 1))
+                let tok = self.bump();
+                if let TokenKind::FloatLit(v) = tok.kind {
+                    Some((Expr::new(ExprKind::Float(v), tok.span), 1, tok.span))
                 } else {
                     unreachable!()
                 }
             }
             TokenKind::BoolLit(_) => {
-                if let TokenKind::BoolLit(v) = self.bump().kind {
-                    Some((Expr::Bool(v), 1))
+                let tok = self.bump();
+                if let TokenKind::BoolLit(v) = tok.kind {
+                    Some((Expr::new(ExprKind::Bool(v), tok.span), 1, tok.span))
                 } else {
                     unreachable!()
                 }
+            }
+            TokenKind::InvalidNumber => {
+                let span = self.bump().span;
+                Some((Expr::new(ExprKind::Error, span), 1, span))
             }
             TokenKind::LParen => {
                 let open_span = self.current().span;
@@ -775,9 +893,11 @@ impl Parser {
                 self.depth += 1;
                 self.bump();
                 let inner = self.parse_expr();
-                self.expect(&TokenKind::RParen, "')'");
+                let close_span = self
+                    .expect(&TokenKind::RParen, "')'")
+                    .unwrap_or_else(|| self.prev_span());
                 self.depth -= 1;
-                inner
+                inner.map(|(expr, h, _)| (expr, h, open_span.merge(close_span)))
             }
             TokenKind::LBrace => self.parse_action_block(),
             _ => {
@@ -789,7 +909,7 @@ impl Parser {
         }
     }
 
-    fn parse_action_block(&mut self) -> Option<(Expr, usize)> {
+    fn parse_action_block(&mut self) -> Option<(Expr, usize, Span)> {
         let open_span = self.current().span;
         if self.depth >= self.max_depth {
             self.parse_diagnostics.push(Diagnostic::coded(
@@ -810,7 +930,7 @@ impl Parser {
         ) && !self.at_new_declaration()
         {
             let before_pos = self.pos;
-            let Some((target, start)) = self.expect_ident("assignment target") else {
+            let Some((target, target_span)) = self.expect_ident("assignment target") else {
                 if matches!(
                     self.current().kind,
                     TokenKind::RBrace | TokenKind::RParen | TokenKind::Component | TokenKind::Eof
@@ -832,20 +952,20 @@ impl Parser {
                 }
                 continue;
             }
-            if let Some((value, val_h)) = self.parse_expr() {
-                let end = self.prev_span();
+            if let Some((value, val_h, val_outer)) = self.parse_expr() {
                 if val_h + 1 > self.max_depth {
                     self.parse_diagnostics.push(Diagnostic::coded(
                         "syntax.depth",
                         format!("expression depth exceeds maximum ({})", self.max_depth),
-                        start.merge(end),
+                        target_span.merge(val_outer),
                     ));
                 } else {
                     max_child_h = max_child_h.max(val_h);
                     stmts.push(AssignStmt {
                         target,
+                        target_span,
                         value,
-                        span: start.merge(end),
+                        span: target_span.merge(val_outer),
                     });
                 }
             } else if !self.at_new_declaration()
@@ -864,9 +984,16 @@ impl Parser {
                 self.bump();
             }
         }
-        self.expect(&TokenKind::RBrace, "'}'");
+        let close_span = self
+            .expect(&TokenKind::RBrace, "'}'")
+            .unwrap_or_else(|| self.prev_span());
         self.depth -= 1;
-        Some((Expr::ActionBlock(stmts), max_child_h + 1))
+        let span = open_span.merge(close_span);
+        Some((
+            Expr::new(ExprKind::ActionBlock(stmts), span),
+            max_child_h + 1,
+            span,
+        ))
     }
 }
 
@@ -1058,18 +1185,19 @@ mod tests {
         let mut heights: Vec<usize> = Vec::new();
         while let Some(task) = stack.pop() {
             match task {
-                Task::Enter(expr) => match expr {
-                    Expr::Ident(_)
-                    | Expr::String(_)
-                    | Expr::Int(_)
-                    | Expr::Float(_)
-                    | Expr::Bool(_) => heights.push(1),
-                    Expr::Binary { lhs, rhs, .. } => {
+                Task::Enter(expr) => match &expr.kind {
+                    ExprKind::Ident(_)
+                    | ExprKind::String(_)
+                    | ExprKind::Int(_)
+                    | ExprKind::Float(_)
+                    | ExprKind::Bool(_)
+                    | ExprKind::Error => heights.push(1),
+                    ExprKind::Binary { lhs, rhs, .. } => {
                         stack.push(Task::Finish(2));
                         stack.push(Task::Enter(rhs));
                         stack.push(Task::Enter(lhs));
                     }
-                    Expr::ActionBlock(stmts) => {
+                    ExprKind::ActionBlock(stmts) => {
                         if stmts.is_empty() {
                             heights.push(1);
                         } else {

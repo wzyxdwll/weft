@@ -7,7 +7,10 @@ use std::sync::Arc;
 use weft_syntax::{parse, Diagnostic, ParseOutput, Span};
 
 use crate::style::{dependency_order, StyleProperty, StyleSource, StyleTrace};
-use crate::{compile_with_imports, AnalysisOutput, ResolvedStyle, StyleTable};
+use crate::{
+    compile_with_imports, finalize_program, AnalysisOutput, LoweringError, ResolvedStyle,
+    StyleTable,
+};
 
 pub(crate) const FILE_BYTES: usize = 1 << 20;
 const GRAPH_BYTES: usize = 8 << 20;
@@ -177,6 +180,7 @@ fn import_path(owner: &Path, root: &Path, raw: &str) -> io::Result<PathBuf> {
 
 struct Loaded {
     file: Arc<Path>,
+    source: Arc<str>,
     parsed: ParseOutput,
     targets: Vec<Option<usize>>,
     errors: Vec<Diagnostic>,
@@ -184,10 +188,12 @@ struct Loaded {
 }
 
 impl Loaded {
-    fn new(path: &Path, src: &str, depth: usize) -> Self {
-        let parsed = parse(src);
+    fn new(path: &Path, src: String, depth: usize) -> Self {
+        let source: Arc<str> = Arc::from(src);
+        let parsed = parse(&source);
         Self {
             file: Arc::from(path),
+            source,
             targets: vec![None; parsed.document.imports.len()],
             parsed,
             errors: Vec::new(),
@@ -205,12 +211,13 @@ pub fn analyze_file(entry: &Path) -> io::Result<AnalysisOutput> {
 /// language errors carry the owning source and span in the analysis result.
 pub fn analyze_entry(resolver: &dyn SourceResolver, entry: &Path) -> io::Result<AnalysisOutput> {
     let entry = resolver.identify(entry)?;
-    analyze_reachable(resolver, &entry, &entry, None).map(|(analysis, _)| analysis)
+    analyze_reachable(resolver, &entry, &entry, None, true).map(|(analysis, _)| analysis)
 }
 
 /// Analyze the same graph as [`analyze_entry`], returning the requested module's document
 /// and IR with diagnostics from every reachable source. Both paths use the resolver's
 /// namespace. The requested module must be readable and reachable from the entry.
+/// Never carries an [`crate::ExecutableProgram`].
 pub fn analyze_module(
     resolver: &dyn SourceResolver,
     entry: &Path,
@@ -218,7 +225,7 @@ pub fn analyze_module(
 ) -> io::Result<AnalysisOutput> {
     let entry = resolver.identify(entry)?;
     let module = resolver.identify(module)?;
-    analyze_reachable(resolver, &entry, &module, None).map(|(analysis, _)| analysis)
+    analyze_reachable(resolver, &entry, &module, None, false).map(|(analysis, _)| analysis)
 }
 
 #[derive(Clone, Copy)]
@@ -248,6 +255,7 @@ pub fn analyze_entry_with_style_source(
             node,
             property,
         }),
+        true,
     )
 }
 
@@ -256,6 +264,7 @@ fn analyze_reachable(
     entry: &Path,
     selected: &Path,
     query: Option<SourceQuery<'_>>,
+    emit_program: bool,
 ) -> io::Result<(AnalysisOutput, Option<StyleSource>)> {
     if entry
         .components()
@@ -268,7 +277,7 @@ fn analyze_reachable(
         .ok_or_else(|| invalid("expected entry file"))?;
     let mut remaining = GRAPH_BYTES;
     let source = read_source(resolver, entry, &mut remaining)?;
-    let mut loaded = vec![Loaded::new(entry, &source, 1)];
+    let mut loaded = vec![Loaded::new(entry, source, 1)];
     // Cache failed opens too. Aliases share the same byte and file budgets.
     let mut ids: HashMap<PathBuf, io::Result<usize>> = HashMap::from([(entry.to_owned(), Ok(0))]);
     let mut clauses = 0;
@@ -309,7 +318,7 @@ fn analyze_reachable(
                 }
                 let result = read_source(resolver, &id, &mut remaining).map(|src| {
                     let next = loaded.len();
-                    loaded.push(Loaded::new(&id, &src, depth));
+                    loaded.push(Loaded::new(&id, src, depth));
                     next
                 });
                 ids.insert(id, copy_read_result(&result));
@@ -334,7 +343,7 @@ fn analyze_reachable(
             format!("module {selected:?} is not reachable from entry {entry:?}"),
         )
     })??;
-    Ok(compile_graph(loaded, selected, query))
+    Ok(compile_graph(loaded, selected, query, emit_program))
 }
 
 fn copy_read_result(result: &io::Result<usize>) -> io::Result<usize> {
@@ -348,6 +357,7 @@ fn compile_graph(
     mut loaded: Vec<Loaded>,
     selected: usize,
     query: Option<SourceQuery<'_>>,
+    emit_program: bool,
 ) -> (AnalysisOutput, Option<StyleSource>) {
     let edges: Vec<Vec<(usize, Span)>> = loaded
         .iter()
@@ -387,6 +397,7 @@ fn compile_graph(
         .collect();
     let mut diagnostics = Vec::new();
     let mut selected_module = None;
+    let mut selected_lowered = None;
     let mut source = None;
     let mut origins = query.map(|_| vec![BTreeMap::<Arc<str>, StyleSource>::new(); loaded.len()]);
     for i in order {
@@ -440,12 +451,14 @@ fn compile_graph(
                 m.errors.push(Diagnostic::coded(code, err, *span));
             }
         }
-        let mut module = compile_with_imports(
+        let compiled = compile_with_imports(
             &m.parsed.document,
             imports,
             std::mem::take(&mut m.errors),
             trace.as_mut(),
+            Some(&m.file),
         );
+        let mut module = compiled.module;
         if let (Some(trace), Some(origins), Some(query)) = (trace, &mut origins, query) {
             if i == selected {
                 source = m
@@ -479,16 +492,35 @@ fn compile_graph(
         if i == selected {
             diagnostics.extend(module.diagnostics.iter().cloned());
             selected_module = Some(module);
+            if emit_program {
+                selected_lowered = Some(compiled.lowered);
+            }
         } else {
             diagnostics.append(&mut module.diagnostics);
         }
     }
+    let program = if emit_program {
+        let entry_file = Arc::clone(&loaded[selected].file);
+        let lowered = selected_lowered.unwrap_or_else(|| {
+            Err(LoweringError::new(
+                "entry module missing lowered components",
+                Span::default(),
+            ))
+        });
+        finalize_program(Some(entry_file), lowered, &mut diagnostics)
+    } else {
+        None
+    };
     let source = if diagnostics.is_empty() { source } else { None };
+    let document = std::mem::take(&mut loaded[selected].parsed.document);
+    let sources = loaded.into_iter().map(|m| (m.file, m.source)).collect();
     (
         AnalysisOutput {
-            document: std::mem::take(&mut loaded[selected].parsed.document),
+            document,
             module: selected_module.expect("selected module has a graph node"),
             diagnostics,
+            sources,
+            program,
         },
         source,
     )

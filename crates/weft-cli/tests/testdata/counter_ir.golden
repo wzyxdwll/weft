@@ -1,0 +1,18 @@
+program file=app.wf runnable=c0
+component c0 Counter @49..763
+  field f0 prop title: string @73..119 = "Weft Native GPU Counter":string@94..119
+  field f1 state count: int @124..144 = 0:int@143..144
+  field f2 state step: int @149..168 = 1:int@167..168
+  field f3 derived doubled: int @173..205 deps=[f1] = (f1:int@196..201 * 2:int@204..205):int@196..205
+  derived_order [f3]
+  action a0 @537..561 [f1 = (f1:int@547..552 - f2:int@555..559):int@547..559 @539..559]
+  action a1 @611..635 [f1 = (f1:int@621..626 + f2:int@629..633):int@621..633 @613..633]
+  action a2 @696..709 [f1 = 0:int@706..707 @698..707]
+  node n0 view[0] Column @226..755 align=center gap=16:int@238..240 style={padding_x=32, padding_y=32, bg=#1e293bff, radius=16, border=(1, #334155ff)}
+    node n1 view[0].0 Text @281..323 label=f0:string@286..291 style={size=24, weight=bold, color=#f8fafcff}
+    node n2 view[0].1 Text @336..389 label=template(["Count: ", f1@350..355]):string@341..357 style={size=36, weight=bold, color=#38bdf8ff}
+    node n3 view[0].2 Text @402..469 label=template(["Doubled: ", f3@418..425, "  |  Step: ", f2@438..442]):string@407..444 style={size=15, color=#94a3b8ff}
+    node n4 view[0].3 Row @483..745 gap=12:int@492..494 style={}
+      node n5 view[0].3.0 Button @514..571 label="-1":string@521..525 on_click=a0 style={padding_x=12, padding_y=12, width=88, bg=#334155ff, hover_bg=#475569ff, radius=10, size=15, color=#f8fafcff}
+      node n6 view[0].3.1 Button @588..653 label="+1":string@595..599 on_click=a1 style={padding_x=12, padding_y=12, width=88, bg=#0ea5e9ff, hover_bg=#38bdf8ff, radius=10, size=15, color=#f8fafcff}
+      node n7 view[0].3.2 Button @670..731 label="Reset":string@677..684 on_click=a2 style={padding_x=12, padding_y=12, width=88, bg=#991b1bff, hover_bg=#475569ff, radius=10, size=15, color=#f8fafcff}

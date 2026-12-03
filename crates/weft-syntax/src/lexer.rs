@@ -1,4 +1,5 @@
-use crate::{Diagnostic, Rgba8, Span};
+use crate::ast::EscapeSpan;
+use crate::{Diagnostic, Rgba8, Span, StringLiteral, StringSourceMap};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
@@ -8,8 +9,10 @@ pub enum TokenKind {
     Derived,
     View,
     Ident(String),
-    StringLit(String),
+    StringLit(StringLiteral),
     InvalidImportPath,
+    InvalidNumber,
+    InvalidChar,
     IntLit(i64),
     FloatLit(f64),
     BoolLit(bool),
@@ -143,7 +146,7 @@ impl<'a> Lexer<'a> {
                         format!("unexpected character '{other}'"),
                         Span::new(start, self.pos),
                     ));
-                    continue;
+                    TokenKind::InvalidChar
                 }
             };
 
@@ -205,7 +208,10 @@ impl<'a> Lexer<'a> {
         let end = self.pos;
         if self.peek_char() == Some('"') {
             self.bump();
-            TokenKind::StringLit(self.src[contents..end].into())
+            TokenKind::StringLit(StringLiteral::from_source(
+                self.src[contents..end].into(),
+                StringSourceMap::new(contents, Vec::new()),
+            ))
         } else {
             self.diagnostics.push(Diagnostic::coded(
                 "syntax.import_path",
@@ -219,19 +225,36 @@ impl<'a> Lexer<'a> {
     fn lex_string(&mut self) -> TokenKind {
         let start = self.pos;
         self.bump(); // opening '"'
+        let content_start = self.pos;
         let mut value = String::new();
-        while let Some(ch) = self.bump() {
+        let mut escapes = Vec::new();
+        while let Some(ch) = self.peek_char() {
+            let ch_start = self.pos;
+            self.bump();
             match ch {
-                '"' => return TokenKind::StringLit(value),
+                '"' => {
+                    return TokenKind::StringLit(StringLiteral::from_source(
+                        value,
+                        StringSourceMap::new(content_start, escapes),
+                    ));
+                }
                 '\\' => {
                     if let Some(escaped) = self.bump() {
-                        match escaped {
-                            'n' => value.push('\n'),
-                            't' => value.push('\t'),
-                            '"' => value.push('"'),
-                            '\\' => value.push('\\'),
-                            other => value.push(other),
-                        }
+                        let dec_start = value.len();
+                        let decoded = match escaped {
+                            'n' => '\n',
+                            't' => '\t',
+                            '"' => '"',
+                            '\\' => '\\',
+                            other => other,
+                        };
+                        value.push(decoded);
+                        escapes.push(EscapeSpan {
+                            dec_start,
+                            dec_end: value.len(),
+                            src_start: ch_start,
+                            src_end: self.pos,
+                        });
                     }
                 }
                 other => value.push(other),
@@ -242,7 +265,10 @@ impl<'a> Lexer<'a> {
             "unterminated string literal",
             Span::new(start, self.pos),
         ));
-        TokenKind::StringLit(value)
+        TokenKind::StringLit(StringLiteral::from_source(
+            value,
+            StringSourceMap::new(content_start, escapes),
+        ))
     }
 
     fn lex_number(&mut self) -> TokenKind {
@@ -269,7 +295,7 @@ impl<'a> Lexer<'a> {
                         format!("invalid or out-of-range float literal `{text}`"),
                         span,
                     ));
-                    TokenKind::FloatLit(0.0)
+                    TokenKind::InvalidNumber
                 }
             }
         } else {
@@ -281,7 +307,7 @@ impl<'a> Lexer<'a> {
                         format!("integer literal `{text}` is out of range for i64"),
                         span,
                     ));
-                    TokenKind::IntLit(0)
+                    TokenKind::InvalidNumber
                 }
             }
         }
