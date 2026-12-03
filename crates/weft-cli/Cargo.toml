@@ -16,7 +16,10 @@ path = "src/main.rs"
 [dependencies]
 weft-syntax.workspace = true
 weft-compiler.workspace = true
-weft-runtime.workspace = true
 weft-layout.workspace = true
-weft-render.workspace = true
+weft-render = { workspace = true, features = ["gpu"] }
+weft-engine.workspace = true
 winit.workspace = true
+
+[dev-dependencies]
+weft-engine = { workspace = true, features = ["test-support"] }

@@ -11,12 +11,14 @@ Shared engineering guidelines for human and AI contributors working in the **Wef
 
 ## Current Capabilities
 
-- **Status**: Experimental M0–M2b prototype with a styled, two-file desktop GPU counter and fine-grained Signals.
+- **Status**: Experimental M0–M2.5 prototype with a styled, two-file desktop GPU counter and fine-grained Signals.
 - **Implemented CLI commands**: `weft ast`, `weft check`, `weft ir`, `weft run`, `weft dev` and `weft snapshot` take a `.wf` entry path. `check --format json` emits file-indexed diagnostics. The headless snapshot supports node, viewport and style-source queries. See the [output contract](docs/architecture.md#machine-readable-debug-output).
-- **Implemented `.wf` elements**: `Column`, `Row`, `Text`, `Button` (single source of truth: `weft_compiler::SUPPORTED_ELEMENTS`).
+- **Implemented `.wf` elements**: `Column`, `Row`, `Text`, `Button` (single source of truth: `weft_compiler::BUILTIN_ELEMENTS`).
 - **Implemented styling and modules**. Three hex color forms, leading style modifiers, local/public styles, ordered `use:` inheritance and explicit cross-file style imports follow [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md).
 - **Verification**. The M2a implementation (`8fc4bd5`) and M2b implementation (`b35aeb7`) passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. CI exercises headless frame construction. Native GPU validation uses Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
 - **Hot reload**. The dev host watches the bounded import graph and migrates compatible typed states at frame submission. Source and evaluation errors keep the current generation interactive. See [RFC 0003](docs/rfcs/0003-hot-reload-state-identity.md).
+- **Execution**. `run`, `dev` and `snapshot` execute the validated program, which exists only for an error-free module graph. The windowless `weft-engine` crate evaluates it and prepares frames; `weft-cli` hosts the window, fonts, GPU presentation and file watching.
+- **Reference docs**. The implemented language is specified in [docs/language.md](docs/language.md); resource budgets and the threat model are in [docs/threat-model.md](docs/threat-model.md).
 - **Planned capabilities** include `if`/`for`, `TextInput`, `ScrollView`, component composition, theme tokens, CSS Grid exposure, LSP transport, AOT codegen and mobile backends.
 
 ## Crate Boundaries
@@ -28,8 +30,9 @@ Allowed dependency directions (must remain acyclic):
 - `weft-runtime`: Zero external dependencies; owns Arena-indexed Signals and reactive scheduling. Must not expose `Rc<RefCell<_>>` in public APIs.
 - `weft-layout`: Depends on `taffy`; owns layout geometry and Flexbox/Grid computation.
 - `weft-render`: Depends on `weft-layout`. Backend-agnostic `DisplayList`/`Color`/`PaintCommand` must stay usable with `--no-default-features`; GPU/windowing code stays gated behind the `gpu` feature.
+- `weft-engine`: Depends on `weft-syntax`, `weft-compiler`, `weft-runtime`, `weft-layout` and `weft-render` without its `gpu` feature. Owns windowless runtime semantics: instantiation, evaluation and string budgets, frame preparation, committed input and reload migration. Must not depend on `winit`, `wgpu`, `vello`, `parley` or `pollster`; the host injects text measurement. Its API is workspace-internal and not stable.
 - `weft-lsp`: Depends on `weft-syntax` and `weft-compiler`. Must not be depended on by `weft-cli`.
-- `weft-cli`: Thin CLI + native window runner. Shared language semantics belong in `weft-compiler`, not `weft-cli`.
+- `weft-cli`: Thin CLI and native host: window and event loop, GPU presentation, fonts, file watching and the snapshot JSON contract. Uses the reactive runtime only through `weft-engine`. Runtime semantics belong in `weft-engine` and shared language semantics in `weft-compiler`, not in `weft-cli`.
 
 ## Build and Validation
 
@@ -39,16 +42,33 @@ Run these before concluding any code change:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo test -p weft-engine --locked
 cargo check -p weft-render --no-default-features --locked
 cargo run --locked -p weft-cli -- check examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
 
-Changes touching GPU rendering, `wgpu` surface handling, or `winit` events must also be smoke-tested interactively with `cargo run -p weft-cli -- run examples/counter/app.wf` when a desktop display is available (record OS/GPU backend or explicitly note if not run). Changes to hot reload must also exercise `weft dev` with a valid style edit, an invalid save, an intervening click and a repair.
+Run `cargo test -p weft-engine --locked` to test the engine in isolation. A workspace build unifies the CLI and engine requests for `weft-render`, which can hide an engine dependency on a GPU-only API. Changes to any `Cargo.toml` or `Cargo.lock` must also pass the engine dependency gate, which CI runs on every build (bash; on Windows use Git Bash):
+
+```bash
+(
+  set -o pipefail
+  normal=$(cargo tree -p weft-engine -e normal --locked --quiet --color never --prefix none) || exit $?
+  all_targets=$(cargo tree -p weft-engine -e normal,build,dev --target all --locked --quiet --color never --prefix none) || exit $?
+  printf '%s\n' "$normal" "$all_targets" |
+    awk '$1 ~ /^(winit|wgpu|vello|parley|pollster)$/ && !seen[$1,$2]++ {
+      print "forbidden weft-engine dependency: " $0
+      bad = 1
+    }
+    END { exit bad + 0 }'
+)
+```
+
+Changes touching GPU rendering, `wgpu` surface handling or `winit` events, including `weft-engine` changes that affect rendered output or `winit` input handling, must also be smoke-tested interactively with `cargo run -p weft-cli -- run examples/counter/app.wf` when a desktop display is available (record OS/GPU backend or explicitly note if not run). Changes to hot reload, in the `weft-cli` dev worker or in `weft-engine` reload migration, must also exercise `weft dev` with a valid style edit, an invalid save, an intervening click and a repair.
 
 ## Language and Runtime Invariants
 
-- **Style resolution**. Verify every reachable module, preserve file-local diagnostic spans, and apply imports and styles within the entry root and resource limits. Keep static style values in the compiler IR and evaluate surviving reactive arguments in the runner.
+- **Style resolution**. Verify every reachable module, preserve file-local diagnostic spans, and apply imports and styles within the entry root and resource limits. Keep static style values in the compiler IR and evaluate surviving reactive arguments in `weft-engine`.
 
 - **No silent semantic acceptance**: `weft check` must diagnose undefined identifiers, unknown types, type mismatches, unknown elements/arguments, invalid enum literals, `derived` dependency cycles, and assignments to non-`state` fields (`prop`/`derived`).
 - **Deterministic numeric evaluation**: Integer literal overflow emits a syntax diagnostic; runtime integer ops use consistent semantics across debug and release; division by zero returns an explicit error instead of silently producing `0`.

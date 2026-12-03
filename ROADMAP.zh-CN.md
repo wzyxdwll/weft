@@ -52,12 +52,31 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 
 双文件计数器预热后，从保存样式到提交更新帧的目标为 100 ms 以内。在 Windows x64、GTX 1660 SUPER、Vulkan 上测得 80 次保存的 P50 为 19.51 ms，P95 为 40.02 ms。[测量条件与原始样本](docs/rfcs/0003-hot-reload-state-identity.md#warm-save-to-submit-timing)
 
-### M3 — 语言表达力、基础输入/滚动、主题与宿主异步桥接
+### M2.5 — 底座重构（仅重构）
+- [x] **行为基线表征**：确定性帧黄金测试（模拟文本测量）、求值与诊断一致性表、动作失败表征与 CLI JSON 契约测试
+- [x] **源码位置**：表达式与模板插值字节区间、不产生衍生错误的词法恢复，以及 `path:line:col` CLI 文本诊断
+- [x] **经校验的可执行 IR**：仅当整个模块图无诊断错误时产出可执行程序。LSP 分析宿主仍提供部分分析结果，`ast` 输出单个文件恢复后的语法树。
+- [x] **宿主接入可执行 IR**：`weft run`、`weft dev` 与 `weft snapshot` 基于经校验的 IR 执行
+- [x] **无窗口 `weft-engine` Crate**：将实例化、求值、构帧、输入提交与热重载状态迁移抽离至无窗口 `weft-engine` crate
+- [x] **语言与安全文档**：[语言参考](docs/language.zh-CN.md)、[资源预算与威胁模型](docs/threat-model.zh-CN.md)
+
+坚持不做（Non-goals）：不修改 `.wf` 语法或语义、不改变视觉表现、不改动响应式调度器。
+
+六项均已实现，并在 Windows x64 上通过本地验证矩阵。引擎抽离后，原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。M2.5 的 CI 尚待运行；合并结果通过 CI 后，本里程碑再标记为完成。
+
+### M3a — 组件组合、控制流与宿主契约
+- [ ] **宿主 API 与类型系统 RFC**：定义宿主契约与类型系统扩展（`props`、回调、`list`、`record`、`option`）
+- [ ] **实例身份**：跨组件树与更新的稳定实例身份
+- [ ] **响应式运行时 RFC**：响应式作用域、槽位回收与按需相等性截断
 - [ ] **组件组合与插槽**：子 `component` 调用、`prop` 传递、默认与具名**插槽（`slot`）**
 - [ ] **Context 与生命周期**：跨层级 `context` 注入与 `on_mount` / `on_unmount` 资源清理
-- [ ] **控制流与表达式**：`if / else`、带 `key` 的 `for item in list`、比较与逻辑运算符
-- [ ] **基础输入与滚动原语**：前置实现基础单行 `TextInput`（键盘输入、光标、退格）与基础 `ScrollView`（裁剪与滚轮滚动），支撑真实交互应用
-- [ ] **主题令牌**：响应式 `theme dark` / `theme light`，支持不重建组件树实时切换亮/暗色
+- [ ] **控制流与表达式**：`if / else`、带 `key` 的 `for item in list`、比较、逻辑与一元运算符
+
+### M3b — 交互、输入、滚动与主题
+- [ ] **弹性尺寸与宽度感知排版**：Flex `grow`/`shrink`/`min`/`max` 配合宽度感知文本测量
+- [ ] **焦点与键盘激活**：交互控件的焦点管理与键盘激活
+- [ ] **基础输入与滚动原语**：前置实现基础单行 `TextInput`（键盘输入、光标、退格及 IME preedit/commit；完整原生中文 IME 留在 M5）与基础 `ScrollView`（绘制与命中测试裁剪 + 滚轮滚动），支撑真实交互应用
+- [ ] **主题令牌**：响应式 `theme dark` / `theme light`，支持不重建组件树实时切换亮/暗色，并将当前视觉默认值迁入主题
 - [ ] **宿主异步数据桥接**：线程安全的 Host ↔ UI 通道，支持流式推送、`Loading / Ready / Error` 状态与取消
 - [ ] **验收标准**：做出带亮暗主题切换、可键盘新增条目、可滚动列表和异步持久化的 Todo 桌面应用
 

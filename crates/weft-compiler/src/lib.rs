@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
 
 mod modules;
 mod numeric;
 pub use numeric::Number;
+pub mod program;
+pub use program::ExecutableProgram;
 mod style;
 pub use modules::{
     analyze_entry, analyze_entry_with_style_source, analyze_file, analyze_module, FileResolver,
@@ -13,9 +17,13 @@ pub use style::{
     StyleWeight, MAX_FONT_SIZE, MAX_LAYOUT_DIM,
 };
 
+use program::{
+    Action, ActionId, Align, Assignment, BindingId, Component, ComponentId, Field, FieldId, NodeId,
+    NodeLength, NodeStyle, StyleBinding, TemplatePart, TypedExpr, TypedExprKind, ViewNode,
+};
 use weft_syntax::{
-    parse, BinOp, ComponentDecl, Diagnostic, Document, ElementNode, Expr, FieldDecl, FieldKind,
-    Span, ViewBlockState,
+    parse, BinOp, ComponentDecl, Diagnostic, Document, ElementNode, Expr, ExprKind, FieldDecl,
+    FieldKind, Span, StringSegment, ViewBlockState,
 };
 
 /// Typed identifier for every built-in `.wf` UI element.
@@ -25,6 +33,17 @@ pub enum BuiltinElement {
     Row,
     Text,
     Button,
+}
+
+impl BuiltinElement {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Column => "Column",
+            Self::Row => "Row",
+            Self::Text => "Text",
+            Self::Button => "Button",
+        }
+    }
 }
 
 /// Complete static specification for a built-in `.wf` element.
@@ -126,6 +145,11 @@ pub struct AnalysisOutput {
     pub document: Document,
     pub module: CompiledModule,
     pub diagnostics: Vec<Diagnostic>,
+    /// Source text of every module loaded during analysis, keyed by root-relative path.
+    pub sources: BTreeMap<Arc<Path>, Arc<str>>,
+    /// Validated executable program, present if and only if the entire analyzed graph is
+    /// error-free (and always `None` for [`analyze_module`]).
+    pub program: Option<ExecutableProgram>,
 }
 
 /// Parse and semantically analyze a `.wf` source string.
@@ -140,16 +164,21 @@ pub fn analyze_source(src: &str) -> AnalysisOutput {
                 "module source byte limit exceeded",
                 Span::new(0, src.len()),
             )],
+            sources: BTreeMap::new(),
+            program: None,
         };
     }
     let parsed = parse(src);
-    let module = compile(&parsed.document);
+    let compiled = compile_document(&parsed.document, None);
     let mut diagnostics = parsed.diagnostics;
-    diagnostics.extend(module.diagnostics.iter().cloned());
+    diagnostics.extend(compiled.module.diagnostics.iter().cloned());
+    let program = finalize_program(None, compiled.lowered, &mut diagnostics);
     AnalysisOutput {
         document: parsed.document,
-        module,
+        module: compiled.module,
         diagnostics,
+        sources: BTreeMap::new(),
+        program,
     }
 }
 
@@ -190,6 +219,54 @@ pub struct ViewBinding {
 }
 
 pub fn compile(document: &Document) -> CompiledModule {
+    compile_document(document, None).module
+}
+
+pub(crate) struct LoweringError {
+    pub(crate) message: String,
+    pub(crate) span: Span,
+}
+
+impl LoweringError {
+    pub(crate) fn new(message: impl Into<String>, span: Span) -> Self {
+        Self {
+            message: message.into(),
+            span,
+        }
+    }
+}
+
+pub(crate) struct CompileResult {
+    pub(crate) module: CompiledModule,
+    pub(crate) lowered: Result<Vec<Component>, LoweringError>,
+}
+
+fn record_lowering_error(slot: &mut Option<LoweringError>, message: impl Into<String>, span: Span) {
+    if slot.is_none() {
+        *slot = Some(LoweringError::new(message, span));
+    }
+}
+
+pub(crate) fn finalize_program(
+    entry_file: Option<Arc<Path>>,
+    lowered: Result<Vec<Component>, LoweringError>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<ExecutableProgram> {
+    if !diagnostics.is_empty() {
+        return None;
+    }
+    match lowered {
+        Ok(components) => Some(ExecutableProgram::new(entry_file, components)),
+        Err(err) => {
+            let mut diag = Diagnostic::coded("internal.lowering", err.message, err.span);
+            diag.file = entry_file;
+            diagnostics.push(diag);
+            None
+        }
+    }
+}
+
+fn compile_document(document: &Document, file: Option<&Arc<Path>>) -> CompileResult {
     let diagnostics = document
         .imports
         .iter()
@@ -201,7 +278,7 @@ pub fn compile(document: &Document) -> CompiledModule {
             )
         })
         .collect();
-    compile_with_imports(document, StyleTable::new(), diagnostics, None)
+    compile_with_imports(document, StyleTable::new(), diagnostics, None, file)
 }
 
 fn compile_with_imports(
@@ -209,10 +286,13 @@ fn compile_with_imports(
     imports: StyleTable,
     mut diagnostics: Vec<Diagnostic>,
     trace: Option<&mut style::StyleTrace>,
-) -> CompiledModule {
+    file: Option<&Arc<Path>>,
+) -> CompileResult {
     let visible_styles = style::resolve_definitions(document, imports, &mut diagnostics, trace);
     let mut seen_components = BTreeSet::new();
     let mut components = Vec::new();
+    let mut lowered_components = Vec::new();
+    let mut lowering_error: Option<LoweringError> = None;
 
     for comp in &document.components {
         if !seen_components.insert(comp.name.clone()) {
@@ -221,33 +301,96 @@ fn compile_with_imports(
                 format!("duplicate component `{}`", comp.name),
                 comp.span,
             ));
+            record_lowering_error(
+                &mut lowering_error,
+                format!("duplicate component `{}` during lowering", comp.name),
+                comp.span,
+            );
             continue;
         }
-        components.push(compile_component(comp, &visible_styles, &mut diagnostics));
+        let comp_id = ComponentId::new(components.len());
+        let (compiled_comp, lowered_comp) =
+            compile_component(comp_id, comp, file, &visible_styles, &mut diagnostics);
+        components.push(compiled_comp);
+        match lowered_comp {
+            Ok(component) => lowered_components.push(component),
+            Err(err) => record_lowering_error(&mut lowering_error, err.message, err.span),
+        }
     }
 
-    CompiledModule {
-        components,
-        visible_styles,
-        diagnostics,
+    let lowered = match lowering_error {
+        Some(err) => Err(err),
+        None => Ok(lowered_components),
+    };
+
+    CompileResult {
+        module: CompiledModule {
+            components,
+            visible_styles,
+            diagnostics,
+        },
+        lowered,
     }
 }
 
 #[derive(Debug, Clone)]
 struct PendingField {
+    id: FieldId,
     kind: FieldKind,
     ty: Option<ValueType>,
 }
 
+struct FieldDraft {
+    id: FieldId,
+    name: String,
+    kind: FieldKind,
+    ty: Option<ValueType>,
+    init: Option<TypedExpr>,
+    has_init_ast: bool,
+    span: Span,
+}
+
+struct CheckedExpr {
+    ty: Option<ValueType>,
+    expr: Option<TypedExpr>,
+}
+
+struct ViewLowering {
+    actions: Vec<Action>,
+    bindings: Vec<StyleBinding>,
+    nodes: Vec<ViewNode>,
+    error: Option<LoweringError>,
+}
+
+impl ViewLowering {
+    fn new(error: Option<LoweringError>) -> Self {
+        Self {
+            actions: Vec::new(),
+            bindings: Vec::new(),
+            nodes: Vec::new(),
+            error,
+        }
+    }
+
+    fn fail(&mut self, message: impl Into<String>, span: Span) {
+        record_lowering_error(&mut self.error, message, span);
+    }
+}
+
 fn compile_component(
+    comp_id: ComponentId,
     comp: &ComponentDecl,
+    file: Option<&Arc<Path>>,
     styles: &StyleTable,
     diagnostics: &mut Vec<Diagnostic>,
-) -> CompiledComponent {
+) -> (CompiledComponent, Result<Component, LoweringError>) {
     let mut scope: BTreeMap<String, PendingField> = BTreeMap::new();
     let mut declared_so_far: BTreeMap<String, PendingField> = BTreeMap::new();
     let mut derived_fields: Vec<&FieldDecl> = Vec::new();
-    let mut derived_by_name: BTreeMap<String, &FieldDecl> = BTreeMap::new();
+    let mut derived_by_name: BTreeMap<String, (FieldId, &FieldDecl)> = BTreeMap::new();
+    let mut field_drafts: Vec<FieldDraft> = Vec::new();
+    let mut init_order: Vec<FieldId> = Vec::new();
+    let mut lowering_error: Option<LoweringError> = None;
 
     // Pass 1: validate field uniqueness, type annotations, and prop/state initializers in source order.
     for field in &comp.fields {
@@ -257,8 +400,15 @@ fn compile_component(
                 format!("duplicate field `{}` in component", field.name),
                 field.span,
             ));
+            record_lowering_error(
+                &mut lowering_error,
+                format!("duplicate field `{}` during lowering", field.name),
+                field.span,
+            );
             continue;
         }
+
+        let field_id = FieldId::new(field_drafts.len());
 
         let annotated_ty = match &field.ty {
             Some(name) => match ValueType::from_annotation(name) {
@@ -279,14 +429,16 @@ fn compile_component(
         };
 
         if matches!(field.kind, FieldKind::Prop | FieldKind::State) {
-            let inferred_ty = field
+            init_order.push(field_id);
+            let checked_init = field
                 .init
                 .as_ref()
-                .and_then(|expr| check_expr(expr, &declared_so_far, field.span, diagnostics));
+                .map(|expr| check_expr(expr, &declared_so_far, diagnostics));
 
-            let resolved_ty = match (annotated_ty, inferred_ty) {
-                (Some(ann), Some(inf)) => {
-                    if !is_assignable(ann, inf) {
+            let (resolved_ty, lowered_init) = match (annotated_ty, checked_init) {
+                (Some(ann), Some(checked)) => match coerce_checked(ann, checked) {
+                    Ok(expr) => (Some(ann), expr),
+                    Err(inf) => {
                         diagnostics.push(Diagnostic::coded(
                             "type.mismatch",
                             format!(
@@ -297,11 +449,11 @@ fn compile_component(
                             ),
                             field.span,
                         ));
+                        (Some(ann), None)
                     }
-                    Some(ann)
-                }
-                (Some(ann), None) => Some(ann),
-                (None, Some(inf)) => Some(inf),
+                },
+                (Some(ann), None) => (Some(ann), None),
+                (None, Some(checked)) => (checked.ty, checked.expr),
                 (None, None) => {
                     if field.ty.is_none() && field.init.is_none() {
                         diagnostics.push(Diagnostic::coded(
@@ -313,27 +465,47 @@ fn compile_component(
                             field.span,
                         ));
                     }
-                    None
+                    (None, None)
                 }
             };
 
             let pending = PendingField {
+                id: field_id,
                 kind: field.kind,
                 ty: resolved_ty,
             };
             scope.insert(field.name.clone(), pending.clone());
             declared_so_far.insert(field.name.clone(), pending);
+            field_drafts.push(FieldDraft {
+                id: field_id,
+                name: field.name.clone(),
+                kind: field.kind,
+                ty: resolved_ty,
+                init: lowered_init,
+                has_init_ast: field.init.is_some(),
+                span: field.span,
+            });
         } else {
             // Do NOT invent a provisional Int type for unannotated derived fields.
             scope.insert(
                 field.name.clone(),
                 PendingField {
+                    id: field_id,
                     kind: FieldKind::Derived,
                     ty: annotated_ty,
                 },
             );
+            field_drafts.push(FieldDraft {
+                id: field_id,
+                name: field.name.clone(),
+                kind: FieldKind::Derived,
+                ty: annotated_ty,
+                init: None,
+                has_init_ast: field.init.is_some(),
+                span: field.span,
+            });
             derived_fields.push(field);
-            derived_by_name.insert(field.name.clone(), field);
+            derived_by_name.insert(field.name.clone(), (field_id, field));
         }
     }
 
@@ -358,26 +530,49 @@ fn compile_component(
 
     let (topo_order, cyclic_nodes) =
         analyze_derived_graph(&derived_fields, &derived_deps, diagnostics);
+    if !cyclic_nodes.is_empty() {
+        record_lowering_error(
+            &mut lowering_error,
+            format!(
+                "cyclic derived fields in component `{}` during lowering",
+                comp.name
+            ),
+            comp.span,
+        );
+    }
 
     // Pass 3: type-check derived fields strictly in dependency topological order
     // (dependencies are inferred before dependents so forward-declared derived fields are accurately typed).
     // Cyclic derived fields still have their initializer expressions name-checked so independent
     // undefined identifiers are not hidden behind cycle diagnostics.
     for name in &topo_order {
-        let Some(&field) = derived_by_name.get(name) else {
+        let Some(&(field_id, field)) = derived_by_name.get(name) else {
             continue;
         };
         let Some(init) = &field.init else {
             continue;
         };
 
-        let inferred_ty = check_expr(init, &scope, field.span, diagnostics);
+        let checked = check_expr(init, &scope, diagnostics);
         let is_cyclic = cyclic_nodes.contains(name.as_str());
         let annotated_ty = field.ty.as_deref().and_then(ValueType::from_annotation);
 
-        match (annotated_ty, inferred_ty) {
-            (Some(ann), Some(inf)) => {
-                if !is_assignable(ann, inf) {
+        match annotated_ty {
+            Some(ann) => match coerce_checked(ann, checked) {
+                Ok(expr) => {
+                    if !is_cyclic {
+                        if let Some(draft) = field_drafts.get_mut(field_id.index()) {
+                            draft.init = expr;
+                        } else {
+                            record_lowering_error(
+                                &mut lowering_error,
+                                format!("missing field draft for derived field `{}`", field.name),
+                                field.span,
+                            );
+                        }
+                    }
+                }
+                Err(inf) => {
                     diagnostics.push(Diagnostic::coded(
                         "type.mismatch",
                         format!(
@@ -389,30 +584,48 @@ fn compile_component(
                         field.span,
                     ));
                 }
-            }
-            (None, Some(inf)) if !is_cyclic => {
-                if let Some(entry) = scope.get_mut(&field.name) {
-                    entry.ty = Some(inf);
+            },
+            None => {
+                if !is_cyclic {
+                    if let Some(inf) = checked.ty {
+                        if let Some(entry) = scope.get_mut(&field.name) {
+                            entry.ty = Some(inf);
+                        }
+                        if let Some(draft) = field_drafts.get_mut(field_id.index()) {
+                            draft.ty = Some(inf);
+                            draft.init = checked.expr;
+                        } else {
+                            record_lowering_error(
+                                &mut lowering_error,
+                                format!("missing field draft for derived field `{}`", field.name),
+                                field.span,
+                            );
+                        }
+                    }
                 }
             }
-            _ => {}
         }
     }
 
     // Pass 4: validate view tree elements (per-element positional args, named args, and children)
-    // and collect reactive bindings.
+    // and collect reactive bindings alongside lowered view IR nodes.
     let mut view_bindings = Vec::new();
     let mut node_styles = Vec::new();
+    let mut view_lowering = ViewLowering::new(lowering_error);
+    let mut view_roots = Vec::with_capacity(comp.view.len());
     for (idx, node) in comp.view.iter().enumerate() {
-        validate_and_collect_view(
+        if let Some(root_id) = validate_and_collect_view(
             node,
             &format!("view[{idx}]"),
             &scope,
             &mut view_bindings,
             styles,
             &mut node_styles,
+            &mut view_lowering,
             diagnostics,
-        );
+        ) {
+            view_roots.push(root_id);
+        }
     }
 
     match comp.view_state {
@@ -422,6 +635,13 @@ fn compile_component(
                 format!("component `{}` has no `view` block", comp.name),
                 Span::new(comp.span.start, comp.span.end),
             ));
+            view_lowering.fail(
+                format!(
+                    "component `{}` has no `view` block during lowering",
+                    comp.name
+                ),
+                comp.span,
+            );
         }
         ViewBlockState::Present if comp.view.is_empty() => {
             diagnostics.push(Diagnostic::coded(
@@ -429,9 +649,114 @@ fn compile_component(
                 format!("component `{}` has an empty `view` block", comp.name),
                 Span::new(comp.span.start, comp.span.end),
             ));
+            view_lowering.fail(
+                format!(
+                    "component `{}` has an empty `view` block during lowering",
+                    comp.name
+                ),
+                comp.span,
+            );
         }
-        ViewBlockState::Present | ViewBlockState::Malformed => {}
+        ViewBlockState::Malformed => {
+            view_lowering.fail(
+                format!(
+                    "component `{}` has a malformed `view` block during lowering",
+                    comp.name
+                ),
+                comp.span,
+            );
+        }
+        ViewBlockState::Present => {
+            if view_roots.len() != comp.view.len() {
+                view_lowering.fail(
+                    format!(
+                        "component `{}` failed to lower one or more view roots",
+                        comp.name
+                    ),
+                    comp.span,
+                );
+            }
+        }
     }
+
+    let mut derived_order_ids = Vec::with_capacity(topo_order.len());
+    for name in &topo_order {
+        if let Some(entry) = scope.get(name) {
+            derived_order_ids.push(entry.id);
+        } else {
+            view_lowering.fail(
+                format!("derived field `{name}` missing from scope during lowering"),
+                comp.span,
+            );
+        }
+    }
+
+    let mut lowered_fields = Vec::with_capacity(field_drafts.len());
+    for draft in field_drafts {
+        let Some(ty) = draft.ty else {
+            view_lowering.fail(
+                format!("field `{}` has unresolved type during lowering", draft.name),
+                draft.span,
+            );
+            continue;
+        };
+        if draft.has_init_ast && draft.init.is_none() {
+            view_lowering.fail(
+                format!("failed to lower initializer for field `{}`", draft.name),
+                draft.span,
+            );
+            continue;
+        }
+        if draft.kind == FieldKind::Derived && draft.init.is_none() {
+            view_lowering.fail(
+                format!(
+                    "derived field `{}` has no lowered initializer during lowering",
+                    draft.name
+                ),
+                draft.span,
+            );
+            continue;
+        }
+        let mut dep_ids = Vec::new();
+        if draft.kind == FieldKind::Derived {
+            if let Some(names) = derived_deps.get(&draft.name) {
+                dep_ids.reserve(names.len());
+                for dep_name in names {
+                    if let Some(dep_entry) = scope.get(dep_name) {
+                        dep_ids.push(dep_entry.id);
+                    } else {
+                        view_lowering.fail(
+                            format!(
+                                "derived dependency `{dep_name}` of `{}` missing from scope",
+                                draft.name
+                            ),
+                            draft.span,
+                        );
+                    }
+                }
+            }
+        }
+        lowered_fields.push(Field::new(
+            draft.id, draft.name, draft.kind, ty, draft.init, dep_ids, draft.span,
+        ));
+    }
+
+    let lowered_component = match view_lowering.error {
+        Some(err) => Err(err),
+        None => Ok(Component::new(
+            comp_id,
+            comp.name.clone(),
+            file.cloned(),
+            comp.span,
+            lowered_fields,
+            init_order,
+            derived_order_ids,
+            view_lowering.actions,
+            view_lowering.bindings,
+            view_lowering.nodes,
+            view_roots,
+        )),
+    };
 
     let reactive_fields = scope
         .into_iter()
@@ -446,74 +771,187 @@ fn compile_component(
         })
         .collect();
 
-    CompiledComponent {
-        name: comp.name.clone(),
-        reactive_fields,
-        derived_deps,
-        derived_order: topo_order,
-        view_bindings,
-        node_styles,
-    }
+    (
+        CompiledComponent {
+            name: comp.name.clone(),
+            reactive_fields,
+            derived_deps,
+            derived_order: topo_order,
+            view_bindings,
+            node_styles,
+        },
+        lowered_component,
+    )
 }
 
-fn is_assignable(target: ValueType, value: ValueType) -> bool {
-    target == value || (target == ValueType::Float && value == ValueType::Int)
+/// Single implementation of assignability and implicit int-to-float coercion.
+/// Returns `Err(value_ty)` when `value_ty` is not assignable to `target`, or
+/// `Ok(expr)` with an explicit [`TypedExprKind::IntToFloat`] node wrapping the
+/// complete expression whenever `target == Float && value_ty == Int`.
+fn coerce_checked(target: ValueType, checked: CheckedExpr) -> Result<Option<TypedExpr>, ValueType> {
+    let Some(value_ty) = checked.ty else {
+        return Ok(None);
+    };
+    if target == value_ty {
+        Ok(checked.expr)
+    } else if target == ValueType::Float && value_ty == ValueType::Int {
+        Ok(checked.expr.map(|expr| {
+            let span = expr.span();
+            TypedExpr::new(
+                ValueType::Float,
+                span,
+                TypedExprKind::IntToFloat(Box::new(expr)),
+            )
+        }))
+    } else {
+        Err(value_ty)
+    }
 }
 
 fn check_expr(
     expr: &Expr,
     scope: &BTreeMap<String, PendingField>,
-    span: Span,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Option<ValueType> {
-    match expr {
-        Expr::Int(_) => Some(ValueType::Int),
-        Expr::Float(_) => Some(ValueType::Float),
-        Expr::Bool(_) => Some(ValueType::Bool),
-        Expr::String(_) => {
-            let mut refs = Vec::new();
-            expr.collect_identifiers(&mut refs);
-            for ident in refs {
-                if !scope.contains_key(&ident) {
-                    diagnostics.push(Diagnostic::coded(
-                        "name.undefined",
-                        format!("undefined identifier `{ident}` in string interpolation"),
-                        span,
-                    ));
+) -> CheckedExpr {
+    match &expr.kind {
+        ExprKind::Int(v) => CheckedExpr {
+            ty: Some(ValueType::Int),
+            expr: Some(TypedExpr::new(
+                ValueType::Int,
+                expr.span,
+                TypedExprKind::Int(*v),
+            )),
+        },
+        ExprKind::Float(v) => CheckedExpr {
+            ty: Some(ValueType::Float),
+            expr: Some(TypedExpr::new(
+                ValueType::Float,
+                expr.span,
+                TypedExprKind::Float(*v),
+            )),
+        },
+        ExprKind::Bool(v) => CheckedExpr {
+            ty: Some(ValueType::Bool),
+            expr: Some(TypedExpr::new(
+                ValueType::Bool,
+                expr.span,
+                TypedExprKind::Bool(*v),
+            )),
+        },
+        ExprKind::Error => CheckedExpr {
+            ty: None,
+            expr: None,
+        },
+        ExprKind::String(lit) => {
+            let mut has_interpolation = false;
+            let mut all_resolved = true;
+            let mut parts: Vec<TemplatePart> = Vec::new();
+            for seg in lit.segments() {
+                match seg {
+                    StringSegment::Literal(text) => {
+                        if let Some(TemplatePart::Literal(prev)) = parts.last_mut() {
+                            prev.push_str(text);
+                        } else if !text.is_empty() {
+                            parts.push(TemplatePart::Literal(text.to_string()));
+                        }
+                    }
+                    StringSegment::Interpolation { name, span } => {
+                        has_interpolation = true;
+                        match scope.get(name) {
+                            Some(field) => {
+                                parts.push(TemplatePart::Field {
+                                    field: field.id,
+                                    span,
+                                });
+                            }
+                            None => {
+                                diagnostics.push(Diagnostic::coded(
+                                    "name.undefined",
+                                    format!(
+                                        "undefined identifier `{name}` in string interpolation"
+                                    ),
+                                    span,
+                                ));
+                                all_resolved = false;
+                            }
+                        }
+                    }
                 }
             }
-            Some(ValueType::String)
+            let typed = if !all_resolved {
+                None
+            } else if has_interpolation {
+                Some(TypedExpr::new(
+                    ValueType::String,
+                    expr.span,
+                    TypedExprKind::Template(parts),
+                ))
+            } else {
+                Some(TypedExpr::new(
+                    ValueType::String,
+                    expr.span,
+                    TypedExprKind::String(lit.value.clone()),
+                ))
+            };
+            CheckedExpr {
+                ty: Some(ValueType::String),
+                expr: typed,
+            }
         }
-        Expr::Ident(name) => match scope.get(name) {
-            Some(field) => field.ty,
+        ExprKind::Ident(name) => match scope.get(name) {
+            Some(field) => CheckedExpr {
+                ty: field.ty,
+                expr: field
+                    .ty
+                    .map(|ty| TypedExpr::new(ty, expr.span, TypedExprKind::FieldRead(field.id))),
+            },
             None => {
                 diagnostics.push(Diagnostic::coded(
                     "name.undefined",
                     format!("undefined identifier `{name}`"),
-                    span,
+                    expr.span,
                 ));
-                None
+                CheckedExpr {
+                    ty: None,
+                    expr: None,
+                }
             }
         },
-        Expr::Binary { op, lhs, rhs } => {
-            let l = check_expr(lhs, scope, span, diagnostics);
-            let r = check_expr(rhs, scope, span, diagnostics);
-            match (l, r) {
+        ExprKind::Binary { op, lhs, rhs } => {
+            let l = check_expr(lhs, scope, diagnostics);
+            let r = check_expr(rhs, scope, diagnostics);
+            match (l.ty, r.ty) {
                 (Some(lt), Some(rt)) => {
                     if lt.is_numeric() && rt.is_numeric() {
                         if matches!(op, BinOp::Div)
-                            && matches!(rhs.as_ref(), Expr::Int(0) | Expr::Float(0.0))
+                            && matches!(rhs.kind, ExprKind::Int(0) | ExprKind::Float(0.0))
                         {
                             diagnostics.push(Diagnostic::coded(
                                 "number.division_by_zero",
                                 "division by zero",
-                                span,
+                                expr.span,
                             ));
                         }
-                        if lt == ValueType::Float || rt == ValueType::Float {
-                            Some(ValueType::Float)
+                        let result_ty = if lt == ValueType::Float || rt == ValueType::Float {
+                            ValueType::Float
                         } else {
-                            Some(ValueType::Int)
+                            ValueType::Int
+                        };
+                        let typed = match (l.expr, r.expr) {
+                            (Some(lhs_ir), Some(rhs_ir)) => Some(TypedExpr::new(
+                                result_ty,
+                                expr.span,
+                                TypedExprKind::Binary {
+                                    op: *op,
+                                    lhs: Box::new(lhs_ir),
+                                    rhs: Box::new(rhs_ir),
+                                },
+                            )),
+                            _ => None,
+                        };
+                        CheckedExpr {
+                            ty: Some(result_ty),
+                            expr: typed,
                         }
                     } else {
                         diagnostics.push(Diagnostic::coded(
@@ -523,21 +961,30 @@ fn check_expr(
                                 lt.label(),
                                 rt.label()
                             ),
-                            span,
+                            expr.span,
                         ));
-                        None
+                        CheckedExpr {
+                            ty: None,
+                            expr: None,
+                        }
                     }
                 }
-                _ => None,
+                _ => CheckedExpr {
+                    ty: None,
+                    expr: None,
+                },
             }
         }
-        Expr::ActionBlock(_) => {
+        ExprKind::ActionBlock(_) => {
             diagnostics.push(Diagnostic::coded(
                 "action.context",
                 "action block is only valid in event handlers such as `on_click`",
-                span,
+                expr.span,
             ));
-            None
+            CheckedExpr {
+                ty: None,
+                expr: None,
+            }
         }
     }
 }
@@ -666,6 +1113,7 @@ fn analyze_derived_graph<'a>(
     (order, cyclic)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_and_collect_view(
     node: &ElementNode,
     path: &str,
@@ -673,8 +1121,9 @@ fn validate_and_collect_view(
     out: &mut Vec<ViewBinding>,
     styles: &StyleTable,
     node_styles: &mut Vec<ResolvedStyle>,
+    lowering: &mut ViewLowering,
     diagnostics: &mut Vec<Diagnostic>,
-) {
+) -> Option<NodeId> {
     let spec = lookup_builtin_element(&node.tag);
     if let Some(spec) = &spec {
         let count = node.positional_args.len();
@@ -688,6 +1137,10 @@ fn validate_and_collect_view(
                 ),
                 node.span,
             ));
+            lowering.fail(
+                format!("invalid positional arity on element `{}`", node.tag),
+                node.span,
+            );
         }
         if !spec.allows_children && !node.children.is_empty() {
             diagnostics.push(Diagnostic::coded(
@@ -695,6 +1148,10 @@ fn validate_and_collect_view(
                 format!("element `{}` does not accept child elements", node.tag),
                 node.span,
             ));
+            lowering.fail(
+                format!("unexpected children on element `{}`", node.tag),
+                node.span,
+            );
         }
     } else {
         diagnostics.push(Diagnostic::coded(
@@ -706,17 +1163,47 @@ fn validate_and_collect_view(
             ),
             node.span,
         ));
+        lowering.fail(
+            format!("unknown element `{}` during lowering", node.tag),
+            node.span,
+        );
     }
 
     let mut refs = Vec::new();
-    for arg in &node.positional_args {
-        check_expr(arg, scope, node.span, diagnostics);
+    let mut label: Option<TypedExpr> = None;
+    let expects_label = matches!(
+        spec.map(|s| s.kind),
+        Some(BuiltinElement::Text | BuiltinElement::Button)
+    );
+    for (pos_idx, arg) in node.positional_args.iter().enumerate() {
+        let checked = check_expr(arg, scope, diagnostics);
         arg.collect_identifiers(&mut refs);
+        if pos_idx == 0 && expects_label {
+            if let Some(expr) = checked.expr {
+                label = Some(expr);
+            } else {
+                lowering.fail(
+                    format!("failed to lower label expression on `{}`", node.tag),
+                    arg.span,
+                );
+            }
+        }
+    }
+    if expects_label && label.is_none() {
+        lowering.fail(
+            format!("element `{}` is missing a lowered label", node.tag),
+            node.span,
+        );
     }
 
     let mut seen_named = BTreeSet::new();
     let style = style::element_style(node, spec.map(|s| s.kind), styles, diagnostics);
     node_styles.push(style);
+    let mut align: Option<Align> = None;
+    let mut gap: Option<TypedExpr> = None;
+    let mut on_click: Option<ActionId> = None;
+    let mut surviving_bindings: BTreeMap<usize, BindingId> = BTreeMap::new();
+    let mut node_bindings: Vec<BindingId> = Vec::new();
     for (index, arg) in node.named_args.iter().enumerate() {
         if !seen_named.insert(arg.name.as_str()) {
             diagnostics.push(Diagnostic::coded(
@@ -724,6 +1211,10 @@ fn validate_and_collect_view(
                 format!("duplicate argument `{}`", arg.name),
                 arg.span,
             ));
+            lowering.fail(
+                format!("duplicate argument `{}` during lowering", arg.name),
+                arg.span,
+            );
         }
 
         let mut supported_on_element = true;
@@ -740,40 +1231,63 @@ fn validate_and_collect_view(
                     arg.span,
                 ));
                 supported_on_element = false;
+                lowering.fail(
+                    format!(
+                        "unsupported argument `{}` on `{}` during lowering",
+                        arg.name, node.tag
+                    ),
+                    arg.span,
+                );
             }
         }
 
         match arg.name.as_str() {
             "align" => {
                 if supported_on_element {
-                    check_enum_arg(
+                    if let Some(val) = check_enum_arg(
                         &arg.name,
                         &arg.value,
                         VALID_ALIGN_VALUES,
                         scope,
                         arg.span,
                         diagnostics,
-                    );
-                } else if !matches!(arg.value, Expr::Ident(_)) {
-                    check_expr(&arg.value, scope, arg.span, diagnostics);
+                    ) {
+                        if let Some(parsed) = Align::from_name(val) {
+                            align = Some(parsed);
+                        } else {
+                            lowering.fail(
+                                format!("unrecognized `align` value `{val}` during lowering"),
+                                arg.value.span,
+                            );
+                        }
+                    } else {
+                        lowering.fail("failed to lower `align` argument", arg.span);
+                    }
+                } else if !matches!(arg.value.kind, ExprKind::Ident(_)) {
+                    check_expr(&arg.value, scope, diagnostics);
                 }
             }
             "weight" => {
                 if supported_on_element {
-                    check_enum_arg(
+                    if check_enum_arg(
                         &arg.name,
                         &arg.value,
                         VALID_WEIGHT_VALUES,
                         scope,
                         arg.span,
                         diagnostics,
-                    );
-                } else if !matches!(arg.value, Expr::Ident(_)) {
-                    check_expr(&arg.value, scope, arg.span, diagnostics);
+                    )
+                    .is_none()
+                    {
+                        lowering.fail("failed to lower `weight` argument", arg.span);
+                    }
+                } else if !matches!(arg.value.kind, ExprKind::Ident(_)) {
+                    check_expr(&arg.value, scope, diagnostics);
                 }
             }
             "gap" | "padding" | "width" | "height" | "size" => {
-                if let Some(ty) = check_expr(&arg.value, scope, arg.span, diagnostics) {
+                let checked = check_expr(&arg.value, scope, diagnostics);
+                if let Some(ty) = checked.ty {
                     if supported_on_element && !ty.is_numeric() {
                         diagnostics.push(Diagnostic::coded(
                             "type.mismatch",
@@ -784,23 +1298,68 @@ fn validate_and_collect_view(
                             ),
                             arg.span,
                         ));
+                        lowering.fail(
+                            format!("non-numeric argument `{}` during lowering", arg.name),
+                            arg.span,
+                        );
                     }
+                } else {
+                    lowering.fail(
+                        format!("failed to type-check argument `{}`", arg.name),
+                        arg.span,
+                    );
                 }
-                if arg.name == "gap"
-                    || [
-                        style.padding_x,
-                        style.padding_y,
-                        style.width,
-                        style.height,
-                        style.size,
-                    ]
-                    .contains(&Some(StyleLength::Argument(index)))
+                if arg.name == "gap" {
+                    arg.value.collect_identifiers(&mut refs);
+                    if supported_on_element {
+                        if let Some(expr) = checked.expr {
+                            gap = Some(expr);
+                        } else {
+                            lowering.fail("failed to lower `gap` expression", arg.span);
+                        }
+                    }
+                } else if [
+                    style.padding_x,
+                    style.padding_y,
+                    style.width,
+                    style.height,
+                    style.size,
+                ]
+                .contains(&Some(StyleLength::Argument(index)))
                 {
                     arg.value.collect_identifiers(&mut refs);
+                    if let Some(expr) = checked.expr {
+                        let binding_id = BindingId::new(lowering.bindings.len());
+                        lowering.bindings.push(StyleBinding::new(
+                            binding_id,
+                            arg.name.clone(),
+                            index,
+                            expr,
+                            arg.span,
+                        ));
+                        surviving_bindings.insert(index, binding_id);
+                        node_bindings.push(binding_id);
+                    } else {
+                        lowering.fail(
+                            format!("failed to lower surviving style argument `{}`", arg.name),
+                            arg.span,
+                        );
+                    }
                 }
             }
             "on_click" => {
-                validate_action(&arg.value, scope, arg.span, diagnostics);
+                let lowered_assignments = validate_action(&arg.value, scope, arg.span, diagnostics);
+                if supported_on_element {
+                    if let Some(assignments) = lowered_assignments {
+                        let action_id = ActionId::new(lowering.actions.len());
+                        lowering
+                            .actions
+                            .push(Action::new(action_id, assignments, arg.value.span));
+                        on_click = Some(action_id);
+                    } else {
+                        lowering.fail("failed to lower `on_click` action", arg.span);
+                    }
+                }
             }
             other => {
                 if supported_on_element {
@@ -809,8 +1368,12 @@ fn validate_and_collect_view(
                         format!("unknown argument `{other}`"),
                         arg.span,
                     ));
+                    lowering.fail(
+                        format!("unknown argument `{other}` during lowering"),
+                        arg.span,
+                    );
                 }
-                check_expr(&arg.value, scope, arg.span, diagnostics);
+                check_expr(&arg.value, scope, diagnostics);
             }
         }
     }
@@ -824,39 +1387,116 @@ fn validate_and_collect_view(
         });
     }
 
+    let map_length = |slot: Option<StyleLength>,
+                      lowering: &mut ViewLowering|
+     -> Option<NodeLength> {
+        match slot {
+            None => None,
+            Some(StyleLength::Px(px)) => Some(NodeLength::Px(px)),
+            Some(StyleLength::Argument(orig_index)) => match surviving_bindings.get(&orig_index) {
+                Some(&binding_id) => Some(NodeLength::Binding(binding_id)),
+                None => {
+                    lowering.fail(
+                        format!(
+                            "surviving style argument index {orig_index} on `{}` has no lowered binding",
+                            node.tag
+                        ),
+                        node.span,
+                    );
+                    None
+                }
+            },
+        }
+    };
+    let node_style = NodeStyle::new(
+        map_length(style.padding_x, lowering),
+        map_length(style.padding_y, lowering),
+        map_length(style.width, lowering),
+        map_length(style.height, lowering),
+        style.bg,
+        style.hover_bg,
+        style.radius,
+        style.border,
+        map_length(style.size, lowering),
+        style.weight,
+        style.color,
+    );
+
+    let node_id = spec.map(|spec| {
+        let id = NodeId::new(lowering.nodes.len());
+        lowering.nodes.push(ViewNode::new(
+            id,
+            spec.kind,
+            path.to_string(),
+            node.span,
+            node_style,
+            align,
+            gap,
+            label,
+            on_click,
+            Vec::new(),
+            node_bindings,
+        ));
+        id
+    });
+
+    let mut child_ids = Vec::with_capacity(node.children.len());
     for (idx, child) in node.children.iter().enumerate() {
-        validate_and_collect_view(
+        if let Some(child_id) = validate_and_collect_view(
             child,
             &format!("{path}.{idx}"),
             scope,
             out,
             styles,
             node_styles,
+            lowering,
             diagnostics,
-        );
+        ) {
+            child_ids.push(child_id);
+        }
     }
+
+    if let Some(id) = node_id {
+        if child_ids.len() != node.children.len() {
+            lowering.fail(
+                format!("failed to lower child node of `{}`", node.tag),
+                node.span,
+            );
+        } else if let Some(slot) = lowering.nodes.get_mut(id.index()) {
+            slot.set_children(child_ids);
+        } else {
+            lowering.fail(
+                format!("missing view node slot for `{}` during lowering", node.tag),
+                node.span,
+            );
+        }
+    }
+
+    node_id
 }
 
-fn check_enum_arg(
+fn check_enum_arg<'a>(
     arg_name: &str,
-    expr: &Expr,
+    expr: &'a Expr,
     allowed: &[&str],
     scope: &BTreeMap<String, PendingField>,
-    span: Span,
+    arg_span: Span,
     diagnostics: &mut Vec<Diagnostic>,
-) {
-    match expr {
-        Expr::Ident(val) if allowed.contains(&val.as_str()) => {}
-        Expr::Ident(val) => {
+) -> Option<&'a str> {
+    match &expr.kind {
+        ExprKind::Ident(val) if allowed.contains(&val.as_str()) => Some(val.as_str()),
+        ExprKind::Ident(val) => {
             diagnostics.push(Diagnostic::coded(
                 "argument.enum",
                 format!(
                     "invalid value `{val}` for `{arg_name}` (allowed: {})",
                     allowed.join(", ")
                 ),
-                span,
+                expr.span,
             ));
+            None
         }
+        ExprKind::Error => None,
         _ => {
             diagnostics.push(Diagnostic::coded(
                 "argument.enum",
@@ -864,9 +1504,10 @@ fn check_enum_arg(
                     "argument `{arg_name}` expects one of: {}",
                     allowed.join(", ")
                 ),
-                span,
+                arg_span,
             ));
-            check_expr(expr, scope, span, diagnostics);
+            check_expr(expr, scope, diagnostics);
+            None
         }
     }
 }
@@ -874,20 +1515,23 @@ fn check_enum_arg(
 fn validate_action(
     expr: &Expr,
     scope: &BTreeMap<String, PendingField>,
-    span: Span,
+    arg_span: Span,
     diagnostics: &mut Vec<Diagnostic>,
-) {
-    match expr {
-        Expr::ActionBlock(stmts) => {
+) -> Option<Vec<Assignment>> {
+    match &expr.kind {
+        ExprKind::ActionBlock(stmts) => {
+            let mut assignments = Vec::with_capacity(stmts.len());
+            let mut all_lowered = true;
             for stmt in stmts {
-                let rhs_ty = check_expr(&stmt.value, scope, stmt.span, diagnostics);
+                let checked = check_expr(&stmt.value, scope, diagnostics);
                 match scope.get(&stmt.target) {
                     None => {
                         diagnostics.push(Diagnostic::coded(
                             "name.undefined",
                             format!("cannot assign to undefined field `{}`", stmt.target),
-                            stmt.span,
+                            stmt.target_span,
                         ));
+                        all_lowered = false;
                     }
                     Some(field) if field.kind != FieldKind::State => {
                         diagnostics.push(Diagnostic::coded(
@@ -896,35 +1540,55 @@ fn validate_action(
                                 "cannot mutate {:?} field `{}`; only `state` fields can be assigned",
                                 field.kind, stmt.target
                             ),
-                            stmt.span,
+                            stmt.target_span,
                         ));
+                        all_lowered = false;
                     }
                     Some(field) => {
-                        if let (Some(target_ty), Some(rhs_ty)) = (field.ty, rhs_ty) {
-                            if !is_assignable(target_ty, rhs_ty) {
-                                diagnostics.push(Diagnostic::coded(
-                                    "type.mismatch",
-                                    format!(
-                                        "cannot assign `{}` value to `state {}: {}`",
-                                        rhs_ty.label(),
-                                        stmt.target,
-                                        target_ty.label()
-                                    ),
-                                    stmt.span,
-                                ));
+                        if let Some(target_ty) = field.ty {
+                            match coerce_checked(target_ty, checked) {
+                                Ok(Some(value)) => {
+                                    assignments.push(Assignment::new(
+                                        field.id,
+                                        stmt.target_span,
+                                        value,
+                                        stmt.span,
+                                    ));
+                                }
+                                Ok(None) => {
+                                    all_lowered = false;
+                                }
+                                Err(rhs_ty) => {
+                                    diagnostics.push(Diagnostic::coded(
+                                        "type.mismatch",
+                                        format!(
+                                            "cannot assign `{}` value to `state {}: {}`",
+                                            rhs_ty.label(),
+                                            stmt.target,
+                                            target_ty.label()
+                                        ),
+                                        stmt.span,
+                                    ));
+                                    all_lowered = false;
+                                }
                             }
+                        } else {
+                            all_lowered = false;
                         }
                     }
                 }
             }
+            all_lowered.then_some(assignments)
         }
+        ExprKind::Error => None,
         _ => {
             diagnostics.push(Diagnostic::coded(
                 "action.context",
                 "`on_click` expects an action block such as `{ count = count + 1 }`",
-                span,
+                arg_span,
             ));
-            check_expr(expr, scope, span, diagnostics);
+            check_expr(expr, scope, diagnostics);
+            None
         }
     }
 }
@@ -1345,5 +2009,47 @@ mod tests {
         assert_eq!(d40.len(), 40);
         // Doubling k doubles total diagnostic bytes (strictly linear, not 4x quadratic)
         assert_eq!(bytes40, bytes20 * 2);
+    }
+
+    #[test]
+    fn align_enum_matches_valid_align_values_table() {
+        assert_eq!(VALID_ALIGN_VALUES.len(), 4);
+        for &name in VALID_ALIGN_VALUES {
+            let align = Align::from_name(name).expect("valid align name");
+            assert_eq!(align.label(), name);
+            assert_eq!(align.to_string(), name);
+        }
+        assert!(Align::from_name("middle").is_none());
+    }
+
+    #[test]
+    fn internal_lowering_failure_preserves_validation_invariant_without_panicking() {
+        let entry: Arc<Path> = Arc::from(Path::new("app.wf"));
+        let mut diagnostics = Vec::new();
+        let err = LoweringError::new("simulated unlowerable construct `Demo`", Span::new(4, 10));
+        let program = finalize_program(Some(Arc::clone(&entry)), Err(err), &mut diagnostics);
+        assert!(program.is_none());
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "internal.lowering");
+        assert_eq!(diagnostics[0].span, Span::new(4, 10));
+        assert_eq!(diagnostics[0].file.as_deref(), Some(Path::new("app.wf")));
+        assert!(!diagnostics[0].message.is_empty());
+        assert_eq!(program.is_some(), diagnostics.is_empty());
+
+        // When diagnostics are already non-empty, lowering errors do not append `internal.lowering`.
+        let mut existing = vec![Diagnostic::coded(
+            "name.undefined",
+            "missing",
+            Span::new(0, 1),
+        )];
+        let program2 = finalize_program(
+            None,
+            Err(LoweringError::new("ignored", Span::new(0, 1))),
+            &mut existing,
+        );
+        assert!(program2.is_none());
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].code, "name.undefined");
+        assert_eq!(program2.is_some(), existing.is_empty());
     }
 }

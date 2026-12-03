@@ -1,0 +1,41 @@
+//! Windowless runtime engine for Weft components.
+//!
+//! This crate is workspace-internal and windowless: it owns component instantiation,
+//! reactive evaluation and string memory budgets, frame preparation, committed-input
+//! coordination, and hot-reload state migration without depending on any windowing,
+//! GPU, or font stack. Text measurement is injected by the host.
+//!
+//! Its API is not stable, and there is no embedding API until a second host exists
+//! (M2.5 plan decision).
+
+mod coordinator;
+mod frame;
+mod live;
+mod reload;
+mod value;
+
+#[cfg(test)]
+mod baseline_tests;
+#[cfg(test)]
+mod reload_tests;
+#[cfg(test)]
+mod tests;
+
+use std::io::{self, Write};
+
+pub use coordinator::{
+    drive_window_redraw, AppExit, FrameCoordinator, RedrawHost, RenderStepOutcome,
+};
+#[cfg(feature = "test-support")]
+pub use frame::{build_frame, HitButton};
+pub use frame::{prepare_frame, PreparedFrame, PreparedNode, DEFAULT_MAX_FRAME_TEXT_BYTES};
+pub use live::LiveComponent;
+pub use reload::{ReloadUpdate, Revision};
+
+pub(crate) fn write_diag_safe(writer: &mut impl Write, message: &str) {
+    match writeln!(writer, "{message}") {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(_) => {}
+    }
+}

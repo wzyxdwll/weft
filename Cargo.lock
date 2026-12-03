@@ -2535,9 +2535,9 @@ name = "weft-cli"
 version = "0.1.0"
 dependencies = [
  "weft-compiler",
+ "weft-engine",
  "weft-layout",
  "weft-render",
- "weft-runtime",
  "weft-syntax",
  "winit",
 ]
@@ -2546,6 +2546,17 @@ dependencies = [
 name = "weft-compiler"
 version = "0.1.0"
 dependencies = [
+ "weft-syntax",
+]
+
+[[package]]
+name = "weft-engine"
+version = "0.1.0"
+dependencies = [
+ "weft-compiler",
+ "weft-layout",
+ "weft-render",
+ "weft-runtime",
  "weft-syntax",
 ]
 

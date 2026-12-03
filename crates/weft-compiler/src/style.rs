@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use weft_syntax::{Diagnostic, Document, ElementNode, Expr, Rgba8, Span, StyleEntry, StyleValue};
+use weft_syntax::{
+    Diagnostic, Document, ElementNode, ExprKind, Rgba8, Span, StyleEntry, StyleValue,
+};
 
 use crate::{BuiltinElement, Number};
 
@@ -21,6 +23,16 @@ pub enum StyleWeight {
     Regular,
     Medium,
     Bold,
+}
+
+impl StyleWeight {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Medium => "medium",
+            Self::Bold => "bold",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -309,7 +321,10 @@ fn property(
     scope: &StyleTable,
     modifier: bool,
 ) -> Result<ResolvedStyle, PropertyError> {
-    use StyleValue::{Bool, Color, Name, Number};
+    use StyleValue::{Bool, Color, Error, Name, Number};
+    if entry.args.iter().any(|arg| matches!(arg, Error)) {
+        return Ok(ResolvedStyle::default());
+    }
     let mut style = ResolvedStyle::default();
     match (entry.name.as_str(), entry.args.as_slice()) {
         ("padding" | "padding_x" | "padding_y" | "width" | "height" | "size", [Number(n)]) => {
@@ -390,19 +405,22 @@ pub(crate) fn element_style(
     for (i, arg) in node.named_args.iter().enumerate() {
         match arg.name.as_str() {
             "padding" | "width" | "height" | "size" | "gap" => {
-                let px = Number::constant(&arg.value).and_then(|value| {
-                    value
-                        .map(|n| PixelRange::for_property(&arg.name).check(n.as_f64()))
-                        .transpose()
-                });
+                let px = match Number::constant(&arg.value) {
+                    Ok(Some(n)) => PixelRange::for_property(&arg.name)
+                        .check(n.as_f64())
+                        .map(Some)
+                        .map_err(|e| (e, arg.span)),
+                    Ok(None) => Ok(None),
+                    Err((e, span)) => Err((e, span)),
+                };
                 let value = match px {
                     Ok(Some(px)) => StyleLength::Px(px),
                     Ok(None) => StyleLength::Argument(i),
-                    Err(e) => {
+                    Err((e, span)) => {
                         diagnostics.push(Diagnostic::coded(
                             "style.value",
                             format!("argument `{}`: {e}", arg.name),
-                            arg.span,
+                            span,
                         ));
                         continue;
                     }
@@ -412,7 +430,7 @@ pub(crate) fn element_style(
                 }
             }
             "weight" => {
-                if let Expr::Ident(s) = &arg.value {
+                if let ExprKind::Ident(s) = &arg.value.kind {
                     style.weight = match s.as_str() {
                         "regular" => Some(StyleWeight::Regular),
                         "medium" => Some(StyleWeight::Medium),

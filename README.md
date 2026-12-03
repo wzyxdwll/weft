@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **Experimental prototype · M0–M2b**. The desktop GPU counter is a two-file `.wf` program. The compiler resolves style inheritance and imports. Signals, Taffy and Vello update the native window.
+> **Experimental prototype · M0–M2.5**. The desktop GPU counter is a two-file `.wf` program. The compiler validates the module graph, resolves style inheritance and imports, and produces an executable program. A windowless engine evaluates it with Signals and Taffy, and Vello paints the native window.
 
 **Weft** is an open-source (**MIT OR Apache-2.0**) effort to build a **GPU-first declarative UI framework** and dedicated **`.wf` UI language** in **Rust**, targeting desktop productivity tools, data-intensive software, and cross-platform apps.
 
@@ -25,7 +25,7 @@ cargo run --locked -p weft-cli -- dev examples/counter/app.wf
 # Run syntax + semantic diagnostics (types, cycles, undefined names, derived mutation)
 cargo run --locked -p weft-cli -- check examples/counter/app.wf
 
-# Inspect the entry AST or the resolved style and dependency IR
+# Inspect the entry AST or the validated executable IR
 cargo run --locked -p weft-cli -- ast examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
@@ -36,7 +36,7 @@ The counter's view and click actions live in [app.wf](examples/counter/app.wf). 
 
 - The four elements are `Column`, `Row`, `Text` and `Button`. Each redraw reads resolved styles and reactive values and rebuilds the layout tree and display list.
 - The M2a and M2b implementations passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Native GPU validation runs locally on Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
-- In `weft dev`, click +1 and change the card background in `styles.wf`. The window repaints with the current count. An invalid save prints a file diagnostic and the buttons keep working. M3 covers themes, component composition, input and scrolling. See the [roadmap](ROADMAP.md).
+- In `weft dev`, click +1 and change the card background in `styles.wf`. The window repaints with the current count. An invalid save prints a file diagnostic and the buttons keep working. M2.5 moved execution onto the validated program and a windowless `weft-engine` crate, without changing the language or the visuals. M3 covers themes, component composition, input and scrolling. See the [roadmap](ROADMAP.md).
 
 ## Headless debugging
 
@@ -46,7 +46,7 @@ cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf
 cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf --node 'view[0].3.2' --explain hover_bg
 ```
 
-The first command produces one JSON report. Each diagnostic identifies its file and UTF-8 byte range. The second lists the paths, tags and evaluated labels of the initial frame. The third inspects the Reset button. Its normal fill is `#991b1bff` and its hover fill is `#475569ff`, inherited from `btn` in `styles.wf`. The snapshot includes its layout, content and hit rectangles in logical pixels. Pass `--viewport 480x320` to inspect a different size. See the [machine output contract](docs/architecture.md#machine-readable-debug-output).
+The first command produces one JSON report. Each diagnostic identifies its file and UTF-8 byte range. The second lists the paths, tags and evaluated labels of the initial frame. The third inspects the Reset button. Its normal fill is `#991b1bff` and its hover fill is `#475569ff`, inherited from `btn` in `styles.wf`. The snapshot includes its layout, content and hit rectangles in logical pixels. Pass `--viewport 480x320` to inspect a different size. See the [machine output contract](docs/architecture.md#machine-readable-debug-output). Snapshots open no window and acquire no GPU device. They measure text with the same Parley text engine as the window, which `weft-render` builds only with its `gpu` feature, so building `weft-cli` still compiles the GPU stack.
 
 ---
 
@@ -137,12 +137,16 @@ weft/
 │   ├── weft-layout/     # Flexbox layout wrapper built on `taffy`
 │   ├── weft-render/     # `DisplayList` IR + `gpu` feature (`wgpu`/`vello`/`parley`)
 │   ├── weft-lsp/        # Language server analysis host (transport planned in M10)
-│   └── weft-cli/        # `weft` CLI (`run`, `check`, `ast`, `ir`)
+│   ├── weft-engine/     # Windowless engine: instantiation, evaluation, frames, input, reload
+│   └── weft-cli/        # `weft` CLI and native host (`run`, `dev`, `check`, `ast`, `ir`, `snapshot`)
 ├── examples/
 │   └── counter/         # Native GPU counter (app.wf and styles.wf)
 ├── docs/
 │   ├── architecture.md / architecture.zh-CN.md
-│   └── rfcs/ (0000-template.md, 0001-reactive-scheduling.md, 0002-wf-style-and-modules.md)
+│   ├── language.md / language.zh-CN.md
+│   ├── threat-model.md / threat-model.zh-CN.md
+│   ├── benchmarks/      # Recorded hot-reload timing samples
+│   └── rfcs/ (README.md, 0000-template.md, 0001-reactive-scheduling.md, 0002-wf-style-and-modules.md, 0003-hot-reload-state-identity.md)
 ├── AGENTS.md            # Shared engineering guidelines for AI/human contributors
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md
@@ -155,6 +159,9 @@ weft/
 ## Documentation
 
 - Architecture (Implemented vs Target): [docs/architecture.md](docs/architecture.md)
+- Language Reference: [docs/language.md](docs/language.md)
+- Resource Budgets & Threat Model: [docs/threat-model.md](docs/threat-model.md)
+- RFC Index: [docs/rfcs/README.md](docs/rfcs/README.md)
 - Roadmap (M0–M13): [ROADMAP.md](ROADMAP.md)
 - Contributing Guide: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security Policy: [SECURITY.md](SECURITY.md)

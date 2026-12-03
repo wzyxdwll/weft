@@ -1,0 +1,14 @@
+paint fill_rounded_rect rect=(96.00,66.00,368.00,249.00) radius=16.00 color=#1e293bff
+paint stroke_rounded_rect rect=(96.50,66.50,367.00,248.00) radius=15.50 stroke_width=1.00 color=#334155ff
+paint draw_text rect=(128.00,98.00,304.00,30.00) size=24.00 weight=bold align=center color=#f8fafcff text="Weft Native GPU Counter"
+paint draw_text rect=(201.00,144.00,159.00,45.00) size=36.00 weight=bold align=center color=#38bdf8ff text="Count: 0"
+paint draw_text rect=(198.00,205.00,165.00,19.00) size=15.00 weight=regular align=center color=#94a3b8ff text="Doubled: 0  |  Step: 1"
+paint fill_rounded_rect rect=(136.00,240.00,88.00,43.00) radius=10.00 color=#334155ff
+paint draw_text rect=(148.00,252.00,64.00,19.00) size=15.00 weight=regular align=center color=#f8fafcff text="-1"
+paint fill_rounded_rect rect=(236.00,240.00,88.00,43.00) radius=10.00 color=#0ea5e9ff
+paint draw_text rect=(248.00,252.00,64.00,19.00) size=15.00 weight=regular align=center color=#f8fafcff text="+1"
+paint fill_rounded_rect rect=(336.00,240.00,88.00,43.00) radius=10.00 color=#991b1bff
+paint draw_text rect=(348.00,252.00,64.00,19.00) size=15.00 weight=regular align=center color=#f8fafcff text="Reset"
+hit index=0 rect=(136.00,240.00,88.00,43.00) has_action=true
+hit index=1 rect=(236.00,240.00,88.00,43.00) has_action=true
+hit index=2 rect=(336.00,240.00,88.00,43.00) has_action=true

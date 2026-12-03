@@ -6,6 +6,7 @@ members = [
     "crates/weft-runtime",
     "crates/weft-layout",
     "crates/weft-render",
+    "crates/weft-engine",
     "crates/weft-lsp",
     "crates/weft-cli",
 ]
@@ -28,7 +29,8 @@ weft-syntax = { path = "crates/weft-syntax" }
 weft-compiler = { path = "crates/weft-compiler" }
 weft-runtime = { path = "crates/weft-runtime" }
 weft-layout = { path = "crates/weft-layout" }
-weft-render = { path = "crates/weft-render" }
+weft-render = { path = "crates/weft-render", default-features = false }
+weft-engine = { path = "crates/weft-engine" }
 
 # GPU rendering, text shaping, layout & native windowing (M1)
 taffy = "0.16"

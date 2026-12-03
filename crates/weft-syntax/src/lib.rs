@@ -3,9 +3,9 @@ pub mod lexer;
 pub mod parser;
 
 pub use ast::{
-    parse_string_segments, AssignStmt, BinOp, ComponentDecl, Document, ElementNode, Expr,
-    FieldDecl, FieldKind, ImportDecl, NamedArg, Rgba8, StringSegment, StyleDecl, StyleEntry,
-    StyleValue, ViewBlockState,
+    parse_string_segments, AssignStmt, BinOp, ComponentDecl, Document, ElementNode, Expr, ExprKind,
+    FieldDecl, FieldKind, ImportDecl, NamedArg, Rgba8, StringLiteral, StringSegment,
+    StringSourceMap, StyleDecl, StyleEntry, StyleValue, ViewBlockState,
 };
 pub use lexer::{Lexer, Token, TokenKind};
 pub use parser::{

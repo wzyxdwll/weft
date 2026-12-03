@@ -1,32 +1,30 @@
-use super::*;
+use std::fmt::{self, Write as _};
+use std::path::Path;
+use std::sync::Arc;
+
+use weft_compiler::program::{Component, ComponentId, ViewNode};
+use weft_compiler::{ExecutableProgram, StyleSource};
+use weft_engine::{prepare_frame, LiveComponent, PreparedNode, DEFAULT_MAX_FRAME_TEXT_BYTES};
+use weft_layout::{Rect, Size};
+use weft_render::{run_with_suppressed_panic_hook, FontWeight, TextEngine};
+use weft_syntax::Rgba8;
+
+use super::{INITIAL_WINDOW_LOGICAL_HEIGHT, INITIAL_WINDOW_LOGICAL_WIDTH};
 use crate::args::SnapshotOptions;
 use crate::json::{path_text, span_json, Quoted, SCHEMA_VERSION};
-use std::fmt::Write as _;
-use std::path::Path;
-use weft_compiler::StyleSource;
 
-fn descend<'a, T>(
-    roots: &'a [T],
-    indices: &[usize],
-    children: impl Fn(&T) -> &[T],
-) -> Option<&'a T> {
+fn descend_view<'a>(comp: &'a Component, indices: &[usize]) -> Option<&'a ViewNode> {
     let (&first, rest) = indices.split_first()?;
-    rest.iter()
-        .try_fold(roots.get(first)?, |node, &i| children(node).get(i))
+    let root_id = *comp.view_roots().get(first)?;
+    let node_id = rest
+        .iter()
+        .try_fold(root_id, |id, &i| comp.node(id).children().get(i).copied())?;
+    Some(comp.node(node_id))
 }
 
-fn children(element: &RenderElement) -> &[RenderElement] {
-    match &element.content {
-        RenderContent::Children(nodes) => nodes,
-        RenderContent::Label { .. } => &[],
-    }
-}
-
-fn text_json(element: &RenderElement) -> String {
-    match &element.content {
-        RenderContent::Label { text, .. } => Quoted(text).to_string(),
-        RenderContent::Children(_) => "null".into(),
-    }
+fn text_json(node: PreparedNode<'_>) -> String {
+    node.label_text()
+        .map_or_else(|| "null".into(), |text| Quoted(text).to_string())
 }
 
 fn rect_json(r: Rect) -> String {
@@ -61,24 +59,24 @@ fn source_json(source: Option<&StyleSource>) -> String {
 }
 
 /// A compact preorder index lets a client discover node paths without fetching every box and style.
-fn index_node(out: &mut String, path: &str, node: &RenderElement) -> fmt::Result {
+fn index_node(out: &mut String, path: &str, node: PreparedNode<'_>) -> fmt::Result {
     write!(
         out,
         r#"{{"path":{},"tag":{},"text":{}}}"#,
         Quoted(path),
-        Quoted(node.tag),
+        Quoted(node.tag()),
         text_json(node)
     )?;
-    for (i, child) in children(node).iter().enumerate() {
+    for (i, child) in node.children().enumerate() {
         out.push(',');
         index_node(out, &format!("{path}.{i}"), child)?;
     }
     Ok(())
 }
 
-fn style_json(node: &RenderElement, layout: &LayoutStyle) -> String {
-    let style = node.style;
-    let border = style.border.map_or_else(
+fn style_json(node: PreparedNode<'_>) -> String {
+    let style = node.style();
+    let border = style.border().map_or_else(
         || "null".into(),
         |b| {
             format!(
@@ -88,36 +86,31 @@ fn style_json(node: &RenderElement, layout: &LayoutStyle) -> String {
             )
         },
     );
-    let (size, weight, color) = match &node.content {
-        RenderContent::Children(_) => ("null".to_owned(), "null", None),
-        RenderContent::Label {
-            font_size, weight, ..
-        } => {
+    let (size, weight, color) = match (node.font_size(), node.font_weight()) {
+        (Some(font_size), Some(weight)) => {
             let weight = match weight {
                 FontWeight::Regular => r#""regular""#,
                 FontWeight::Medium => r#""medium""#,
                 FontWeight::Bold => r#""bold""#,
             };
-            (
-                font_size.to_string(),
-                weight,
-                Some(style.color.unwrap_or(Rgba8([255; 4]))),
-            )
+            (font_size.to_string(), weight, node.label_color())
         }
+        _ => ("null".to_owned(), "null", None),
     };
     let pixels = |v: Option<f32>| v.map_or_else(|| "null".into(), |px| px.to_string());
+    let padding = node.padding();
     format!(
         concat!(
             r#"{{"padding_x":{},"padding_y":{},"width":{},"height":{},"bg":{},"hover_bg":{},"#,
             r#""radius":{},"border":{},"size":{},"weight":{},"color":{}}}"#
         ),
-        node.padding.0,
-        node.padding.1,
-        pixels(layout.width),
-        pixels(layout.height),
-        color_json(style.bg),
-        color_json(style.hover_bg),
-        style.radius.unwrap_or(0.0),
+        padding.0,
+        padding.1,
+        pixels(node.requested_width()),
+        pixels(node.requested_height()),
+        color_json(style.bg()),
+        color_json(style.hover_bg()),
+        style.radius().unwrap_or(0.0),
         border,
         size,
         weight,
@@ -135,18 +128,19 @@ impl From<String> for Failure {
 }
 
 pub(crate) fn capture(
-    decl: ComponentDecl,
-    compiled: &CompiledComponent,
+    program: Arc<ExecutableProgram>,
+    component_id: ComponentId,
     file: &Path,
     options: &SnapshotOptions<'_>,
     source: Option<&StyleSource>,
 ) -> Result<String, Failure> {
+    let comp_name = program.component(component_id).name().to_owned();
     let selected = options
         .node
         .as_ref()
         .map(|selector| {
-            descend(&decl.view, &selector.indices, |n| &n.children)
-                .map(|n| (selector, n.span))
+            descend_view(program.component(component_id), &selector.indices)
+                .map(|n| (selector, n.span()))
                 .ok_or_else(|| Failure("snapshot.node", format!("no node at {}", selector.label)))
         })
         .transpose()?;
@@ -154,7 +148,7 @@ pub(crate) fn capture(
         width: INITIAL_WINDOW_LOGICAL_WIDTH as f32,
         height: INITIAL_WINDOW_LOGICAL_HEIGHT as f32,
     });
-    let mut live = LiveComponent::new(decl, compiled)?;
+    let mut live = LiveComponent::new(program, component_id)?;
     let frame = run_with_suppressed_panic_hook("unable to build snapshot", || {
         let mut engine = TextEngine::new();
         prepare_frame(
@@ -167,30 +161,22 @@ pub(crate) fn capture(
     let mut out = format!(
         r#"{{"schema_version":{SCHEMA_VERSION},"ok":true,"file":{},"component":{},"viewport":{{"width":{},"height":{}}}"#,
         Quoted(&path_text(file)),
-        Quoted(&compiled.name),
+        Quoted(&comp_name),
         viewport.width,
         viewport.height
     );
     match selected {
         Some((selector, span)) => {
-            let path = &selector.indices;
-            let node = descend(&frame.elements, path, children)
+            let node = frame
+                .node_at(&selector.indices)
                 .ok_or_else(|| "missing prepared node".to_owned())?;
-            let layout = descend(&frame.layout.children, path, |n| &n.children)
-                .ok_or_else(|| "missing node geometry".to_owned())?;
-            let spec = descend(&frame.spec.children, path, |n| &n.children)
-                .ok_or_else(|| "missing layout style".to_owned())?;
-            let rect = validate_rect(node.tag, layout.rect)?;
-            let button = match &node.content {
-                RenderContent::Label { button, .. } => button.as_ref().map(|b| b.0),
-                _ => None,
-            };
-            let hover = button.and_then(|index| node.background(Some(index), None));
+            let rect = node.validated_rect()?;
+            let content_rect = node.content_rect()?;
             write!(
                 out,
                 r#","node":{{"path":{},"tag":{},"span":{},"text":{}"#,
                 Quoted(selector.label),
-                Quoted(node.tag),
+                Quoted(node.tag()),
                 span_json(span),
                 text_json(node)
             )
@@ -199,16 +185,17 @@ pub(crate) fn capture(
                 out,
                 r#","rect":{},"content_rect":{},"hit_rect":{},"style":{}"#,
                 rect_json(rect),
-                rect_json(node.content_rect(rect)),
-                button.map_or_else(|| "null".into(), |_| rect_json(rect)),
-                style_json(node, &spec.style)
+                rect_json(content_rect),
+                node.button_index()
+                    .map_or_else(|| "null".into(), |_| rect_json(rect)),
+                style_json(node)
             )
             .expect("writing to a String");
             write!(
                 out,
                 r#","paint":{{"background":{},"hover_background":{}}}}}"#,
-                color_json(node.background(None, None)),
-                color_json(hover)
+                color_json(node.background()),
+                color_json(node.hover_background())
             )
             .expect("writing to a String");
             if let Some(property) = options.property {
@@ -223,7 +210,7 @@ pub(crate) fn capture(
         }
         None => {
             out.push_str(r#","nodes":["#);
-            for (i, node) in frame.elements.iter().enumerate() {
+            for (i, node) in frame.roots().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -241,6 +228,8 @@ mod tests {
     use super::*;
     use crate::args::NodeSelector;
     use weft_compiler::{analyze_entry_with_style_source, FileResolver, StyleProperty};
+    use weft_engine::build_frame;
+    use weft_render::{Color, PaintCommand};
 
     #[test]
     fn snapshot_evaluates_legacy_dimensions_and_distinguishes_implicit_button_paint() {
@@ -251,8 +240,8 @@ mod tests {
         }"#,
         );
         assert!(out.diagnostics.is_empty());
-        let decl = &out.document.components[0];
-        let compiled = &out.module.components[0];
+        let program = Arc::new(out.program.unwrap());
+        let comp_id = program.runnable_component().unwrap();
         let entry = Path::new("app.wf");
         let options = SnapshotOptions {
             node: Some(NodeSelector {
@@ -261,7 +250,7 @@ mod tests {
             }),
             ..SnapshotOptions::default()
         };
-        let parent = capture(decl.clone(), compiled, entry, &options, None).unwrap();
+        let parent = capture(Arc::clone(&program), comp_id, entry, &options, None).unwrap();
         assert!(parent.contains(r#""padding_x":2,"padding_y":23,"width":69,"height":null"#));
         assert!(parent.contains(r#""hit_rect":null"#));
         let options = SnapshotOptions {
@@ -272,7 +261,7 @@ mod tests {
             property: StyleProperty::parse("hover_bg"),
             ..SnapshotOptions::default()
         };
-        let leaf = capture(decl.clone(), compiled, entry, &options, None).unwrap();
+        let leaf = capture(program, comp_id, entry, &options, None).unwrap();
         assert!(leaf.contains(r#""bg":null,"hover_bg":null"#));
         assert!(
             leaf.contains(r##""paint":{"background":"#505050ff","hover_background":"#606060ff"}"##)
@@ -290,19 +279,19 @@ mod tests {
             analyze_entry_with_style_source(&resolver, resolver.entry(), 0, &indices, property)
                 .unwrap();
         assert!(analysis.diagnostics.is_empty());
-        let component = &analysis.document.components[0];
-        let compiled = &analysis.module.components[0];
+        let program = Arc::new(analysis.program.unwrap());
+        let comp_id = program.runnable_component().unwrap();
         let viewport = Size {
             width: 480.0,
             height: 320.0,
         };
-        let mut live = LiveComponent::new(component.clone(), compiled).unwrap();
+        let mut live = LiveComponent::new(Arc::clone(&program), comp_id).unwrap();
         let mut fonts = TextEngine::new();
         let (list, buttons) = build_frame(&mut live, viewport, Some(2), None, |s, px, w, max| {
             fonts.measure(s, px, w, max)
         })
         .unwrap();
-        let hit = buttons[2].rect;
+        let hit = buttons[2].rect();
         let mut found_text = false;
         for command in list.commands() {
             if let PaintCommand::DrawText { rect, text, .. } = command {
@@ -326,8 +315,8 @@ mod tests {
             property: Some(property),
         };
         let report = capture(
-            component.clone(),
-            compiled,
+            Arc::clone(&program),
+            comp_id,
             resolver.entry(),
             &options,
             source.as_ref(),
@@ -342,13 +331,55 @@ mod tests {
             assert!(report.contains(&field), "{report}");
         }
         let index = capture(
-            component.clone(),
-            compiled,
+            program,
+            comp_id,
             resolver.entry(),
             &SnapshotOptions::default(),
             None,
         )
         .unwrap();
         assert!(index.contains(r#""path":"view[0].3.2","tag":"Button","text":"Reset""#));
+    }
+
+    #[test]
+    fn snapshot_resolves_missing_selector_before_instantiation_failure() {
+        let out = weft_compiler::analyze_source(
+            r#"component R {
+                state z: int = 0
+                derived d: int = 1 / z
+                view { Column { Text("child") } }
+            }"#,
+        );
+        assert!(out.diagnostics.is_empty());
+        let program = Arc::new(out.program.expect("validated program"));
+        let comp_id = program.runnable_component().expect("runnable component");
+        let entry = Path::new("app.wf");
+
+        let missing = SnapshotOptions {
+            node: Some(NodeSelector {
+                label: "view[1]",
+                indices: vec![1],
+            }),
+            ..SnapshotOptions::default()
+        };
+        let missing_err = capture(Arc::clone(&program), comp_id, entry, &missing, None)
+            .expect_err("missing selector must fail before instantiation");
+        assert_eq!(missing_err.0, "snapshot.node");
+
+        let existing = SnapshotOptions {
+            node: Some(NodeSelector {
+                label: "view[0].0",
+                indices: vec![0, 0],
+            }),
+            ..SnapshotOptions::default()
+        };
+        let frame_err = capture(program, comp_id, entry, &existing, None)
+            .expect_err("valid selector must surface instantiation failure");
+        assert_eq!(frame_err.0, "snapshot.frame");
+        assert!(
+            frame_err.1.contains("`d`"),
+            "expected instantiation error to name `d`, got: {}",
+            frame_err.1
+        );
     }
 }
