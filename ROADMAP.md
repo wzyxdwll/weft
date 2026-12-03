@@ -52,7 +52,7 @@ The same four CI jobs passed on the M2b implementation at `b35aeb7`. [M2b CI](ht
 
 The warm two-file counter target is under 100 ms from saving a style to submitting the updated frame. On Windows x64 with a GTX 1660 SUPER using Vulkan, 80 saves gave P50 19.51 ms and P95 40.02 ms. [Measurement conditions and samples](docs/rfcs/0003-hot-reload-state-identity.md#warm-save-to-submit-timing)
 
-### M2.5 — Foundation (refactor only)
+### M2.5 — Foundation (refactor only) ✅
 - [x] **Characterization Baseline**: Deterministic frame goldens (fake text measurer), evaluation/diagnostic parity table, action failure characterization, and CLI JSON contract
 - [x] **Source Locations**: Expression and template spans, lexical error recovery without derivative errors, and `path:line:col` CLI text diagnostics
 - [x] **Validated Executable IR**: Only an error-free module graph yields a runnable program. The LSP host keeps partial analysis, and `ast` prints the recovered syntax tree of one file.
@@ -62,7 +62,7 @@ The warm two-file counter target is under 100 ms from saving a style to submitti
 
 Non-goals: no `.wf` grammar or semantic changes, no visual changes, no scheduler changes.
 
-All six items are implemented and pass the local validation matrix on Windows x64. After the engine extraction, the native `run` and `dev` smoke tests passed on Windows x64 with AMD Radeon graphics on Vulkan. CI for M2.5 is pending; the milestone is marked complete when CI passes on the merged result.
+All six items are implemented and pass the local validation matrix on Windows x64. After the engine extraction, the native `run` and `dev` smoke tests passed on Windows x64 with AMD Radeon graphics on Vulkan. The same four CI jobs passed on the merged result at `451a41a`. [M2.5 CI](https://github.com/wzyxdwll/weft/actions/runs/47053541219)
 
 ### M3a — Composition, Control Flow & Host Contract
 - [ ] **Host API & Type-System RFC**: Host contract and type-system extensions (`props`, callbacks, `list`, `record`, `option`)

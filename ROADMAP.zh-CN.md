@@ -52,7 +52,7 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 
 双文件计数器预热后，从保存样式到提交更新帧的目标为 100 ms 以内。在 Windows x64、GTX 1660 SUPER、Vulkan 上测得 80 次保存的 P50 为 19.51 ms，P95 为 40.02 ms。[测量条件与原始样本](docs/rfcs/0003-hot-reload-state-identity.md#warm-save-to-submit-timing)
 
-### M2.5 — 底座重构（仅重构）
+### M2.5 — 底座重构（仅重构）✅
 - [x] **行为基线表征**：确定性帧黄金测试（模拟文本测量）、求值与诊断一致性表、动作失败表征与 CLI JSON 契约测试
 - [x] **源码位置**：表达式与模板插值字节区间、不产生衍生错误的词法恢复，以及 `path:line:col` CLI 文本诊断
 - [x] **经校验的可执行 IR**：仅当整个模块图无诊断错误时产出可执行程序。LSP 分析宿主仍提供部分分析结果，`ast` 输出单个文件恢复后的语法树。
@@ -62,7 +62,7 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 
 坚持不做（Non-goals）：不修改 `.wf` 语法或语义、不改变视觉表现、不改动响应式调度器。
 
-六项均已实现，并在 Windows x64 上通过本地验证矩阵。引擎抽离后，原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。M2.5 的 CI 尚待运行；合并结果通过 CI 后，本里程碑再标记为完成。
+六项均已实现，并在 Windows x64 上通过本地验证矩阵。引擎抽离后，原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。合并结果 `451a41a` 已通过上述四项 CI。[M2.5 CI](https://github.com/wzyxdwll/weft/actions/runs/47053541219)
 
 ### M3a — 组件组合、控制流与宿主契约
 - [ ] **宿主 API 与类型系统 RFC**：定义宿主契约与类型系统扩展（`props`、回调、`list`、`record`、`option`）
