@@ -3,10 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use weft_syntax::{
-    Diagnostic, Document, ElementNode, ExprKind, Rgba8, Span, StyleEntry, StyleValue,
+    Diagnostic, Document, ElementNode, ExprKind, Node, Rgba8, SlotNodeKind, Span, StyleEntry,
+    StyleValue,
 };
 
-use crate::{BuiltinElement, Number};
+use crate::{lookup_builtin_element, BuiltinElement, Number};
 
 pub const MAX_LAYOUT_DIM: f64 = 1_000_000.0;
 pub const MAX_FONT_SIZE: f64 = 10_000.0;
@@ -121,6 +122,36 @@ pub struct StyleSource {
     pub kind: &'static str,
 }
 
+/// Winning [`StyleSource`] writers for one [`StyleProperty`] across every built-in element of
+/// every component in a validated module graph, keyed by each element's normalized root-relative
+/// file path and source [`Span`].
+///
+/// Empty when the analyzed project has diagnostics; elements whose property uses an implicit
+/// default have no entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StyleSources {
+    entries: BTreeMap<Arc<Path>, BTreeMap<(usize, usize), StyleSource>>,
+}
+
+impl StyleSources {
+    pub(crate) fn insert(&mut self, file: &Arc<Path>, span: Span, source: StyleSource) {
+        self.entries
+            .entry(Arc::clone(file))
+            .or_default()
+            .insert((span.start, span.end), source);
+    }
+
+    /// Look up the winning writer for the element at `span` in root-relative `file`.
+    pub fn get(&self, file: &Path, span: Span) -> Option<&StyleSource> {
+        self.entries.get(file)?.get(&(span.start, span.end))
+    }
+
+    /// Returns `true` when no element in the graph has a recorded writer.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Constructed only for an explicit query. A shared ancestor costs one source record per
 /// binding, independent of the number of paths to it.
 pub(crate) struct StyleTrace {
@@ -167,6 +198,44 @@ impl StyleTrace {
                 kind: "argument",
             })
         })
+    }
+
+    /// Record the winning writer for every built-in element in `document`, descending through
+    /// element children, default content of component invocations, named slot providers, and
+    /// control-flow branches and loop bodies.
+    pub fn collect_document(&self, document: &Document, out: &mut StyleSources) {
+        let mut stack: Vec<&Node> = Vec::new();
+        for component in &document.components {
+            stack.extend(component.view.iter().rev());
+            while let Some(node) = stack.pop() {
+                match node {
+                    Node::Element(el) => {
+                        if lookup_builtin_element(&el.tag).is_some() {
+                            if let Some(source) = self.on_element(el) {
+                                out.insert(&self.file, el.span, source);
+                            }
+                        }
+                        stack.extend(el.children.iter().rev());
+                    }
+                    Node::Slot(slot) => {
+                        if let SlotNodeKind::Provider { children, .. } = &slot.kind {
+                            stack.extend(children.iter().rev());
+                        }
+                    }
+                    Node::If(if_node) => {
+                        if let Some(else_children) = &if_node.else_children {
+                            stack.extend(else_children.iter().rev());
+                        }
+                        for branch in if_node.branches.iter().rev() {
+                            stack.extend(branch.children.iter().rev());
+                        }
+                    }
+                    Node::For(for_node) => {
+                        stack.extend(for_node.children.iter().rev());
+                    }
+                }
+            }
+        }
     }
 }
 

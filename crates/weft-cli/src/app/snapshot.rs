@@ -2,8 +2,8 @@ use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use weft_compiler::program::{Component, ComponentId, ViewNode};
-use weft_compiler::{ExecutableProgram, StyleSource};
+use weft_compiler::program::ComponentId;
+use weft_compiler::{ExecutableProgram, StyleSource, StyleSources};
 use weft_engine::{prepare_frame, LiveComponent, PreparedNode, DEFAULT_MAX_FRAME_TEXT_BYTES};
 use weft_layout::{Rect, Size};
 use weft_render::{run_with_suppressed_panic_hook, FontWeight, TextEngine};
@@ -12,15 +12,6 @@ use weft_syntax::Rgba8;
 use super::{INITIAL_WINDOW_LOGICAL_HEIGHT, INITIAL_WINDOW_LOGICAL_WIDTH};
 use crate::args::SnapshotOptions;
 use crate::json::{path_text, span_json, Quoted, SCHEMA_VERSION};
-
-fn descend_view<'a>(comp: &'a Component, indices: &[usize]) -> Option<&'a ViewNode> {
-    let (&first, rest) = indices.split_first()?;
-    let root_id = *comp.view_roots().get(first)?;
-    let node_id = rest
-        .iter()
-        .try_fold(root_id, |id, &i| comp.node(id).children().get(i).copied())?;
-    Some(comp.node(node_id))
-}
 
 fn text_json(node: PreparedNode<'_>) -> String {
     node.label_text()
@@ -59,17 +50,28 @@ fn source_json(source: Option<&StyleSource>) -> String {
 }
 
 /// A compact preorder index lets a client discover node paths without fetching every box and style.
-fn index_node(out: &mut String, path: &str, node: PreparedNode<'_>) -> fmt::Result {
-    write!(
-        out,
-        r#"{{"path":{},"tag":{},"text":{}}}"#,
-        Quoted(path),
-        Quoted(node.tag()),
-        text_json(node)
-    )?;
-    for (i, child) in node.children().enumerate() {
-        out.push(',');
-        index_node(out, &format!("{path}.{i}"), child)?;
+fn index_node(out: &mut String, root_path: String, root: PreparedNode<'_>) -> fmt::Result {
+    let mut stack = vec![(root_path, root)];
+    let mut first = true;
+    while let Some((path, node)) = stack.pop() {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        write!(
+            out,
+            r#"{{"path":{},"tag":{},"text":{}}}"#,
+            Quoted(&path),
+            Quoted(node.tag()),
+            text_json(node)
+        )?;
+        let count = node.children().len();
+        if count > 0 {
+            let children: Vec<_> = node.children().enumerate().collect();
+            for (i, child) in children.into_iter().rev() {
+                stack.push((format!("{path}.{i}"), child));
+            }
+        }
     }
     Ok(())
 }
@@ -132,23 +134,14 @@ pub(crate) fn capture(
     component_id: ComponentId,
     file: &Path,
     options: &SnapshotOptions<'_>,
-    source: Option<&StyleSource>,
+    style_sources: Option<&StyleSources>,
 ) -> Result<String, Failure> {
     let comp_name = program.component(component_id).name().to_owned();
-    let selected = options
-        .node
-        .as_ref()
-        .map(|selector| {
-            descend_view(program.component(component_id), &selector.indices)
-                .map(|n| (selector, n.span()))
-                .ok_or_else(|| Failure("snapshot.node", format!("no node at {}", selector.label)))
-        })
-        .transpose()?;
     let viewport = options.viewport.unwrap_or(Size {
         width: INITIAL_WINDOW_LOGICAL_WIDTH as f32,
         height: INITIAL_WINDOW_LOGICAL_HEIGHT as f32,
     });
-    let mut live = LiveComponent::new(program, component_id)?;
+    let mut live = LiveComponent::new(Arc::clone(&program), component_id)?;
     let frame = run_with_suppressed_panic_hook("unable to build snapshot", || {
         let mut engine = TextEngine::new();
         prepare_frame(
@@ -165,18 +158,23 @@ pub(crate) fn capture(
         viewport.width,
         viewport.height
     );
-    match selected {
-        Some((selector, span)) => {
-            let node = frame
-                .node_at(&selector.indices)
-                .ok_or_else(|| "missing prepared node".to_owned())?;
+    match options.node.as_ref() {
+        Some(selector) => {
+            let node = frame.node_at(&selector.indices).ok_or_else(|| {
+                Failure("snapshot.node", format!("no node at {}", selector.label))
+            })?;
+            let owner = program.component(node.component_id());
+            let owner_file = owner.file().unwrap_or(file);
+            let span = owner.node(node.node_id()).span();
             let rect = node.validated_rect()?;
             let content_rect = node.content_rect()?;
             write!(
                 out,
-                r#","node":{{"path":{},"tag":{},"span":{},"text":{}"#,
+                r#","node":{{"path":{},"tag":{},"file":{},"component":{},"span":{},"text":{}"#,
                 Quoted(selector.label),
                 Quoted(node.tag()),
+                Quoted(&path_text(owner_file)),
+                Quoted(owner.name()),
                 span_json(span),
                 text_json(node)
             )
@@ -199,6 +197,7 @@ pub(crate) fn capture(
             )
             .expect("writing to a String");
             if let Some(property) = options.property {
+                let source = style_sources.and_then(|sources| sources.get(owner_file, span));
                 write!(
                     out,
                     r#","explanation":{{"property":{},"source":{}}}"#,
@@ -214,7 +213,7 @@ pub(crate) fn capture(
                 if i > 0 {
                     out.push(',');
                 }
-                index_node(&mut out, &format!("view[{i}]"), node).expect("writing to a String");
+                index_node(&mut out, format!("view[{i}]"), node).expect("writing to a String");
             }
             out.push(']');
         }
@@ -227,7 +226,7 @@ pub(crate) fn capture(
 mod tests {
     use super::*;
     use crate::args::NodeSelector;
-    use weft_compiler::{analyze_entry_with_style_source, FileResolver, StyleProperty};
+    use weft_compiler::{analyze_entry_with_style_sources, FileResolver, StyleProperty};
     use weft_engine::build_frame;
     use weft_render::{Color, PaintCommand};
 
@@ -275,9 +274,8 @@ mod tests {
         let resolver = FileResolver::new(&path).unwrap();
         let indices = vec![0, 3, 2];
         let property = StyleProperty::parse("hover_bg").unwrap();
-        let (analysis, source) =
-            analyze_entry_with_style_source(&resolver, resolver.entry(), 0, &indices, property)
-                .unwrap();
+        let (analysis, sources) =
+            analyze_entry_with_style_sources(&resolver, resolver.entry(), property).unwrap();
         assert!(analysis.diagnostics.is_empty());
         let program = Arc::new(analysis.program.unwrap());
         let comp_id = program.runnable_component().unwrap();
@@ -319,7 +317,7 @@ mod tests {
             comp_id,
             resolver.entry(),
             &options,
-            source.as_ref(),
+            Some(&sources),
         )
         .unwrap();
         for field in [
@@ -342,7 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_resolves_missing_selector_before_instantiation_failure() {
+    fn snapshot_reports_frame_failure_before_resolving_missing_selector() {
         let out = weft_compiler::analyze_source(
             r#"component R {
                 state z: int = 0
@@ -363,8 +361,8 @@ mod tests {
             ..SnapshotOptions::default()
         };
         let missing_err = capture(Arc::clone(&program), comp_id, entry, &missing, None)
-            .expect_err("missing selector must fail before instantiation");
-        assert_eq!(missing_err.0, "snapshot.node");
+            .expect_err("instantiation failure must surface before resolving selector");
+        assert_eq!(missing_err.0, "snapshot.frame");
 
         let existing = SnapshotOptions {
             node: Some(NodeSelector {

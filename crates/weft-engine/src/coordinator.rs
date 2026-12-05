@@ -8,8 +8,7 @@ use weft_layout::Size;
 use weft_render::{should_redraw_after_occlusion, DisplayList, FontWeight, FrameStatus};
 
 use crate::frame::{
-    build_frame_with_text_budget, hit_test_buttons, prepare_frame, HitButton,
-    DEFAULT_MAX_FRAME_TEXT_BYTES,
+    hit_test_button, prepare_frame, ButtonOccurrence, HitButton, DEFAULT_MAX_FRAME_TEXT_BYTES,
 };
 use crate::live::LiveComponent;
 use crate::reload::{ReloadUpdate, Revision};
@@ -19,8 +18,8 @@ use crate::write_diag_safe;
 pub(crate) struct PointerState {
     pub(crate) physical_pos: Option<(f64, f64)>,
     pub(crate) cursor_pos: Option<(f32, f32)>,
-    pub(crate) hovered_button: Option<usize>,
-    pub(crate) pressed_button: Option<usize>,
+    pub(crate) hovered_button: Option<ButtonOccurrence>,
+    pub(crate) pressed_button: Option<ButtonOccurrence>,
 }
 
 impl PointerState {
@@ -47,7 +46,7 @@ pub enum RenderStepOutcome {
 struct FrameSubmission {
     list: DisplayList,
     buttons: Vec<HitButton>,
-    replacement: Option<(LiveComponent, Option<usize>)>,
+    replacement: Option<(LiveComponent, Option<ButtonOccurrence>)>,
 }
 
 #[derive(Default)]
@@ -75,6 +74,8 @@ impl AppExit {
 /// coordinates, and occlusion tracking.
 pub struct FrameCoordinator {
     pub(crate) component: LiveComponent,
+    /// Monotonically increasing reload generation counter included in every [`ButtonOccurrence`].
+    pub(crate) generation: u64,
     pub(crate) entry: Option<PathBuf>,
     pub(crate) pending: Option<Revision>,
     pub(crate) hit_buttons: Vec<HitButton>,
@@ -101,6 +102,7 @@ impl FrameCoordinator {
     ) -> Self {
         Self {
             component,
+            generation: 0,
             entry: None,
             pending: None,
             hit_buttons: Vec::new(),
@@ -179,6 +181,14 @@ impl FrameCoordinator {
         false
     }
 
+    #[cfg(test)]
+    pub(crate) fn button_occurrence(&self, index: usize) -> Option<ButtonOccurrence> {
+        self.hit_buttons
+            .iter()
+            .find(|b| b.index == index)
+            .map(|b| b.occurrence(self.generation))
+    }
+
     fn update_hover(&mut self) -> bool {
         if self.is_scale_factor_pending() {
             return self.pointer.hovered_button.take().is_some();
@@ -186,7 +196,8 @@ impl FrameCoordinator {
         let next = self
             .pointer
             .cursor_pos
-            .and_then(|(x, y)| hit_test_buttons(&self.hit_buttons, x, y));
+            .and_then(|(x, y)| hit_test_button(&self.hit_buttons, x, y))
+            .map(|b| b.occurrence(self.generation));
         if next != self.pointer.hovered_button {
             self.pointer.hovered_button = next;
             true
@@ -249,26 +260,36 @@ impl FrameCoordinator {
         if let Some(revision) = self.pending.as_ref().filter(|_| self.has_presented_frame) {
             let preserve = self.entry.as_ref() == Some(&revision.entry)
                 && self.component.component().name() == revision.component_name();
+            let next_generation = self
+                .generation
+                .checked_add(1)
+                .expect("reload generation counter overflow");
             let candidate = self
                 .component
-                .migrate(revision, preserve)
-                .and_then(|mut live| {
-                    let frame = prepare_frame(
-                        &mut live,
-                        viewport,
-                        self.max_frame_text_bytes,
-                        &mut measure_text,
-                    )?;
+                .migrate_and_prepare(
+                    revision,
+                    preserve,
+                    viewport,
+                    self.max_frame_text_bytes,
+                    &mut measure_text,
+                )
+                .and_then(|(mut live, frame)| {
                     let hover = self
                         .pointer
                         .logical_position(observed_scale_factor)
-                        .and_then(|(x, y)| frame.button_at(x, y));
-                    let (list, buttons) = frame.paint(hover, None)?;
-                    Ok(FrameSubmission {
-                        list,
-                        buttons,
-                        replacement: Some((live, hover)),
-                    })
+                        .and_then(|(x, y)| frame.button_occurrence_at(x, y, next_generation));
+                    let hover_idx = hover.as_ref().map(|(idx, _)| *idx);
+                    match frame.paint(hover_idx, None) {
+                        Ok((list, buttons)) => Ok(FrameSubmission {
+                            list,
+                            buttons,
+                            replacement: Some((live, hover.map(|(_, occ)| occ))),
+                        }),
+                        Err(err) => {
+                            live.abandon_preparation();
+                            Err(err)
+                        }
+                    }
                 });
             match candidate {
                 Ok(frame) => return Ok(frame),
@@ -278,14 +299,32 @@ impl FrameCoordinator {
                 }
             }
         }
-        match build_frame_with_text_budget(
+        let prepared = prepare_frame(
             &mut self.component,
             viewport,
-            self.pointer.hovered_button,
-            self.pointer.pressed_button,
             self.max_frame_text_bytes,
             measure_text,
-        ) {
+        )
+        .and_then(|frame| {
+            let hovered_idx = self
+                .pointer
+                .hovered_button
+                .as_ref()
+                .and_then(|occ| frame.index_of_occurrence(self.generation, occ));
+            let pressed_idx = self
+                .pointer
+                .pressed_button
+                .as_ref()
+                .and_then(|occ| frame.index_of_occurrence(self.generation, occ));
+            match frame.paint(hovered_idx, pressed_idx) {
+                Ok(painted) => Ok(painted),
+                Err(err) => {
+                    self.component.abandon_preparation();
+                    Err(err)
+                }
+            }
+        });
+        match prepared {
             Ok((list, buttons)) => Ok(FrameSubmission {
                 list,
                 buttons,
@@ -306,21 +345,42 @@ impl FrameCoordinator {
         }
     }
 
+    fn abandon_candidate(&mut self, mut candidate: FrameSubmission) {
+        drop(candidate.list);
+        drop(candidate.buttons);
+        if let Some((mut live, _)) = candidate.replacement.take() {
+            live.abandon_preparation();
+        } else {
+            self.component.abandon_preparation();
+        }
+    }
+
     fn finish_present(
         &mut self,
         candidate: FrameSubmission,
         candidate_scale_factor: f64,
         status: Result<FrameStatus, String>,
+        diag_out: &mut impl Write,
     ) -> RenderStepOutcome {
         match status {
             Ok(FrameStatus::Rendered) => {
                 self.occluded = false;
                 self.hit_buttons = candidate.buttons;
-                if let Some((component, painted_hover)) = candidate.replacement {
+                let report = if let Some((component, painted_hover)) = candidate.replacement {
                     self.component = component;
+                    self.generation = self
+                        .generation
+                        .checked_add(1)
+                        .expect("reload generation counter overflow");
                     self.entry = self.pending.take().map(|revision| revision.entry);
                     self.pointer.pressed_button = None;
                     self.pointer.hovered_button = painted_hover;
+                    self.component.commit_preparation()
+                } else {
+                    self.component.commit_preparation()
+                };
+                for err in &report.errors {
+                    write_diag_safe(diag_out, &format!("action error: {err}"));
                 }
                 if candidate_scale_factor.is_finite() && candidate_scale_factor > 0.0 {
                     self.committed_scale_factor = candidate_scale_factor;
@@ -333,20 +393,28 @@ impl FrameCoordinator {
                 }
                 let hover_changed = self.update_hover();
                 RenderStepOutcome::Continue {
-                    needs_redraw: hover_changed || self.pending.is_some(),
+                    needs_redraw: hover_changed || self.pending.is_some() || report.wrote_state,
                 }
             }
             Ok(FrameStatus::Occluded) => {
+                self.abandon_candidate(candidate);
                 self.occluded = true;
                 RenderStepOutcome::Continue {
                     needs_redraw: false,
                 }
             }
-            Ok(FrameStatus::Skipped) => RenderStepOutcome::Continue {
-                needs_redraw: false,
-            },
-            Ok(FrameStatus::NeedsRedraw) => RenderStepOutcome::Continue { needs_redraw: true },
+            Ok(FrameStatus::Skipped) => {
+                self.abandon_candidate(candidate);
+                RenderStepOutcome::Continue {
+                    needs_redraw: false,
+                }
+            }
+            Ok(FrameStatus::NeedsRedraw) => {
+                self.abandon_candidate(candidate);
+                RenderStepOutcome::Continue { needs_redraw: true }
+            }
             Err(err) => {
+                self.abandon_candidate(candidate);
                 self.exit.record(format!("render error: {err}"));
                 RenderStepOutcome::ExitWithError
             }
@@ -414,7 +482,7 @@ impl FrameCoordinator {
                 Err(outcome) => return outcome,
             };
         let status = present(&candidate.list);
-        self.finish_present(candidate, scale_factor, status)
+        self.finish_present(candidate, scale_factor, status, diag_out)
     }
 
     pub fn on_mouse_pressed_at_scale(&mut self, scale_factor: f64) {
@@ -423,7 +491,7 @@ impl FrameCoordinator {
             self.pointer.pressed_button = None;
             return;
         }
-        self.pointer.pressed_button = self.pointer.hovered_button;
+        self.pointer.pressed_button = self.pointer.hovered_button.clone();
     }
 
     #[cfg(test)]
@@ -441,15 +509,21 @@ impl FrameCoordinator {
         if self.is_scale_factor_pending() {
             return true;
         }
-        if let Some(idx) = clicked {
-            if self.pointer.hovered_button == Some(idx) {
-                if let Some(action) = self
+        if let Some(pressed_occ) = clicked {
+            if self.pointer.hovered_button.as_ref() == Some(&pressed_occ) {
+                if let Some((owner, action, loop_values)) = self
                     .hit_buttons
                     .iter()
-                    .find(|b| b.index == idx)
-                    .and_then(|b| b.action)
+                    .find(|b| b.occurrence(self.generation) == pressed_occ)
+                    .and_then(|b| {
+                        b.action
+                            .map(|action| (b.owner, action, b.loop_values.clone()))
+                    })
                 {
-                    if let Err(err) = self.component.run_action(action) {
+                    if let Err(err) =
+                        self.component
+                            .run_action_in_with_loops(owner, action, &loop_values)
+                    {
                         write_diag_safe(diag_out, &format!("action error: {err}"));
                         return false;
                     }
@@ -550,11 +624,12 @@ pub fn drive_window_redraw(
     // presenter a submission is in flight; later edits are handled by the next redraw.
     if candidate.replacement.is_some() {
         if let Some(latest) = host.take_reload(diag_out) {
+            coordinator.abandon_candidate(candidate);
             coordinator.accept_reload(latest);
             return (RenderStepOutcome::Continue { needs_redraw: true }, true);
         }
     }
     let status = host.present_frame(&candidate.list, scale_factor);
-    let outcome = coordinator.finish_present(candidate, scale_factor, status);
+    let outcome = coordinator.finish_present(candidate, scale_factor, status, diag_out);
     (outcome, true)
 }

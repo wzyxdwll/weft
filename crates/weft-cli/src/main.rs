@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use weft_compiler::program::ComponentId;
 use weft_compiler::{
-    analyze_entry, analyze_entry_with_style_source, ExecutableProgram, FileResolver,
+    analyze_entry, analyze_entry_with_style_sources, ExecutableProgram, FileResolver,
 };
 use weft_syntax::{parse, Span};
 
@@ -120,13 +120,12 @@ where
         return report_diagnostics(&parsed.diagnostics, &sources, path, files.entry(), stderr);
     }
 
-    let result = match (&invocation.snapshot.node, invocation.snapshot.property) {
-        (Some(node), Some(property)) => {
-            analyze_entry_with_style_source(&files, files.entry(), 0, &node.indices, property)
-        }
-        _ => analyze_entry(&files, files.entry()).map(|analysis| (analysis, None)),
+    let result = match invocation.snapshot.property {
+        Some(property) => analyze_entry_with_style_sources(&files, files.entry(), property)
+            .map(|(analysis, sources)| (analysis, Some(sources))),
+        None => analyze_entry(&files, files.entry()).map(|analysis| (analysis, None)),
     };
-    let (analysis, source) = match result {
+    let (analysis, style_sources) = match result {
         Ok(result) => result,
         Err(err) => return read_error(stdout, stderr, err),
     };
@@ -187,7 +186,7 @@ where
                         component,
                         files.entry(),
                         &invocation.snapshot,
-                        source.as_ref(),
+                        style_sources.as_ref(),
                     ),
                     None => Err(app::snapshot::Failure(
                         "snapshot.component",
@@ -576,6 +575,83 @@ mod tests {
     }
 
     #[test]
+    fn a_root_prop_without_a_value_fails_run_dev_and_snapshot_before_the_first_frame() {
+        let dir = UniqueTempDir::new_in(&env::temp_dir());
+        let entry = dir.path.join("app.wf");
+        fs::write(
+            &entry,
+            "record Todo { id: int, title: string = \"\" }\n\
+             component App { prop count: int prop todo: Todo view { Text(\"{count}\") } }\n",
+        )
+        .unwrap();
+        let invoke = |cmd: &str| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            // The real runner: instantiation fails before `run` and `dev` create an event loop,
+            // so no window opens.
+            let status = run_cli(
+                &["weft".into(), cmd.into(), entry.as_os_str().into()],
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(status, ExitCode::FAILURE, "cmd={cmd}");
+            (
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        let named = "root component `App` requires prop `todo`";
+        assert_eq!(
+            invoke("run"),
+            (String::new(), format!("runtime error: {named}\n"))
+        );
+        assert_eq!(invoke("dev"), (String::new(), format!("error: {named}\n")));
+        let (report, err) = invoke("snapshot");
+        assert!(err.is_empty());
+        assert!(
+            report.contains(r#""ok":false"#) && report.contains(r#""code":"snapshot.frame""#),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!(r#""message":"{named}""#)),
+            "{report}"
+        );
+        // The program itself is valid: only starting it needs the prop.
+        for cmd in ["check", "ir"] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let args = ["weft".into(), cmd.into(), entry.as_os_str().into()];
+            assert_eq!(run_cli(&args, &mut out, &mut err), ExitCode::SUCCESS);
+            assert!(err.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failing_record_default_fails_startup_even_when_the_record_is_unused() {
+        let dir = UniqueTempDir::new_in(&env::temp_dir());
+        let entry = dir.path.join("app.wf");
+        fs::write(
+            &entry,
+            "record Unused { ratio: int = 1 / (2 - 2) }\n\
+             component App { state n = 0 view { Text(\"{n}\") } }\n",
+        )
+        .unwrap();
+        for cmd in ["run", "dev", "snapshot"] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let status = run_cli(
+                &["weft".into(), cmd.into(), entry.as_os_str().into()],
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(status, ExitCode::FAILURE, "cmd={cmd}");
+            let text = String::from_utf8(if cmd == "snapshot" { out } else { err }).unwrap();
+            assert!(
+                text.contains("`ratio`") && text.contains("`Unused`"),
+                "cmd={cmd}: {text}"
+            );
+            assert_eq!(text.lines().count(), 1, "cmd={cmd}: {text}");
+        }
+    }
+
+    #[test]
     fn file_commands_share_styles_and_reject_invalid_imports_before_starting_a_window() {
         let dir = UniqueTempDir::new_in(&env::temp_dir());
         let entry = dir.path.join("app.wf");
@@ -596,7 +672,11 @@ mod tests {
                 |program, comp_id| {
                     assert!(allow_run, "invalid imports must prevent native startup");
                     assert_eq!(
-                        program.component(comp_id).nodes()[0].style().bg(),
+                        program.component(comp_id).nodes()[0]
+                            .as_element()
+                            .unwrap()
+                            .style()
+                            .bg(),
                         Some(weft_syntax::Rgba8([170, 187, 204, 255]))
                     );
                     Ok(())
@@ -1271,7 +1351,7 @@ mod tests {
         let ast_entry = dir.path.join("ast_bad.wf");
         let ast_src = concat!(
             "// 注释\r\n",
-            "component Bad { state ok: string = \"中😀\" derived x: bool = 1 > 2 view { Text(\"x\") } }\r\n",
+            "component Bad { state ok: string = \"中😀\" derived x: bool = 1 @ 2 view { Text(\"x\") } }\r\n",
         );
         fs::write(&ast_entry, ast_src).unwrap();
         let mut ast_out = Vec::new();

@@ -1,0 +1,84 @@
+import "./styles.wf" { btn, btn_primary, muted }
+import "./widgets.wf" { Panel, Task, TaskRow, scope_tag }
+
+component ChecklistApp {
+    state ready: bool = false
+    state hide_done: bool = false
+    state tag: string = "Work"
+    state next_id: int = 4
+    state mounted_rows: int = 0
+    state unmounted_rows: int = 0
+    state tasks: list<Task> = [
+        Task(id: 1, title: "Write RFC", done: true),
+        Task(id: 2, title: "Add examples"),
+        Task(id: 3, title: "Run checks"),
+    ]
+
+    derived total: int = tasks.len()
+    derived unmount_delta: int = -unmounted_rows
+    derived active_rows: int = mounted_rows + unmount_delta
+
+    provide scope_tag = tag
+
+    on_mount {
+        ready = true
+    }
+
+    view {
+        Panel(title: "Weft Checklist") {
+            Row(gap: 8, align: center) {
+                Button("+ Add", on_click: {
+                    tasks = tasks.append(Task(id: next_id, title: "Task {next_id}"))
+                    next_id = next_id + 1
+                }).use(btn_primary)
+                if hide_done {
+                    Button("Show All", on_click: { hide_done = !hide_done }).use(btn)
+                } else {
+                    Button("Hide Done", on_click: { hide_done = !hide_done }).use(btn)
+                }
+                if tag == "Work" {
+                    Button("Scope: Work", on_click: { tag = "Home" }).use(btn)
+                } else {
+                    Button("Scope: Home", on_click: { tag = "Work" }).use(btn)
+                }
+                Text("Tasks: {total}").use(muted)
+            }
+
+            Column(gap: 6, align: stretch) {
+                if total == 0 {
+                    Text("No tasks left").size(14).color(#94a3b8)
+                } else {
+                    for task, idx in tasks key task.id {
+                        if !hide_done || !task.done {
+                            TaskRow(
+                                task: task,
+                                index: idx,
+                                on_toggle: |i, next_done| {
+                                    tasks = tasks.set_at(i, task.with(done: next_done))
+                                },
+                                on_remove: |i| {
+                                    tasks = tasks.remove_at(i)
+                                },
+                                on_row_mount: { mounted_rows = mounted_rows + 1 },
+                                on_row_unmount: { unmounted_rows = unmounted_rows + 1 },
+                            )
+                        }
+                    }
+                }
+            }
+
+            slot(footer) {
+                Row(gap: 10, align: center) {
+                    if ready && total > 0 {
+                        Text("Ready").size(12).bold().color(#38bdf8)
+                    } else if ready {
+                        Text("Ready (empty)").use(muted)
+                    } else {
+                        Text("Starting...").use(muted)
+                    }
+                    Text("Mounted: {mounted_rows} | Unmounted: {unmounted_rows} | Active: {active_rows}").use(muted)
+                }
+            }
+        }
+    }
+}

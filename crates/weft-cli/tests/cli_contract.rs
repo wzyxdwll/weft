@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
+use std::env;
 use std::fmt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, PartialEq)]
 enum JsonValue {
@@ -465,5 +469,1319 @@ fn cli_snapshot_explain_hover_bg_contract_is_font_independent() {
     assert_eq!(
         source.get("file").and_then(JsonValue::as_str),
         Some("styles.wf")
+    );
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let pid = std::process::id();
+        let parent = env::temp_dir();
+        loop {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!("weft_cli_contract_{pid}_{seq}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => return Self { path: candidate },
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("failed to create unique temp dir: {err}"),
+            }
+        }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_weft_json_expect_failure(args: &[&str]) -> JsonValue {
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .args(args)
+        .output()
+        .expect("spawn weft binary");
+    let code = output.status.code();
+    let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        code != Some(0),
+        "expected weft failure, got exit {code:?} (stdout: {stdout}, stderr: {stderr})"
+    );
+    assert!(
+        stderr.is_empty(),
+        "expected empty stderr on JSON error, got: {stderr}"
+    );
+    JsonParser::parse(&stdout).unwrap_or_else(|err| panic!("invalid JSON stdout ({err}): {stdout}"))
+}
+
+#[test]
+fn cli_snapshot_two_file_components_props_callbacks_and_slots() {
+    let dir = TempDir::new();
+    let entry = dir.path.join("app.wf");
+    let panel = dir.path.join("panel.wf");
+    fs::write(
+        &panel,
+        r#"pub component Panel {
+    prop title: string
+    prop on_pick: action(int)
+    view {
+        Column {
+            Text(title)
+            slot
+            slot(footer)
+            Button("Pick", on_click: { on_pick(7) })
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &entry,
+        r#"import "./panel.wf" { Panel }
+component App {
+    state selected: int = 0
+    view {
+        Panel(title: "Inbox", on_pick: |id| { selected = id }) {
+            Text("Selected: {selected}")
+            slot(footer) {
+                Text("Footer")
+            }
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let entry_arg = entry.to_str().expect("temp path is UTF-8");
+    let doc = run_weft_json(&["snapshot", entry_arg]);
+
+    assert_eq!(
+        doc.get("schema_version").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        doc.get("component").and_then(JsonValue::as_str),
+        Some("App")
+    );
+
+    let nodes = doc
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    let expected: &[(&str, &str, Option<&str>)] = &[
+        ("view[0]", "Column", None),
+        ("view[0].0", "Text", Some("Inbox")),
+        ("view[0].1", "Text", Some("Selected: 0")),
+        ("view[0].2", "Text", Some("Footer")),
+        ("view[0].3", "Button", Some("Pick")),
+    ];
+    assert_eq!(nodes.len(), expected.len(), "doc: {doc}");
+    for (node, &(exp_path, exp_tag, exp_text)) in nodes.iter().zip(expected) {
+        assert_eq!(node.get("path").and_then(JsonValue::as_str), Some(exp_path));
+        assert_eq!(node.get("tag").and_then(JsonValue::as_str), Some(exp_tag));
+        let text = match node.get("text") {
+            Some(JsonValue::Null) => None,
+            Some(JsonValue::Str(s)) => Some(s.as_str()),
+            other => panic!(
+                "unexpected text field: {}",
+                other.map_or_else(|| "missing".into(), ToString::to_string)
+            ),
+        };
+        assert_eq!(text, exp_text);
+    }
+}
+
+#[test]
+fn cli_snapshot_instance_depth_256_succeeds_and_257_fails() {
+    let dir = TempDir::new();
+    let build = |depth: usize| -> String {
+        let mut src = String::new();
+        for i in 1..depth {
+            src.push_str(&format!("component C{i} {{ view {{ C{}() }} }}\n", i + 1));
+        }
+        src.push_str(&format!(
+            "component C{depth} {{ view {{ Text(\"leaf-{depth}\") }} }}\n"
+        ));
+        src
+    };
+
+    let ok_path = dir.path.join("depth256.wf");
+    fs::write(&ok_path, build(256)).unwrap();
+    let ok_doc = run_weft_json(&["snapshot", ok_path.to_str().unwrap()]);
+    assert_eq!(ok_doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let nodes = ok_doc
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(
+        nodes[0].get("path").and_then(JsonValue::as_str),
+        Some("view[0]")
+    );
+    assert_eq!(
+        nodes[0].get("text").and_then(JsonValue::as_str),
+        Some("leaf-256")
+    );
+
+    let err_path = dir.path.join("depth257.wf");
+    fs::write(&err_path, build(257)).unwrap();
+    let err_doc = run_weft_json_expect_failure(&["snapshot", err_path.to_str().unwrap()]);
+    assert_eq!(err_doc.get("ok").and_then(JsonValue::as_bool), Some(false));
+    let diags = err_doc
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert_eq!(diags.len(), 1, "doc: {err_doc}");
+    assert_eq!(
+        diags[0].get("code").and_then(JsonValue::as_str),
+        Some("snapshot.frame")
+    );
+    assert!(
+        diags[0]
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| m.contains("256")),
+        "doc: {err_doc}"
+    );
+}
+
+#[test]
+fn cli_snapshot_element_depth_256_succeeds_and_257_fails() {
+    let dir = TempDir::new();
+    let wrap16 = |inner: &str| -> String {
+        let mut s = inner.to_owned();
+        for _ in 0..16 {
+            s = format!("Column {{ {s} }}");
+        }
+        s
+    };
+    let build = |extra_leaf: bool| -> String {
+        let mut src = String::new();
+        for i in 1..16 {
+            let body = wrap16(&format!("D{}()", i + 1));
+            src.push_str(&format!("component D{i} {{ view {{ {body} }} }}\n"));
+        }
+        let leaf = if extra_leaf { "Text(\"too-deep\")" } else { "" };
+        let body16 = wrap16(leaf);
+        src.push_str(&format!("component D16 {{ view {{ {body16} }} }}\n"));
+        src
+    };
+
+    let ok_path = dir.path.join("el256.wf");
+    fs::write(&ok_path, build(false)).unwrap();
+    let ok_doc = run_weft_json(&["snapshot", ok_path.to_str().unwrap()]);
+    assert_eq!(ok_doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let nodes = ok_doc
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    assert_eq!(nodes.len(), 256);
+
+    let err_path = dir.path.join("el257.wf");
+    fs::write(&err_path, build(true)).unwrap();
+    let err_doc = run_weft_json_expect_failure(&["snapshot", err_path.to_str().unwrap()]);
+    assert_eq!(err_doc.get("ok").and_then(JsonValue::as_bool), Some(false));
+    let diags = err_doc
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert_eq!(diags.len(), 1, "doc: {err_doc}");
+    assert_eq!(
+        diags[0].get("code").and_then(JsonValue::as_str),
+        Some("snapshot.frame")
+    );
+    assert!(
+        diags[0]
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| m.contains("256")),
+        "doc: {err_doc}"
+    );
+}
+
+fn span_of(src: &str, needle: &str) -> (u64, u64) {
+    let start = src
+        .find(needle)
+        .unwrap_or_else(|| panic!("fixture missing `{needle}`"));
+    assert_eq!(
+        src.matches(needle).count(),
+        1,
+        "fixture needle `{needle}` must be unique"
+    );
+    (start as u64, (start + needle.len()) as u64)
+}
+
+fn assert_span_slices(span: &JsonValue, src: &str, expected: &str) {
+    let (exp_start, exp_end) = span_of(src, expected);
+    let start = span.get("start").and_then(JsonValue::as_u64);
+    let end = span.get("end").and_then(JsonValue::as_u64);
+    assert_eq!(start, Some(exp_start));
+    assert_eq!(end, Some(exp_end));
+    let sliced = &src[start.unwrap() as usize..end.unwrap() as usize];
+    assert_eq!(sliced, expected);
+}
+
+fn run_weft_raw(args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .args(args)
+        .output()
+        .expect("spawn weft binary");
+    let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() != Some(0) {
+        panic!("weft exited with non-zero status (stdout: {stdout}, stderr: {stderr})");
+    }
+    stdout
+}
+
+#[test]
+fn cli_snapshot_resolves_nodes_spans_and_style_sources_through_components() {
+    let theme_src = concat!(
+        "pub style pill {\n",
+        "    radius: 6\n",
+        "    bg: #112233\n",
+        "}\n",
+    );
+    let card_src = concat!(
+        "import \"./theme.wf\" { pill }\n",
+        "\n",
+        "pub component Card {\n",
+        "    prop title: string\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Text(title).use(pill)\n",
+        "            Frame {\n",
+        "                slot\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+        "\n",
+        "component Frame {\n",
+        "    view {\n",
+        "        Row {\n",
+        "            Text(\"frame\")\n",
+        "            slot\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let app_src = concat!(
+        "import \"./card.wf\" { Card }\n",
+        "\n",
+        "component App {\n",
+        "    state n: int = 1\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Text(\"head\")\n",
+        "            Card(title: \"T{n}\") {\n",
+        "                Button(\"Add\", on_click: { n = n + 1 }).bg(#445566)\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+
+    let dir = TempDir::new();
+    let theme_path = dir.path.join("theme.wf");
+    let card_path = dir.path.join("card.wf");
+    let entry_path = dir.path.join("app.wf");
+    fs::write(&theme_path, theme_src).unwrap();
+    fs::write(&card_path, card_src).unwrap();
+    fs::write(&entry_path, app_src).unwrap();
+    let entry_arg = entry_path.to_str().expect("temp path is UTF-8");
+
+    // 1. Rendered index lists the exact seven built-in elements in preorder.
+    let index_doc = run_weft_json(&["snapshot", entry_arg]);
+    assert_eq!(
+        index_doc.get("schema_version").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(index_doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        index_doc.get("file").and_then(JsonValue::as_str),
+        Some("app.wf")
+    );
+    assert_eq!(
+        index_doc.get("component").and_then(JsonValue::as_str),
+        Some("App")
+    );
+    let nodes = index_doc
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    let expected_nodes: &[(&str, &str, Option<&str>)] = &[
+        ("view[0]", "Column", None),
+        ("view[0].0", "Text", Some("head")),
+        ("view[0].1", "Column", None),
+        ("view[0].1.0", "Text", Some("T1")),
+        ("view[0].1.1", "Row", None),
+        ("view[0].1.1.0", "Text", Some("frame")),
+        ("view[0].1.1.1", "Button", Some("Add")),
+    ];
+    assert_eq!(nodes.len(), expected_nodes.len(), "doc: {index_doc}");
+    for (node, &(exp_path, exp_tag, exp_text)) in nodes.iter().zip(expected_nodes) {
+        assert_eq!(node.get("path").and_then(JsonValue::as_str), Some(exp_path));
+        assert_eq!(node.get("tag").and_then(JsonValue::as_str), Some(exp_tag));
+        let text = match node.get("text") {
+            Some(JsonValue::Null) => None,
+            Some(JsonValue::Str(s)) => Some(s.as_str()),
+            other => panic!(
+                "unexpected text field: {}",
+                other.map_or_else(|| "missing".into(), ToString::to_string)
+            ),
+        };
+        assert_eq!(text, exp_text);
+    }
+
+    // 2. `--node view[0].1` resolves to Card's Column in card.wf (not App's Card(...) call)
+    //    and preserves the required `node` field order.
+    let card_col_raw = run_weft_raw(&["snapshot", entry_arg, "--node", "view[0].1"]);
+    assert!(
+        card_col_raw.contains(
+            r#""node":{"path":"view[0].1","tag":"Column","file":"card.wf","component":"Card","span":{"#
+        ),
+        "unexpected node field order: {card_col_raw}"
+    );
+    let card_col_doc = JsonParser::parse(&card_col_raw).expect("valid JSON");
+    assert_eq!(
+        card_col_doc
+            .get("schema_version")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        card_col_doc.get("file").and_then(JsonValue::as_str),
+        Some("app.wf")
+    );
+    assert_eq!(
+        card_col_doc.get("component").and_then(JsonValue::as_str),
+        Some("App")
+    );
+    let card_col = card_col_doc.get("node").expect("node object");
+    assert_eq!(
+        card_col.get("path").and_then(JsonValue::as_str),
+        Some("view[0].1")
+    );
+    assert_eq!(
+        card_col.get("tag").and_then(JsonValue::as_str),
+        Some("Column")
+    );
+    assert_eq!(
+        card_col.get("file").and_then(JsonValue::as_str),
+        Some("card.wf")
+    );
+    assert_eq!(
+        card_col.get("component").and_then(JsonValue::as_str),
+        Some("Card")
+    );
+    assert!(matches!(card_col.get("text"), Some(JsonValue::Null)));
+    let card_col_text = concat!(
+        "Column {\n",
+        "            Text(title).use(pill)\n",
+        "            Frame {\n",
+        "                slot\n",
+        "            }\n",
+        "        }",
+    );
+    assert_span_slices(card_col.get("span").expect("span"), card_src, card_col_text);
+
+    // 3. `--node view[0].1.0 --explain bg` resolves to Card's Text and theme.wf's `pill` definition.
+    let title_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--node",
+        "view[0].1.0",
+        "--explain",
+        "bg",
+    ]);
+    let title_node = title_doc.get("node").expect("node object");
+    assert_eq!(
+        title_node.get("path").and_then(JsonValue::as_str),
+        Some("view[0].1.0")
+    );
+    assert_eq!(
+        title_node.get("tag").and_then(JsonValue::as_str),
+        Some("Text")
+    );
+    assert_eq!(
+        title_node.get("file").and_then(JsonValue::as_str),
+        Some("card.wf")
+    );
+    assert_eq!(
+        title_node.get("component").and_then(JsonValue::as_str),
+        Some("Card")
+    );
+    assert_eq!(
+        title_node.get("text").and_then(JsonValue::as_str),
+        Some("T1")
+    );
+    assert_span_slices(
+        title_node.get("span").expect("span"),
+        card_src,
+        "Text(title).use(pill)",
+    );
+    let title_expl = title_doc.get("explanation").expect("explanation object");
+    assert_eq!(
+        title_expl.get("property").and_then(JsonValue::as_str),
+        Some("bg")
+    );
+    let title_src = title_expl.get("source").expect("source object");
+    assert_eq!(
+        title_src.get("kind").and_then(JsonValue::as_str),
+        Some("definition")
+    );
+    assert_eq!(
+        title_src.get("definition").and_then(JsonValue::as_str),
+        Some("pill")
+    );
+    assert_eq!(
+        title_src.get("file").and_then(JsonValue::as_str),
+        Some("theme.wf")
+    );
+    assert_span_slices(
+        title_src.get("span").expect("source span"),
+        theme_src,
+        "bg: #112233",
+    );
+
+    // 4. `--node view[0].1.1.1 --explain bg` resolves forwarded slot Button back to app.wf / App.
+    let btn_bg_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--node",
+        "view[0].1.1.1",
+        "--explain",
+        "bg",
+    ]);
+    let btn_node = btn_bg_doc.get("node").expect("node object");
+    assert_eq!(
+        btn_node.get("path").and_then(JsonValue::as_str),
+        Some("view[0].1.1.1")
+    );
+    assert_eq!(
+        btn_node.get("tag").and_then(JsonValue::as_str),
+        Some("Button")
+    );
+    assert_eq!(
+        btn_node.get("file").and_then(JsonValue::as_str),
+        Some("app.wf")
+    );
+    assert_eq!(
+        btn_node.get("component").and_then(JsonValue::as_str),
+        Some("App")
+    );
+    assert_eq!(
+        btn_node.get("text").and_then(JsonValue::as_str),
+        Some("Add")
+    );
+    let btn_text = r#"Button("Add", on_click: { n = n + 1 }).bg(#445566)"#;
+    assert_span_slices(btn_node.get("span").expect("span"), app_src, btn_text);
+    let btn_expl = btn_bg_doc.get("explanation").expect("explanation object");
+    assert_eq!(
+        btn_expl.get("property").and_then(JsonValue::as_str),
+        Some("bg")
+    );
+    let btn_src = btn_expl.get("source").expect("source object");
+    assert_eq!(
+        btn_src.get("kind").and_then(JsonValue::as_str),
+        Some("modifier")
+    );
+    assert!(matches!(btn_src.get("definition"), Some(JsonValue::Null)));
+    assert_eq!(
+        btn_src.get("file").and_then(JsonValue::as_str),
+        Some("app.wf")
+    );
+    assert_span_slices(
+        btn_src.get("span").expect("source span"),
+        app_src,
+        ".bg(#445566)",
+    );
+
+    // 5. `--node view[0].1.1.1 --explain radius` has a null source.
+    let btn_radius_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--node",
+        "view[0].1.1.1",
+        "--explain",
+        "radius",
+    ]);
+    let btn_radius_expl = btn_radius_doc
+        .get("explanation")
+        .expect("explanation object");
+    assert_eq!(
+        btn_radius_expl.get("property").and_then(JsonValue::as_str),
+        Some("radius")
+    );
+    assert!(matches!(
+        btn_radius_expl.get("source"),
+        Some(JsonValue::Null)
+    ));
+
+    // 6. `--node view[0].1.2` is absent from the prepared frame and reports `snapshot.node`.
+    let missing_doc =
+        run_weft_json_expect_failure(&["snapshot", entry_arg, "--node", "view[0].1.2"]);
+    assert_eq!(
+        missing_doc.get("ok").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let missing_diags = missing_doc
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert_eq!(missing_diags.len(), 1, "doc: {missing_doc}");
+    assert_eq!(
+        missing_diags[0].get("code").and_then(JsonValue::as_str),
+        Some("snapshot.node")
+    );
+    assert!(matches!(
+        missing_diags[0].get("span"),
+        Some(JsonValue::Null)
+    ));
+
+    // 7. When frame preparation fails, the same missing path reports `snapshot.frame`.
+    let failing_app_src = concat!(
+        "import \"./card.wf\" { Card }\n",
+        "\n",
+        "component App {\n",
+        "    state n: int = 1\n",
+        "    state z: int = 0\n",
+        "    derived d: int = 1 / z\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Text(\"head\")\n",
+        "            Card(title: \"T{n}\") {\n",
+        "                Button(\"Add\", on_click: { n = n + 1 }).bg(#445566)\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&entry_path, failing_app_src).unwrap();
+    let frame_err_doc =
+        run_weft_json_expect_failure(&["snapshot", entry_arg, "--node", "view[0].1.2"]);
+    assert_eq!(
+        frame_err_doc.get("ok").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    let frame_diags = frame_err_doc
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert_eq!(frame_diags.len(), 1, "doc: {frame_err_doc}");
+    assert_eq!(
+        frame_diags[0].get("code").and_then(JsonValue::as_str),
+        Some("snapshot.frame")
+    );
+    assert!(matches!(frame_diags[0].get("span"), Some(JsonValue::Null)));
+}
+
+#[test]
+fn cli_snapshot_formats_nested_component_and_style_paths_with_slashes() {
+    let dir = TempDir::new();
+    let sub = dir.path.join("ui");
+    fs::create_dir(&sub).unwrap();
+    let badge_src = concat!(
+        "style pill { bg: #223344 }\n",
+        "pub component Badge {\n",
+        "    view {\n",
+        "        Text(\"ok\").use(pill)\n",
+        "    }\n",
+        "}\n",
+    );
+    let app_src = concat!(
+        "import \"./ui/badge.wf\" { Badge }\n",
+        "component App {\n",
+        "    view {\n",
+        "        Badge()\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(sub.join("badge.wf"), badge_src).unwrap();
+    let entry = dir.path.join("app.wf");
+    fs::write(&entry, app_src).unwrap();
+
+    let doc = run_weft_json(&[
+        "snapshot",
+        entry.to_str().unwrap(),
+        "--node",
+        "view[0]",
+        "--explain",
+        "bg",
+    ]);
+    let node = doc.get("node").expect("node object");
+    assert_eq!(
+        node.get("file").and_then(JsonValue::as_str),
+        Some("ui/badge.wf")
+    );
+    assert_eq!(
+        node.get("component").and_then(JsonValue::as_str),
+        Some("Badge")
+    );
+    assert_span_slices(
+        node.get("span").expect("span"),
+        badge_src,
+        r#"Text("ok").use(pill)"#,
+    );
+    let source = doc
+        .get("explanation")
+        .and_then(|e| e.get("source"))
+        .expect("source object");
+    assert_eq!(
+        source.get("file").and_then(JsonValue::as_str),
+        Some("ui/badge.wf")
+    );
+    assert_span_slices(
+        source.get("span").expect("source span"),
+        badge_src,
+        "bg: #223344",
+    );
+}
+
+#[test]
+fn cli_control_flow_passes_check_ir_and_snapshot() {
+    let dir = TempDir::new();
+    type ExpectedNode<'a> = (&'a str, &'a str, Option<&'a str>);
+    let cases: &[(&str, &str, &str, &[ExpectedNode<'_>])] = &[
+        (
+            "if_app.wf",
+            concat!(
+                "component App {\n",
+                "    state show: bool = true\n",
+                "    view {\n",
+                "        Column {\n",
+                "            if show { Text(\"yes\") } else { Text(\"no\") }\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+            "node n1 if ",
+            &[
+                ("view[0]", "Column", None),
+                ("view[0].0", "Text", Some("yes")),
+            ],
+        ),
+        (
+            "for_app.wf",
+            concat!(
+                "component App {\n",
+                "    state items: list<int> = [1, 2]\n",
+                "    view {\n",
+                "        Column {\n",
+                "            for item, idx in items key item {\n",
+                "                Text(\"{idx}: {item}\")\n",
+                "            }\n",
+                "        }\n",
+                "    }\n",
+                "}\n",
+            ),
+            "node n1 for l0 item: int ",
+            &[
+                ("view[0]", "Column", None),
+                ("view[0].0", "Text", Some("0: 1")),
+                ("view[0].1", "Text", Some("1: 2")),
+            ],
+        ),
+    ];
+
+    for (filename, src, ir_fragment, expected_nodes) in cases {
+        let entry = dir.path.join(filename);
+        fs::write(&entry, src).unwrap();
+        let entry_arg = entry.to_str().expect("temp path is UTF-8");
+
+        // 1. `weft check` succeeds with exit 0.
+        let check = Command::new(env!("CARGO_BIN_EXE_weft"))
+            .args(["check", entry_arg])
+            .output()
+            .expect("spawn weft check");
+        assert_eq!(
+            check.status.code(),
+            Some(0),
+            "{filename}: weft check failed: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+
+        // 2. `weft ir` succeeds with exit 0 and prints the control-flow node.
+        let ir = Command::new(env!("CARGO_BIN_EXE_weft"))
+            .args(["ir", entry_arg])
+            .output()
+            .expect("spawn weft ir");
+        assert_eq!(
+            ir.status.code(),
+            Some(0),
+            "{filename}: weft ir failed: {}",
+            String::from_utf8_lossy(&ir.stderr)
+        );
+        let ir_stdout = String::from_utf8(ir.stdout).expect("UTF-8 ir stdout");
+        assert!(
+            ir_stdout.contains(ir_fragment),
+            "{filename}: missing `{ir_fragment}` in:\n{ir_stdout}"
+        );
+
+        // 3. `weft snapshot` (index and `--node`) succeeds and renders the expected elements.
+        let index_doc = run_weft_json(&["snapshot", entry_arg]);
+        assert_eq!(index_doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+        let nodes = index_doc
+            .get("nodes")
+            .and_then(JsonValue::as_array)
+            .expect("nodes array");
+        assert_eq!(nodes.len(), expected_nodes.len(), "{filename}: {index_doc}");
+        for (node, &(exp_path, exp_tag, exp_text)) in nodes.iter().zip(*expected_nodes) {
+            assert_eq!(node.get("path").and_then(JsonValue::as_str), Some(exp_path));
+            assert_eq!(node.get("tag").and_then(JsonValue::as_str), Some(exp_tag));
+            let text = match node.get("text") {
+                Some(JsonValue::Null) => None,
+                Some(JsonValue::Str(s)) => Some(s.as_str()),
+                other => panic!(
+                    "{filename}: unexpected text field: {}",
+                    other.map_or_else(|| "missing".into(), ToString::to_string)
+                ),
+            };
+            assert_eq!(text, exp_text, "{filename}");
+        }
+
+        let node_doc = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].0"]);
+        assert_eq!(node_doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+        let leaf = node_doc.get("node").expect("node object");
+        assert_eq!(leaf.get("tag").and_then(JsonValue::as_str), Some("Text"));
+        assert_eq!(
+            leaf.get("text").and_then(JsonValue::as_str),
+            expected_nodes[1].2
+        );
+    }
+}
+
+#[test]
+fn cli_snapshot_keyed_list_with_component_slot_content_and_duplicate_key_error() {
+    let card_src = concat!(
+        "pub component Card {\n",
+        "    prop heading: string\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Text(heading)\n",
+        "            slot\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let app_src = concat!(
+        "import \"./card.wf\" { Card }\n",
+        "\n",
+        "record Entry { id: string, title: string, note: string }\n",
+        "\n",
+        "component App {\n",
+        "    state entries: list<Entry> = [\n",
+        "        Entry(id: \"a\", title: \"First\", note: \"Alpha\"),\n",
+        "        Entry(id: \"b\", title: \"Second\", note: \"Beta\"),\n",
+        "    ]\n",
+        "    view {\n",
+        "        Column {\n",
+        "            for entry in entries key entry.id {\n",
+        "                Card(heading: entry.title) {\n",
+        "                    Text(entry.note).color(#112233)\n",
+        "                }\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+
+    let dir = TempDir::new();
+    let card_path = dir.path.join("card.wf");
+    let app_path = dir.path.join("app.wf");
+    fs::write(&card_path, card_src).unwrap();
+    fs::write(&app_path, app_src).unwrap();
+    let entry_arg = app_path.to_str().expect("temp path is UTF-8");
+
+    // 1. Index lists both items spliced directly under the root Column (no loop/component steps).
+    let index_doc = run_weft_json(&["snapshot", entry_arg]);
+    assert_eq!(index_doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let nodes = index_doc
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    let expected: &[(&str, &str, Option<&str>)] = &[
+        ("view[0]", "Column", None),
+        ("view[0].0", "Column", None),
+        ("view[0].0.0", "Text", Some("First")),
+        ("view[0].0.1", "Text", Some("Alpha")),
+        ("view[0].1", "Column", None),
+        ("view[0].1.0", "Text", Some("Second")),
+        ("view[0].1.1", "Text", Some("Beta")),
+    ];
+    assert_eq!(nodes.len(), expected.len(), "doc: {index_doc}");
+    for (node, &(exp_path, exp_tag, exp_text)) in nodes.iter().zip(expected) {
+        assert_eq!(node.get("path").and_then(JsonValue::as_str), Some(exp_path));
+        assert_eq!(node.get("tag").and_then(JsonValue::as_str), Some(exp_tag));
+        let text = match node.get("text") {
+            Some(JsonValue::Null) => None,
+            Some(JsonValue::Str(s)) => Some(s.as_str()),
+            other => panic!(
+                "unexpected text field: {}",
+                other.map_or_else(|| "missing".into(), ToString::to_string)
+            ),
+        };
+        assert_eq!(text, exp_text);
+    }
+
+    // 2. `--node` into the second item's slot content resolves to `app.wf`, `App`, and its span.
+    let slot_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--node",
+        "view[0].1.1",
+        "--explain",
+        "color",
+    ]);
+    assert_eq!(slot_doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let slot_node = slot_doc.get("node").expect("node object");
+    assert_eq!(
+        slot_node.get("path").and_then(JsonValue::as_str),
+        Some("view[0].1.1")
+    );
+    assert_eq!(
+        slot_node.get("tag").and_then(JsonValue::as_str),
+        Some("Text")
+    );
+    assert_eq!(
+        slot_node.get("file").and_then(JsonValue::as_str),
+        Some("app.wf")
+    );
+    assert_eq!(
+        slot_node.get("component").and_then(JsonValue::as_str),
+        Some("App")
+    );
+    assert_eq!(
+        slot_node.get("text").and_then(JsonValue::as_str),
+        Some("Beta")
+    );
+    assert_span_slices(
+        slot_node.get("span").expect("span"),
+        app_src,
+        "Text(entry.note).color(#112233)",
+    );
+
+    // 3. `--node` into the first item's Card heading resolves to `card.wf`, `Card`, and its span.
+    let heading_doc = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].0.0"]);
+    let heading_node = heading_doc.get("node").expect("node object");
+    assert_eq!(
+        heading_node.get("file").and_then(JsonValue::as_str),
+        Some("card.wf")
+    );
+    assert_eq!(
+        heading_node.get("component").and_then(JsonValue::as_str),
+        Some("Card")
+    );
+    assert_eq!(
+        heading_node.get("text").and_then(JsonValue::as_str),
+        Some("First")
+    );
+    assert_span_slices(
+        heading_node.get("span").expect("span"),
+        card_src,
+        "Text(heading)",
+    );
+
+    // 4. Duplicate key reports `snapshot.frame` with the defined message.
+    let dup_src = app_src.replace(r#"id: "b""#, r#"id: "a""#);
+    fs::write(&app_path, &dup_src).unwrap();
+    let dup_doc = run_weft_json_expect_failure(&["snapshot", entry_arg]);
+    assert_eq!(dup_doc.get("ok").and_then(JsonValue::as_bool), Some(false));
+    let diags = dup_doc
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert_eq!(diags.len(), 1, "doc: {dup_doc}");
+    assert_eq!(
+        diags[0].get("code").and_then(JsonValue::as_str),
+        Some("snapshot.frame")
+    );
+    assert!(
+        diags[0]
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| m.contains(r#"duplicate key `"a"` in `for`"#)),
+        "doc: {dup_doc}"
+    );
+    assert!(matches!(diags[0].get("span"), Some(JsonValue::Null)));
+}
+
+#[test]
+fn cli_snapshot_context_provided_shadowed_default_and_failing_default() {
+    let theme_src = "pub context theme: string = \"default\"\n";
+    let app_src = concat!(
+        "import \"./theme.wf\" { theme }\n",
+        "\n",
+        "component App {\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Reader()\n",
+        "            Top()\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+        "\n",
+        "component Top {\n",
+        "    provide theme = \"provided\"\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Reader()\n",
+        "            Middle()\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+        "\n",
+        "component Middle {\n",
+        "    provide theme = \"shadowed\"\n",
+        "    view { Reader() }\n",
+        "}\n",
+        "\n",
+        "component Reader {\n",
+        "    inject theme\n",
+        "    view { Text(theme) }\n",
+        "}\n",
+    );
+
+    let dir = TempDir::new();
+    let theme_path = dir.path.join("theme.wf");
+    let app_path = dir.path.join("app.wf");
+    fs::write(&theme_path, theme_src).unwrap();
+    fs::write(&app_path, app_src).unwrap();
+    let entry_arg = app_path.to_str().expect("temp path is UTF-8");
+
+    let doc = run_weft_json(&["snapshot", entry_arg]);
+    assert_eq!(doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let nodes = doc
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    let expected: &[(&str, &str, Option<&str>)] = &[
+        ("view[0]", "Column", None),
+        ("view[0].0", "Text", Some("default")),
+        ("view[0].1", "Column", None),
+        ("view[0].1.0", "Text", Some("provided")),
+        ("view[0].1.1", "Text", Some("shadowed")),
+    ];
+    assert_eq!(nodes.len(), expected.len(), "doc: {doc}");
+    for (node, &(exp_path, exp_tag, exp_text)) in nodes.iter().zip(expected) {
+        assert_eq!(node.get("path").and_then(JsonValue::as_str), Some(exp_path));
+        assert_eq!(node.get("tag").and_then(JsonValue::as_str), Some(exp_tag));
+        let text = match node.get("text") {
+            Some(JsonValue::Null) => None,
+            Some(JsonValue::Str(s)) => Some(s.as_str()),
+            other => panic!(
+                "unexpected text field: {}",
+                other.map_or_else(|| "missing".into(), ToString::to_string)
+            ),
+        };
+        assert_eq!(text, exp_text);
+    }
+
+    // Failing context default reports `snapshot.frame` with the defined error message.
+    let failing_src = concat!(
+        "context broken: int = 1 / (1 - 1)\n",
+        "component App {\n",
+        "    view { Text(\"ok\") }\n",
+        "}\n",
+    );
+    fs::write(&app_path, failing_src).unwrap();
+    let fail_doc = run_weft_json_expect_failure(&["snapshot", entry_arg]);
+    assert_eq!(fail_doc.get("ok").and_then(JsonValue::as_bool), Some(false));
+    let diags = fail_doc
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert_eq!(diags.len(), 1, "doc: {fail_doc}");
+    assert_eq!(
+        diags[0].get("code").and_then(JsonValue::as_str),
+        Some("snapshot.frame")
+    );
+    assert!(
+        diags[0]
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|m| m.contains("default of context `broken` failed: ")),
+        "doc: {fail_doc}"
+    );
+    assert!(matches!(diags[0].get("span"), Some(JsonValue::Null)));
+}
+
+#[test]
+fn cli_snapshot_does_not_run_lifecycle_hooks() {
+    let app_src = concat!(
+        "component App {\n",
+        "    state label: string = \"before\"\n",
+        "    on_mount { label = \"after\" }\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Text(label)\n",
+        "            Banner()\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+        "component Banner {\n",
+        "    state title: string = \"child-before\"\n",
+        "    on_mount { title = \"child-after\" }\n",
+        "    view { Text(title) }\n",
+        "}\n",
+    );
+
+    let dir = TempDir::new();
+    let app_path = dir.path.join("app.wf");
+    fs::write(&app_path, app_src).unwrap();
+    let entry_arg = app_path.to_str().expect("temp path is UTF-8");
+
+    let doc = run_weft_json(&["snapshot", entry_arg]);
+    assert_eq!(doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let nodes = doc
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    let expected: &[(&str, &str, Option<&str>)] = &[
+        ("view[0]", "Column", None),
+        ("view[0].0", "Text", Some("before")),
+        ("view[0].1", "Text", Some("child-before")),
+    ];
+    assert_eq!(nodes.len(), expected.len(), "doc: {doc}");
+    for (node, &(exp_path, exp_tag, exp_text)) in nodes.iter().zip(expected) {
+        assert_eq!(node.get("path").and_then(JsonValue::as_str), Some(exp_path));
+        assert_eq!(node.get("tag").and_then(JsonValue::as_str), Some(exp_tag));
+        let text = match node.get("text") {
+            Some(JsonValue::Null) => None,
+            Some(JsonValue::Str(s)) => Some(s.as_str()),
+            other => panic!(
+                "unexpected text field: {}",
+                other.map_or_else(|| "missing".into(), ToString::to_string)
+            ),
+        };
+        assert_eq!(text, exp_text);
+    }
+
+    let node_doc = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].0"]);
+    assert_eq!(node_doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        node_doc
+            .get("node")
+            .and_then(|n| n.get("text"))
+            .and_then(JsonValue::as_str),
+        Some("before")
+    );
+}
+
+fn checklist_entry_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/checklist/app.wf")
+}
+
+#[test]
+fn cli_check_contract_for_checklist() {
+    let entry = checklist_entry_path();
+    let entry_arg = entry.to_str().expect("checklist path is UTF-8");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .args(["check", entry_arg])
+        .output()
+        .expect("spawn weft check");
+    let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let stderr = String::from_utf8(output.stderr).expect("stderr must be UTF-8");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "weft check failed (stdout: {stdout}, stderr: {stderr})"
+    );
+    assert!(stderr.is_empty(), "expected empty stderr, got: {stderr}");
+    assert!(
+        stdout.starts_with("ok: "),
+        "expected ok confirmation line on stdout, got: {stdout}"
+    );
+
+    let doc = run_weft_json(&["check", entry_arg, "--format", "json"]);
+    assert_eq!(
+        doc.get("schema_version").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    let files = doc
+        .get("files")
+        .and_then(JsonValue::as_array)
+        .expect("files array");
+    assert!(files.is_empty(), "expected empty files array, got {doc}");
+    let diagnostics = doc
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert!(
+        diagnostics.is_empty(),
+        "expected empty diagnostics array, got {doc}"
+    );
+}
+
+#[test]
+fn cli_snapshot_index_contract_for_checklist() {
+    let entry = checklist_entry_path();
+    let entry_arg = entry.to_str().expect("checklist path is UTF-8");
+    let doc = run_weft_json(&["snapshot", entry_arg]);
+
+    assert_eq!(
+        doc.get("schema_version").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    assert_eq!(doc.get("ok").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(doc.get("file").and_then(JsonValue::as_str), Some("app.wf"));
+    assert_eq!(
+        doc.get("component").and_then(JsonValue::as_str),
+        Some("ChecklistApp")
+    );
+
+    let nodes = doc
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    let expected: &[(&str, &str, Option<&str>)] = &[
+        ("view[0]", "Column", None),
+        ("view[0].0", "Text", Some("Weft Checklist")),
+        ("view[0].1", "Row", None),
+        ("view[0].1.0", "Button", Some("+ Add")),
+        ("view[0].1.1", "Button", Some("Hide Done")),
+        ("view[0].1.2", "Button", Some("Scope: Work")),
+        ("view[0].1.3", "Text", Some("Tasks: 3")),
+        ("view[0].2", "Column", None),
+        ("view[0].2.0", "Row", None),
+        ("view[0].2.0.0", "Button", Some("[x]")),
+        ("view[0].2.0.1", "Text", Some("[Work]")),
+        ("view[0].2.0.2", "Text", Some("1. Write RFC")),
+        ("view[0].2.0.3", "Button", Some("Del")),
+        ("view[0].2.1", "Row", None),
+        ("view[0].2.1.0", "Button", Some("[ ]")),
+        ("view[0].2.1.1", "Text", Some("[Work]")),
+        ("view[0].2.1.2", "Text", Some("2. Add examples")),
+        ("view[0].2.1.3", "Button", Some("Del")),
+        ("view[0].2.2", "Row", None),
+        ("view[0].2.2.0", "Button", Some("[ ]")),
+        ("view[0].2.2.1", "Text", Some("[Work]")),
+        ("view[0].2.2.2", "Text", Some("3. Run checks")),
+        ("view[0].2.2.3", "Button", Some("Del")),
+        ("view[0].3", "Row", None),
+        ("view[0].3.0", "Text", Some("Starting...")),
+        (
+            "view[0].3.1",
+            "Text",
+            Some("Mounted: 0 | Unmounted: 0 | Active: 0"),
+        ),
+    ];
+
+    assert_eq!(nodes.len(), expected.len(), "doc: {doc}");
+    for (node, &(exp_path, exp_tag, exp_text)) in nodes.iter().zip(expected) {
+        assert_eq!(node.get("path").and_then(JsonValue::as_str), Some(exp_path));
+        assert_eq!(node.get("tag").and_then(JsonValue::as_str), Some(exp_tag));
+        let text = match node.get("text") {
+            Some(JsonValue::Null) => None,
+            Some(JsonValue::Str(s)) => Some(s.as_str()),
+            other => panic!(
+                "unexpected text field: {}",
+                other.map_or_else(|| "missing".into(), ToString::to_string)
+            ),
+        };
+        assert_eq!(text, exp_text);
+    }
+}
+
+#[test]
+fn cli_snapshot_fails_and_check_succeeds_when_stored_defaults_exceed_cell_budget() {
+    let dir = TempDir::new();
+    let app_path = dir.path.join("over_budget.wf");
+
+    let zeros = format!("[{}0]", "0, ".repeat(4095));
+    let mut src = format!("record Big {{ a: list<int> = {zeros} }}\n");
+    for n in 0..257 {
+        src.push_str(&format!(
+            "record C{n} {{ c: list<int> = Big().a.set_at(0, {n}) }}\n"
+        ));
+    }
+    src.push_str("component App { view { Text(\"ok\") } }\n");
+    fs::write(&app_path, &src).unwrap();
+    let entry_arg = app_path.to_str().expect("temp path is UTF-8");
+
+    // Checking evaluates no default, so `weft check` succeeds in both text and JSON modes.
+    let check_out = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .args(["check", entry_arg])
+        .output()
+        .expect("spawn weft check");
+    let check_stdout = String::from_utf8(check_out.stdout).expect("stdout must be UTF-8");
+    let check_stderr = String::from_utf8(check_out.stderr).expect("stderr must be UTF-8");
+    assert_eq!(
+        check_out.status.code(),
+        Some(0),
+        "weft check failed (stdout: {check_stdout}, stderr: {check_stderr})"
+    );
+    assert!(check_stderr.is_empty(), "unexpected stderr: {check_stderr}");
+    assert!(
+        check_stdout.starts_with("ok: "),
+        "expected ok confirmation line on stdout, got: {check_stdout}"
+    );
+
+    let check_json = run_weft_json(&["check", entry_arg, "--format", "json"]);
+    assert_eq!(
+        check_json.get("ok").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(
+        check_json
+            .get("diagnostics")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|d| d.is_empty()),
+        "expected empty diagnostics, got: {check_json}"
+    );
+
+    // `weft snapshot` instantiates the generation, evaluates defaults, and exits 1 with
+    // `snapshot.frame` when stored defaults exceed the 1,048,576-cell budget.
+    let snap_out = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .args(["snapshot", entry_arg])
+        .output()
+        .expect("spawn weft snapshot");
+    let snap_stdout = String::from_utf8(snap_out.stdout).expect("stdout must be UTF-8");
+    let snap_stderr = String::from_utf8(snap_out.stderr).expect("stderr must be UTF-8");
+    assert_eq!(
+        snap_out.status.code(),
+        Some(1),
+        "expected exit code 1 (stdout: {snap_stdout}, stderr: {snap_stderr})"
+    );
+    assert!(
+        snap_stderr.is_empty(),
+        "expected empty stderr on JSON error, got: {snap_stderr}"
+    );
+    let snap_doc = JsonParser::parse(&snap_stdout)
+        .unwrap_or_else(|err| panic!("invalid JSON stdout ({err}): {snap_stdout}"));
+    assert_eq!(snap_doc.get("ok").and_then(JsonValue::as_bool), Some(false));
+    let diags = snap_doc
+        .get("diagnostics")
+        .and_then(JsonValue::as_array)
+        .expect("diagnostics array");
+    assert_eq!(diags.len(), 1, "doc: {snap_doc}");
+    assert_eq!(
+        diags[0].get("code").and_then(JsonValue::as_str),
+        Some("snapshot.frame")
+    );
+    assert!(matches!(diags[0].get("span"), Some(JsonValue::Null)));
+    let msg = diags[0]
+        .get("message")
+        .and_then(JsonValue::as_str)
+        .expect("diagnostic message");
+    assert!(
+        msg.contains("default of field `c` of record `C255` failed: "),
+        "unexpected message: {msg}"
+    );
+    assert!(
+        msg.contains(
+            "retained list elements and record fields exceeded maximum budget (1048576 cells)"
+        ),
+        "unexpected message: {msg}"
     );
 }

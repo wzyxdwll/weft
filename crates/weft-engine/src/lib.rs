@@ -17,6 +17,22 @@ mod value;
 #[cfg(test)]
 mod baseline_tests;
 #[cfg(test)]
+mod callback_tests;
+#[cfg(test)]
+mod checklist_tests;
+#[cfg(test)]
+mod component_tests;
+#[cfg(test)]
+mod context_tests;
+#[cfg(test)]
+mod control_flow_tests;
+#[cfg(test)]
+mod data_tests;
+#[cfg(test)]
+mod default_budget_tests;
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
 mod tests;

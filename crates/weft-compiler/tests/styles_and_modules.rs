@@ -310,7 +310,8 @@ fn long_style_names_do_not_multiply_diagnostic_bytes() {
 
 #[test]
 fn style_queries_find_the_winning_write_in_the_same_project_read() {
-    use weft_compiler::{analyze_entry_with_style_source, StyleProperty};
+    use weft_compiler::{analyze_entry_with_style_sources, StyleProperty};
+    use weft_syntax::Span;
 
     let entry = Path::new("app.wf");
     let memory = files(&[
@@ -339,6 +340,7 @@ fn style_queries_find_the_winning_write_in_the_same_project_read() {
         memory,
         reads: RefCell::default(),
     };
+    let mut column_span = Span::default();
     for (node, property, file, spelling, kind, definition) in [
         (
             &[0][..],
@@ -368,16 +370,22 @@ fn style_queries_find_the_winning_write_in_the_same_project_read() {
         (&[0, 0][..], "weight", "app.wf", ".bold()", "modifier", None),
     ] {
         resolver.reads.borrow_mut().clear();
-        let (out, source) = analyze_entry_with_style_source(
+        let (out, sources) = analyze_entry_with_style_sources(
             &resolver,
             entry,
-            1,
-            node,
             StyleProperty::parse(property).unwrap(),
         )
         .unwrap();
         assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
-        let source = source.expect(property);
+        let (&first, rest) = node.split_first().unwrap();
+        let root = out.document.components[1].view[first].as_element().unwrap();
+        let target = rest
+            .iter()
+            .fold(root, |n, &j| n.children[j].as_element().unwrap());
+        if node == [0] {
+            column_span = target.span;
+        }
+        let source = sources.get(entry, target.span).expect(property);
         assert_eq!(source.file.as_ref(), Path::new(file));
         assert_eq!(source.definition.as_deref(), definition);
         assert_eq!(source.kind, kind);
@@ -389,22 +397,22 @@ fn style_queries_find_the_winning_write_in_the_same_project_read() {
         assert_eq!(reads.len(), 3);
         assert!(reads.values().all(|&n| n == 1));
     }
-    for (component, node) in [(1, &[0][..]), (1, &[99][..]), (8, &[0][..])] {
-        let (_, source) = analyze_entry_with_style_source(
-            &resolver,
-            entry,
-            component,
-            node,
-            StyleProperty::parse("border").unwrap(),
-        )
-        .unwrap();
-        assert!(source.is_none());
+    let (_, border_sources) =
+        analyze_entry_with_style_sources(&resolver, entry, StyleProperty::parse("border").unwrap())
+            .unwrap();
+    for (file, span) in [
+        (entry, column_span),
+        (entry, Span::new(999, 1000)),
+        (Path::new("other.wf"), column_span),
+    ] {
+        assert!(border_sources.get(file, span).is_none());
     }
+    assert!(border_sources.is_empty());
 }
 
 #[test]
 fn deep_style_queries_preserve_diamond_sharing_and_suppress_invalid_origins() {
-    use weft_compiler::{analyze_entry_with_style_source, StyleProperty};
+    use weft_compiler::{analyze_entry_with_style_sources, StyleProperty};
 
     let entry = Path::new("app.wf");
     let property = StyleProperty::parse("bg").unwrap();
@@ -414,17 +422,161 @@ fn deep_style_queries_preserve_diamond_sharing_and_suppress_invalid_origins() {
     }
     text.push_str("style s4000 { bg: #abc }");
     let mut resolver = files(&[("app.wf", &text)]);
-    let (analysis, source) =
-        analyze_entry_with_style_source(&resolver, entry, 0, &[0], property).unwrap();
+    let (analysis, sources) = analyze_entry_with_style_sources(&resolver, entry, property).unwrap();
     assert!(analysis.diagnostics.is_empty());
-    assert_eq!(source.unwrap().definition.as_deref(), Some("s4000"));
+    let row_span = analysis.document.components[0].view[0].span();
+    assert_eq!(
+        sources.get(entry, row_span).unwrap().definition.as_deref(),
+        Some("s4000")
+    );
     resolver
         .files
         .get_mut(entry)
         .unwrap()
         .push_str(" style unused { use: unused }");
-    let (analysis, source) =
-        analyze_entry_with_style_source(&resolver, entry, 0, &[0], property).unwrap();
+    let (analysis, sources) = analyze_entry_with_style_sources(&resolver, entry, property).unwrap();
     assert!(analysis.diagnostics.iter().any(|d| d.code == "style.cycle"));
-    assert!(source.is_none());
+    assert!(sources.get(entry, row_span).is_none());
+    assert!(sources.is_empty());
+}
+
+#[test]
+fn style_sources_resolve_per_module_bindings_and_default_and_named_slot_content() {
+    use weft_compiler::{analyze_entry_with_style_sources, StyleProperty};
+    use weft_syntax::Span;
+
+    let theme_src = "pub style pill {\n    bg: #112233\n}\n";
+    let card_src = concat!(
+        "import \"./theme.wf\" { pill }\n",
+        "pub component Card {\n",
+        "    prop width: int = 10\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Text(\"card\").use(pill)\n",
+        "            slot\n",
+        "            slot(footer)\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let app_src = concat!(
+        "import \"./card.wf\" { Card }\n",
+        "style pill {\n",
+        "    bg: #445566\n",
+        "}\n",
+        "component App {\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Text(\"app\").use(pill)\n",
+        "            Card(width: 24) {\n",
+        "                Text(\"default\").use(pill)\n",
+        "                slot(footer) {\n",
+        "                    Row(width: 40) {\n",
+        "                        Text(\"footer\").use(pill)\n",
+        "                    }\n",
+        "                }\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+
+    let span_of = |src: &str, needle: &str| {
+        let start = src.find(needle).expect("fixture needle present");
+        assert_eq!(src.matches(needle).count(), 1);
+        Span::new(start, start + needle.len())
+    };
+
+    let entry = Path::new("app.wf");
+    let card_path = Path::new("card.wf");
+    let theme_path = Path::new("theme.wf");
+    let resolver = CountingResolver {
+        memory: files(&[
+            ("theme.wf", theme_src),
+            ("card.wf", card_src),
+            ("app.wf", app_src),
+        ]),
+        reads: RefCell::default(),
+    };
+
+    let (analysis, bg_sources) =
+        analyze_entry_with_style_sources(&resolver, entry, StyleProperty::parse("bg").unwrap())
+            .unwrap();
+    assert!(analysis.diagnostics.is_empty());
+    assert_eq!(resolver.reads.borrow().len(), 3);
+    assert!(resolver.reads.borrow().values().all(|&n| n == 1));
+
+    let card_text = span_of(card_src, r#"Text("card").use(pill)"#);
+    let card_src_entry = bg_sources
+        .get(card_path, card_text)
+        .expect("card element bg source");
+    assert_eq!(card_src_entry.file.as_ref(), theme_path);
+    assert_eq!(card_src_entry.kind, "definition");
+    assert_eq!(card_src_entry.definition.as_deref(), Some("pill"));
+    assert_eq!(
+        &theme_src[card_src_entry.span.start..card_src_entry.span.end],
+        "bg: #112233"
+    );
+
+    for needle in [
+        r#"Text("app").use(pill)"#,
+        r#"Text("default").use(pill)"#,
+        r#"Text("footer").use(pill)"#,
+    ] {
+        let el_span = span_of(app_src, needle);
+        let src_entry = bg_sources.get(entry, el_span).expect("app bg source");
+        assert_eq!(src_entry.file.as_ref(), entry);
+        assert_eq!(src_entry.kind, "definition");
+        assert_eq!(src_entry.definition.as_deref(), Some("pill"));
+        assert_eq!(
+            &app_src[src_entry.span.start..src_entry.span.end],
+            "bg: #445566"
+        );
+    }
+
+    // Elements without a writer for `radius` have no recorded source.
+    let (analysis, radius_sources) =
+        analyze_entry_with_style_sources(&resolver, entry, StyleProperty::parse("radius").unwrap())
+            .unwrap();
+    assert!(analysis.diagnostics.is_empty());
+    assert!(radius_sources.get(card_path, card_text).is_none());
+    assert!(radius_sources
+        .get(entry, span_of(app_src, r#"Text("default").use(pill)"#))
+        .is_none());
+    assert!(radius_sources.is_empty());
+
+    // Component invocation `prop` arguments named after style properties are not recorded as
+    // element style writers, while built-in elements inside named slot content are recorded.
+    let (analysis, width_sources) =
+        analyze_entry_with_style_sources(&resolver, entry, StyleProperty::parse("width").unwrap())
+            .unwrap();
+    assert!(analysis.diagnostics.is_empty());
+    let call_needle = concat!(
+        "Card(width: 24) {\n",
+        "                Text(\"default\").use(pill)\n",
+        "                slot(footer) {\n",
+        "                    Row(width: 40) {\n",
+        "                        Text(\"footer\").use(pill)\n",
+        "                    }\n",
+        "                }\n",
+        "            }",
+    );
+    assert!(width_sources
+        .get(entry, span_of(app_src, call_needle))
+        .is_none());
+    let row_needle = concat!(
+        "Row(width: 40) {\n",
+        "                        Text(\"footer\").use(pill)\n",
+        "                    }",
+    );
+    let row_source = width_sources
+        .get(entry, span_of(app_src, row_needle))
+        .expect("named slot Row width source");
+    assert_eq!(row_source.file.as_ref(), entry);
+    assert_eq!(row_source.kind, "argument");
+    assert_eq!(row_source.definition, None);
+    assert_eq!(
+        &app_src[row_source.span.start..row_source.span.end],
+        "width: 40"
+    );
 }

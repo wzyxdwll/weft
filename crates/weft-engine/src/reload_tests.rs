@@ -109,7 +109,7 @@ fn first_reload_at_new_dpi_uses_physical_cursor_and_cancels_the_old_press() {
     frame(&mut host, FrameStatus::Rendered);
     host.on_cursor_moved(540.0, 360.0, 1.0);
     host.on_mouse_pressed();
-    assert_eq!(host.pointer.pressed_button, Some(0));
+    assert_eq!(host.pointer.pressed_button, host.button_occurrence(0));
     let new = src
         .replace("560", "120")
         .replace("380", "120")
@@ -147,7 +147,7 @@ fn first_reload_at_new_dpi_uses_physical_cursor_and_cancels_the_old_press() {
         |cmd| matches!(cmd, PaintCommand::FillRoundedRect { rect: r, color, .. }
         if *r == rect && *color == Color::from_rgb8(0xaa, 0xbb, 0xcc))
     ));
-    assert_eq!(host.pointer.hovered_button, Some(0));
+    assert_eq!(host.pointer.hovered_button, host.button_occurrence(0));
     host.on_mouse_released_at_scale(2.0, &mut Vec::new());
     assert_eq!(value(&mut host, "n"), Value::Int(0));
     host.on_mouse_pressed_at_scale(2.0);

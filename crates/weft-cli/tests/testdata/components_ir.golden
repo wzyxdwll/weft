@@ -1,0 +1,27 @@
+program file=app.wf runnable=c0
+component c0 App @28..438
+  field f0 prop on_finish: action @46..68 = default
+  field f1 prop on_ratio: action(float) @71..99 = default
+  field f2 state picked: int @102..123 = 0:int@122..123
+  field f3 state msg: string @126..148 = "":string@146..148
+  derived_order []
+  action a0 |p0 id: int @225..227, p1 label: string @229..234| @224..316 [f2 = p0:int@255..257 @246..257, f3 = template([p1@274..279, " #", p0@283..285]):string@272..287 @266..287, call f1(int_to_float(p0:int@305..307):float@305..307) @296..308]
+  node n0 call c1 Card site=0 @162..432 args=[f0(title)="Demo":string@181..187 @174..187, f1(scale)=int_to_float((7:int@202..203 / 2:int@206..207):int@202..207):float@202..207 @195..207, f2(on_pick)=a0 @215..316, f3(on_done)=forward(f0) @324..342]
+    slot default
+      node n1 view[0].0 Text @357..379 label=template(["Body: ", f2@370..376]):string@362..378 style={}
+    slot footer @386..426
+      node n2 view[0].slot(footer)[0] Text @409..418 label=f3:string@414..417 style={}
+component c1 pub Card file=card.wf @0..302
+  field f0 prop title: string @23..41 = default
+  field f1 prop scale: float @44..67 = 1.0:float@64..67
+  field f2 prop on_pick: action(int, string) @70..103 = default
+  field f3 prop on_done: action @106..126 = default
+  derived_order []
+  action a0 @228..249 [call f2(1:int@238..239, f0:string@241..246) @230..247]
+  action a1 @282..289 [call f3() @282..289]
+  node n0 view[0] Column @140..296 style={}
+    node n1 view[0].0 Text @155..166 label=f0:string@160..165 style={}
+    node n2 outlet @173..177
+    node n3 outlet footer @184..196
+    node n4 view[0].3 Button @203..250 label="Pick":string@210..216 on_click=a0 style={}
+    node n5 view[0].4 Button @257..290 label="Done":string@264..270 on_click=a1 style={}

@@ -2,15 +2,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use weft_compiler::program::{
-    Action, ActionId, Align, Assignment, BindingId, Component, ComponentId, ExecutableProgram,
-    Field, FieldId, NodeId, NodeLength, NodeStyle, StyleBinding, TemplatePart, TypedExpr,
-    TypedExprKind, ViewNode,
+    Action, ActionId, ActionParam, ActionStmt, Align, Assignment, BindingId, CallViewNode,
+    Component, ComponentId, ElementViewNode, ExecutableProgram, Field, FieldId, ForViewNode,
+    IfBranch, IfViewNode, Invocation, LoopVar, LoopVarId, NodeId, NodeLength, NodeStyle,
+    OutletViewNode, ParamId, PropArg, PropArgValue, SlotContent, StyleBinding, TemplatePart,
+    TypedExpr, TypedExprKind, ViewNode, ViewNodeKind,
 };
 use weft_compiler::{
-    analyze_entry, analyze_entry_with_style_source, analyze_file, analyze_module, analyze_source,
+    analyze_entry, analyze_entry_with_style_sources, analyze_file, analyze_module, analyze_source,
     BuiltinElement, MemoryResolver, Number, StyleProperty, ValueType,
 };
-use weft_syntax::{BinOp, FieldKind, Span};
+use weft_syntax::{BinOp, FieldKind, Span, UnaryOp};
 
 fn slice(src: &str, span: Span) -> &str {
     &src[span.start..span.end]
@@ -28,16 +30,46 @@ fn expr_mentions_field(expr: &TypedExpr, target: FieldId) -> bool {
         TypedExprKind::Int(_)
         | TypedExprKind::Float(_)
         | TypedExprKind::Bool(_)
-        | TypedExprKind::String(_) => false,
+        | TypedExprKind::String(_)
+        | TypedExprKind::ParamRead(_)
+        | TypedExprKind::LoopRead(_) => false,
         TypedExprKind::FieldRead(id) => *id == target,
-        TypedExprKind::Binary { lhs, rhs, .. } => {
+        TypedExprKind::Binary { lhs, rhs, .. }
+        | TypedExprKind::Compare { lhs, rhs, .. }
+        | TypedExprKind::Logical { lhs, rhs, .. } => {
             expr_mentions_field(lhs, target) || expr_mentions_field(rhs, target)
         }
+        TypedExprKind::Unary { operand, .. } => expr_mentions_field(operand, target),
         TypedExprKind::Template(parts) => parts.iter().any(|part| match part {
-            TemplatePart::Literal(_) => false,
+            TemplatePart::Literal(_) | TemplatePart::Param { .. } | TemplatePart::Loop { .. } => {
+                false
+            }
             TemplatePart::Field { field, .. } => *field == target,
         }),
         TypedExprKind::IntToFloat(inner) => expr_mentions_field(inner, target),
+        TypedExprKind::List(items) => items.iter().any(|item| expr_mentions_field(item, target)),
+        TypedExprKind::Record { fields, .. } => fields
+            .iter()
+            .any(|(_, value)| expr_mentions_field(value, target)),
+        TypedExprKind::FieldGet { target: base, .. } => expr_mentions_field(base, target),
+        TypedExprKind::RecordWith { base, fields } => {
+            expr_mentions_field(base, target)
+                || fields
+                    .iter()
+                    .any(|(_, value)| expr_mentions_field(value, target))
+        }
+        TypedExprKind::ListLen(list) => expr_mentions_field(list, target),
+        TypedExprKind::ListAppend { list, item } => {
+            expr_mentions_field(list, target) || expr_mentions_field(item, target)
+        }
+        TypedExprKind::ListRemoveAt { list, index } => {
+            expr_mentions_field(list, target) || expr_mentions_field(index, target)
+        }
+        TypedExprKind::ListSetAt { list, index, item } => {
+            expr_mentions_field(list, target)
+                || expr_mentions_field(index, target)
+                || expr_mentions_field(item, target)
+        }
     }
 }
 
@@ -56,10 +88,27 @@ fn eval_numeric_ir(expr: &TypedExpr) -> Result<Number, &'static str> {
             let r = eval_numeric_ir(rhs)?;
             l.binary(*op, r)
         }
-        TypedExprKind::Bool(_)
+        TypedExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => Ok(eval_numeric_ir(operand)?.negate()),
+        TypedExprKind::Unary { .. }
+        | TypedExprKind::Compare { .. }
+        | TypedExprKind::Logical { .. }
+        | TypedExprKind::Bool(_)
         | TypedExprKind::String(_)
         | TypedExprKind::FieldRead(_)
-        | TypedExprKind::Template(_) => Err("non-numeric constant expression"),
+        | TypedExprKind::ParamRead(_)
+        | TypedExprKind::LoopRead(_)
+        | TypedExprKind::Template(_)
+        | TypedExprKind::List(_)
+        | TypedExprKind::Record { .. }
+        | TypedExprKind::FieldGet { .. }
+        | TypedExprKind::RecordWith { .. }
+        | TypedExprKind::ListLen(_)
+        | TypedExprKind::ListAppend { .. }
+        | TypedExprKind::ListRemoveAt { .. }
+        | TypedExprKind::ListSetAt { .. } => Err("non-numeric constant expression"),
     }
 }
 
@@ -73,6 +122,9 @@ fn executable_program_and_all_ir_types_are_send_sync_static() {
     assert_send_sync_static::<NodeId>();
     assert_send_sync_static::<ActionId>();
     assert_send_sync_static::<BindingId>();
+    assert_send_sync_static::<ParamId>();
+    assert_send_sync_static::<LoopVarId>();
+    assert_send_sync_static::<LoopVar>();
     assert_send_sync_static::<Align>();
     assert_send_sync_static::<NodeLength>();
     assert_send_sync_static::<NodeStyle>();
@@ -81,7 +133,20 @@ fn executable_program_and_all_ir_types_are_send_sync_static() {
     assert_send_sync_static::<TypedExpr>();
     assert_send_sync_static::<TypedExprKind>();
     assert_send_sync_static::<Assignment>();
+    assert_send_sync_static::<Invocation>();
+    assert_send_sync_static::<ActionStmt>();
+    assert_send_sync_static::<ActionParam>();
     assert_send_sync_static::<Action>();
+    assert_send_sync_static::<ElementViewNode>();
+    assert_send_sync_static::<PropArgValue>();
+    assert_send_sync_static::<PropArg>();
+    assert_send_sync_static::<SlotContent>();
+    assert_send_sync_static::<CallViewNode>();
+    assert_send_sync_static::<OutletViewNode>();
+    assert_send_sync_static::<IfBranch>();
+    assert_send_sync_static::<IfViewNode>();
+    assert_send_sync_static::<ForViewNode>();
+    assert_send_sync_static::<ViewNodeKind>();
     assert_send_sync_static::<ViewNode>();
     assert_send_sync_static::<Field>();
     assert_send_sync_static::<Component>();
@@ -230,7 +295,7 @@ fn validation_invariant_holds_across_wp1_wp2_r1_counter_and_style_only_entries()
     let sum65 = flat_sum_component(65);
 
     let sources: Vec<(&str, &str)> = vec![
-        // WP1 parity table cases (all 20 cases)
+        // Baseline parity table cases (all 20 cases)
         (
             "wp1_int_math",
             r#"component IntMath {
@@ -331,7 +396,7 @@ fn validation_invariant_holds_across_wp1_wp2_r1_counter_and_style_only_entries()
             "wp1_state_reads_later",
             r#"component StateFieldOrder { state first: int = second + 1 state second: int = 10 view { Text("{first},{second}") } }"#,
         ),
-        // WP2 span & recovery test sources
+        // Span & recovery test sources
         (
             "wp2_exact_spans",
             concat!(
@@ -453,7 +518,7 @@ fn validation_invariant_holds_across_wp1_wp2_r1_counter_and_style_only_entries()
         ),
     ];
 
-    for (name, src) in sources {
+    for &(name, src) in &sources {
         let out = analyze_source(src);
         assert_eq!(
             out.program.is_some(),
@@ -462,6 +527,24 @@ fn validation_invariant_holds_across_wp1_wp2_r1_counter_and_style_only_entries()
             out.program.is_some(),
             out.diagnostics.len()
         );
+    }
+
+    // RFC 0004 changed r1_17..r1_20, r1_22 and r1_23 on purpose: `>`, `>=`, `&&` and a trailing
+    // `>` are operators now, so only some of these sources remain invalid. The invariant above
+    // holds for each; this pins which side of it each one lands on.
+    for (name, valid) in [
+        ("r1_17", false),
+        ("r1_18", true),
+        ("r1_19", false),
+        ("r1_20", true),
+        ("r1_22", false),
+        ("r1_23", false),
+    ] {
+        let (_, src) = sources
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .unwrap_or_else(|| panic!("missing source `{name}`"));
+        assert_eq!(analyze_source(src).program.is_some(), valid, "{name}");
     }
 
     // R1 case 1 with a real MemoryResolver graph as well.
@@ -603,7 +686,14 @@ fn coercion_wraps_complete_initializers_derived_and_action_rhs_only() {
     let f_id = find_field(comp, "f").id();
     let inferred_id = find_field(comp, "inferred").id();
     assert_eq!(comp.actions().len(), 1);
-    let assigns = comp.actions()[0].assignments();
+    let assigns: Vec<&Assignment> = comp.actions()[0]
+        .statements()
+        .iter()
+        .map(|stmt| match stmt {
+            ActionStmt::Assign(a) => a,
+            ActionStmt::Invoke(_) => panic!("expected assignment statement"),
+        })
+        .collect();
     assert_eq!(assigns.len(), 2);
 
     assert_eq!(assigns[0].target(), f_id);
@@ -758,11 +848,11 @@ fn templates_never_simplify_to_field_reads_and_preserve_repeated_refs_braces_and
     let s_id = find_field(comp, "s").id();
     let a_id = find_field(comp, "a").id();
 
-    let root = comp.node(comp.view_roots()[0]);
+    let root = comp.node(comp.view_roots()[0]).as_element().expect("root");
     assert_eq!(root.children().len(), 4);
 
     // `"{s}"` lowers to Template([Field(s)]), NOT FieldRead(s).
-    let n0 = comp.node(root.children()[0]);
+    let n0 = comp.node(root.children()[0]).as_element().expect("n0");
     let label0 = n0.label().expect("label 0");
     assert_eq!(label0.ty(), ValueType::String);
     let TypedExprKind::Template(parts0) = label0.kind() else {
@@ -776,7 +866,7 @@ fn templates_never_simplify_to_field_reads_and_preserve_repeated_refs_braces_and
     assert_eq!(slice(src, span), "s");
 
     // `"{a}{a}{}"` keeps both `a` references (distinct spans) and literal `{}`.
-    let n1 = comp.node(root.children()[1]);
+    let n1 = comp.node(root.children()[1]).as_element().expect("n1");
     let TypedExprKind::Template(parts1) = n1.label().expect("label 1").kind() else {
         panic!("expected Template for `\"{{a}}{{a}}{{}}\"`");
     };
@@ -802,8 +892,8 @@ fn templates_never_simplify_to_field_reads_and_preserve_repeated_refs_braces_and
     assert_eq!(slice(src, s_second), "a");
     assert_eq!(parts1[2], TemplatePart::Literal("{}".to_string()));
 
-    // `"\{a}"` keeps WP1/WP2 behavior: still interpolates `a` with exact byte span.
-    let n2 = comp.node(root.children()[2]);
+    // `"\{a}"` keeps baseline template behavior: still interpolates `a` with exact byte span.
+    let n2 = comp.node(root.children()[2]).as_element().expect("n2");
     let TypedExprKind::Template(parts2) = n2.label().expect("label 2").kind() else {
         panic!("expected Template for `\"\\{{a}}\"`");
     };
@@ -819,7 +909,7 @@ fn templates_never_simplify_to_field_reads_and_preserve_repeated_refs_braces_and
     assert_eq!(slice(src, s_esc), "a");
 
     // Direct identifier `Text(s)` lowers to `FieldRead(s_id)`.
-    let n3 = comp.node(root.children()[3]);
+    let n3 = comp.node(root.children()[3]).as_element().expect("n3");
     assert!(matches!(
         n3.label().expect("label 3").kind(),
         TypedExprKind::FieldRead(id) if *id == s_id
@@ -852,7 +942,7 @@ fn surviving_bindings_prune_overridden_args_and_reject_immutable_action_targets(
     let p_id = find_field(comp, "p").id();
     let z_id = find_field(comp, "z").id();
 
-    let col = comp.node(comp.view_roots()[0]);
+    let col = comp.node(comp.view_roots()[0]).as_element().expect("col");
     assert_eq!(col.element(), BuiltinElement::Column);
     assert_eq!(col.selector(), "view[0]");
     assert_eq!(col.children().len(), 2);
@@ -883,7 +973,7 @@ fn surviving_bindings_prune_overridden_args_and_reject_immutable_action_targets(
     }
 
     // Text("p={p}") -> Literal("p="), Field(p_id).
-    let text_node = comp.node(col.children()[0]);
+    let text_node = comp.node(col.children()[0]).as_element().expect("text");
     assert_eq!(text_node.element(), BuiltinElement::Text);
     assert_eq!(text_node.selector(), "view[0].0");
     let TypedExprKind::Template(parts) = text_node.label().expect("text label").kind() else {
@@ -898,13 +988,16 @@ fn surviving_bindings_prune_overridden_args_and_reject_immutable_action_targets(
     assert_eq!(slice(src, span), "p");
 
     // Button("+", on_click: { p = p + 1 }) targets `p_id`.
-    let btn_node = comp.node(col.children()[1]);
+    let btn_node = comp.node(col.children()[1]).as_element().expect("btn");
     assert_eq!(btn_node.element(), BuiltinElement::Button);
     assert_eq!(btn_node.selector(), "view[0].1");
     let action_id = btn_node.on_click().expect("button action");
     let action = comp.action(action_id);
-    assert_eq!(action.assignments().len(), 1);
-    assert_eq!(action.assignments()[0].target(), p_id);
+    assert_eq!(action.statements().len(), 1);
+    let ActionStmt::Assign(assign) = &action.statements()[0] else {
+        panic!("expected assignment statement");
+    };
+    assert_eq!(assign.target(), p_id);
 
     // Changing the button's target to a `prop` or `derived` yields `action.immutable` and no program.
     for bad_src in [
@@ -947,21 +1040,19 @@ fn style_source_query_returns_program_unfolded_gap_shared_padding_binding_and_so
     let resolver = MemoryResolver {
         files: [(PathBuf::from("app.wf"), src.to_string())].into(),
     };
-    let (analysis, source) = analyze_entry_with_style_source(
+    let (analysis, sources) = analyze_entry_with_style_sources(
         &resolver,
         Path::new("app.wf"),
-        0,
-        &[0],
         StyleProperty::parse("padding_y").expect("padding_y property"),
     )
-    .expect("analyze with style source");
+    .expect("analyze with style sources");
 
     assert!(analysis.diagnostics.is_empty());
     let prog = analysis.program.as_ref().expect("program");
     let comp = prog.component(prog.runnable_component().expect("runnable"));
     let p_id = find_field(comp, "p").id();
     let z_id = find_field(comp, "z").id();
-    let row = comp.node(comp.view_roots()[0]);
+    let row = comp.node(comp.view_roots()[0]).as_element().expect("row");
 
     // `gap` stays a Binary expression (1 + 2), never constant-folded.
     let gap = row.gap().expect("row gap");
@@ -997,7 +1088,10 @@ fn style_source_query_returns_program_unfolded_gap_shared_padding_binding_and_so
     assert!(!expr_mentions_field(binding.expr(), z_id));
 
     // Returned `StyleSource` span slices to `padding: p`.
-    let source = source.expect("padding_y style source");
+    let row_node = comp.node(comp.view_roots()[0]);
+    let source = sources
+        .get(comp.file().expect("component file"), row_node.span())
+        .expect("padding_y style source");
     assert_eq!(source.kind, "argument");
     assert_eq!(source.definition, None);
     assert_eq!(source.file.as_ref(), Path::new("app.wf"));
@@ -1031,10 +1125,17 @@ fn action_lowers_four_assignments_in_source_order_with_targets_and_typed_rhs() {
     let result_id = find_field(comp, "result").id();
     let z_id = find_field(comp, "z").id();
 
-    let btn = comp.node(comp.view_roots()[0]);
+    let btn = comp.node(comp.view_roots()[0]).as_element().expect("btn");
     let action_id = btn.on_click().expect("on_click action");
     let action = comp.action(action_id);
-    let assigns = action.assignments();
+    let assigns: Vec<&Assignment> = action
+        .statements()
+        .iter()
+        .map(|stmt| match stmt {
+            ActionStmt::Assign(a) => a,
+            ActionStmt::Invoke(_) => panic!("expected assignment statement"),
+        })
+        .collect();
     assert_eq!(assigns.len(), 4);
 
     // 1. `n = n + 1`
@@ -1107,12 +1208,16 @@ fn multi_component_and_multi_root_program_preserves_order_selectors_and_align() 
     assert!(first.fields()[0].init().is_none());
     assert_eq!(first.view_roots().len(), 2);
     assert_eq!(first.nodes().len(), 4);
-    assert_eq!(first.nodes()[0].selector(), "view[0]");
-    assert_eq!(first.nodes()[0].align(), Some(Align::Stretch));
-    assert_eq!(first.nodes()[1].selector(), "view[0].0");
-    assert_eq!(first.nodes()[2].selector(), "view[1]");
-    assert_eq!(first.nodes()[2].align(), Some(Align::End));
-    assert_eq!(first.nodes()[3].selector(), "view[1].0");
+    let n0 = first.nodes()[0].as_element().expect("n0");
+    let n1 = first.nodes()[1].as_element().expect("n1");
+    let n2 = first.nodes()[2].as_element().expect("n2");
+    let n3 = first.nodes()[3].as_element().expect("n3");
+    assert_eq!(n0.selector(), "view[0]");
+    assert_eq!(n0.align(), Some(Align::Stretch));
+    assert_eq!(n1.selector(), "view[0].0");
+    assert_eq!(n2.selector(), "view[1]");
+    assert_eq!(n2.align(), Some(Align::End));
+    assert_eq!(n3.selector(), "view[1].0");
 
     let second = &prog.components()[1];
     assert_eq!(second.name(), "Second");
@@ -1122,4 +1227,219 @@ fn multi_component_and_multi_root_program_preserves_order_selectors_and_align() 
     assert!(printed.contains("component c1 Second"));
     assert!(printed.contains("int_to_float(1:int"));
     assert!(printed.contains("bindings=[b0(arg#0 padding "));
+}
+
+// ============================================================================
+// RFC 0004: comparison, logical and unary operators
+// ============================================================================
+
+/// Analyze a component whose single `derived d = <expr>` is the expression under test.
+fn analyze_operator_expr(expr: &str) -> (String, weft_compiler::AnalysisOutput) {
+    let src = format!(
+        "component C {{ state i = 1 state f = 1.5 state s = \"a\" state b = true derived d = {expr} view {{ Text(\"x\") }} }}"
+    );
+    let out = analyze_source(&src);
+    (src, out)
+}
+
+#[test]
+fn operator_types_table_accepts_every_valid_row_and_types_the_result() {
+    for (expr, ty) in [
+        ("-i", ValueType::Int),
+        ("-f", ValueType::Float),
+        ("- - i", ValueType::Int),
+        ("-(i + 1)", ValueType::Int),
+        ("!b", ValueType::Bool),
+        ("!!b", ValueType::Bool),
+        ("!(i < 2)", ValueType::Bool),
+        ("i == i", ValueType::Bool),
+        ("i == f", ValueType::Bool),
+        ("f != i", ValueType::Bool),
+        ("f == f", ValueType::Bool),
+        ("s == s", ValueType::Bool),
+        ("s != \"b\"", ValueType::Bool),
+        ("b == b", ValueType::Bool),
+        ("b != true", ValueType::Bool),
+        ("i < i", ValueType::Bool),
+        ("i <= f", ValueType::Bool),
+        ("f > i", ValueType::Bool),
+        ("f >= f", ValueType::Bool),
+        ("b && b", ValueType::Bool),
+        ("b || !b", ValueType::Bool),
+        ("i > 0 && f < 2.0 || s == \"a\"", ValueType::Bool),
+        ("(b == b) == b", ValueType::Bool),
+    ] {
+        let (src, out) = analyze_operator_expr(expr);
+        assert!(out.diagnostics.is_empty(), "{expr}: {:?}", out.diagnostics);
+        let prog = out.program.as_ref().unwrap_or_else(|| panic!("{src}"));
+        let comp = prog.component(prog.runnable_component().unwrap());
+        assert_eq!(find_field(comp, "d").ty(), ty, "{expr}");
+    }
+}
+
+#[test]
+fn operator_types_table_rejects_every_other_combination_with_type_mismatch_on_the_operator_span() {
+    for expr in [
+        // Prefix operators.
+        "-s",
+        "-b",
+        "!i",
+        "!f",
+        "!s",
+        // Equality needs two numbers, two strings or two bools.
+        "s == i",
+        "i == s",
+        "b == i",
+        "f != b",
+        "s != b",
+        "b == s",
+        // Ordering is for numbers only.
+        "s < s",
+        "s >= \"a\"",
+        "b < b",
+        "b <= true",
+        "i < s",
+        "f > b",
+        // Logical operators need two bools.
+        "b && i",
+        "i || b",
+        "s && s",
+        "f || f",
+        "b && 1",
+    ] {
+        let (src, out) = analyze_operator_expr(expr);
+        assert_eq!(out.diagnostics.len(), 1, "{expr}: {:?}", out.diagnostics);
+        let diagnostic = &out.diagnostics[0];
+        assert_eq!(diagnostic.code, "type.mismatch", "{expr}");
+        assert_eq!(slice(&src, diagnostic.span), expr, "{expr}");
+        assert!(out.program.is_none(), "{expr}");
+    }
+}
+
+#[test]
+fn operand_errors_do_not_cascade_through_the_new_operators() {
+    // Each source holds exactly one root-cause diagnostic; the operators above it stay silent.
+    for (expr, code, culprit) in [
+        ("-ghost", "name.undefined", "ghost"),
+        ("!ghost", "name.undefined", "ghost"),
+        ("ghost < 1", "name.undefined", "ghost"),
+        ("1 == ghost", "name.undefined", "ghost"),
+        ("ghost && ghost2", "name.undefined", "ghost"),
+        ("-(1 + \"x\")", "type.mismatch", "1 + \"x\""),
+        ("!(1 + \"x\")", "type.mismatch", "1 + \"x\""),
+        ("(1 + \"x\") == 2", "type.mismatch", "1 + \"x\""),
+        ("(1 + \"x\") < 2", "type.mismatch", "1 + \"x\""),
+        ("(1 + \"x\") && b", "type.mismatch", "1 + \"x\""),
+        ("b || (1 + \"x\")", "type.mismatch", "1 + \"x\""),
+        ("-(-s)", "type.mismatch", "-s"),
+    ] {
+        let (src, out) = analyze_operator_expr(expr);
+        let first = out.diagnostics.first().unwrap_or_else(|| panic!("{expr}"));
+        assert_eq!(first.code, code, "{expr}");
+        assert_eq!(slice(&src, first.span), culprit, "{expr}");
+        if !expr.contains("ghost2") {
+            assert_eq!(out.diagnostics.len(), 1, "{expr}: {:?}", out.diagnostics);
+        }
+    }
+}
+
+#[test]
+fn comparison_and_logical_results_feed_bool_and_string_slots_but_not_numeric_arguments() {
+    // A bool result can initialize a bool field and be displayed.
+    let ok = analyze_source(
+        "component C { state n = 5 derived big: bool = n > 3 view { Text(big) Text(n > 3) Text(\"{big}\") } }",
+    );
+    assert!(ok.diagnostics.is_empty(), "{:?}", ok.diagnostics);
+
+    // An int result is not a bool.
+    let bad =
+        analyze_source("component C { state n = 5 derived big: bool = -n view { Text(\"x\") } }");
+    assert_eq!(bad.diagnostics.len(), 1);
+    assert_eq!(bad.diagnostics[0].code, "type.mismatch");
+
+    // A bool in a numeric argument is a `type.mismatch`, as before.
+    let gap = analyze_source("component C { state n = 5 view { Column(gap: n > 3) } }");
+    let codes: Vec<&str> = gap.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, vec!["type.mismatch"]);
+}
+
+#[test]
+fn mixed_comparison_has_no_int_to_float_node_and_every_new_form_prints_in_ir() {
+    let src = concat!(
+        "component C {\n",
+        "    state i = 3\n",
+        "    state f = 1.5\n",
+        "    state b = true\n",
+        "    derived neg = -i\n",
+        "    derived negf = -f\n",
+        "    derived inv = !b\n",
+        "    derived mixed = i < f\n",
+        "    derived same = i == 3\n",
+        "    derived both = b && i > 2\n",
+        "    derived either = b || !b\n",
+        "    derived grouped = -(i + 1) >= 0\n",
+        "    view { Text(\"x\") }\n",
+        "}\n",
+    );
+    let out = analyze_source(src);
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let printed = out.program.as_ref().expect("program").to_string();
+
+    // f0 = i, f1 = f, f2 = b.
+    let neg_start = src.find("-i").unwrap();
+    let neg_span = format!("@{neg_start}..{}", neg_start + 2);
+    let i_in_neg = format!("@{}..{}", neg_start + 1, neg_start + 2);
+    assert!(
+        printed.contains(&format!("= (-f0:int{i_in_neg}):int{neg_span}")),
+        "{printed}"
+    );
+    let negf_start = src.find("-f").unwrap();
+    assert!(
+        printed.contains(&format!(
+            "= (-f1:float@{}..{}):float@{negf_start}..{}",
+            negf_start + 1,
+            negf_start + 2,
+            negf_start + 2
+        )),
+        "{printed}"
+    );
+    let inv_start = src.find("!b\n").unwrap();
+    assert!(
+        printed.contains(&format!(
+            "= (!f2:bool@{}..{}):bool@{inv_start}..{}",
+            inv_start + 1,
+            inv_start + 2,
+            inv_start + 2
+        )),
+        "{printed}"
+    );
+    // The mixed comparison keeps both operand types and never inserts a coercion.
+    let mixed = src.find("i < f").unwrap();
+    assert!(
+        printed.contains(&format!(
+            "= (f0:int@{mixed}..{} < f1:float@{}..{}):bool@{mixed}..{}",
+            mixed + 1,
+            mixed + 4,
+            mixed + 5,
+            mixed + 5
+        )),
+        "{printed}"
+    );
+    assert!(!printed.contains("int_to_float"), "{printed}");
+    let same = src.find("i == 3").unwrap();
+    assert!(
+        printed.contains(&format!(
+            "= (f0:int@{same}..{} == 3:int@{}..{}):bool@{same}..{}",
+            same + 1,
+            same + 5,
+            same + 6,
+            same + 6
+        )),
+        "{printed}"
+    );
+    for symbol in [" && ", " || ", " >= ", " > ", " < ", " == "] {
+        assert!(printed.contains(symbol), "missing `{symbol}` in {printed}");
+    }
+    assert!(printed.contains("(-(f0:int"), "{printed}");
+    assert!(printed.contains("(!f2:bool"), "{printed}");
 }

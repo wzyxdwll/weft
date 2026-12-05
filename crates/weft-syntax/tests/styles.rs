@@ -54,9 +54,9 @@ fn preserves_order_spans_and_contextual_names() {
             StyleValue::Color(Rgba8([17, 34, 51, 255]))
         ]
     );
-    let node = &doc.components[0].view[0];
+    let node = doc.components[0].view[0].as_element().expect("element");
     assert_eq!(node.modifiers[1].name, "use");
-    let span = node.children[0].modifiers[1].span;
+    let span = node.children[0].as_element().expect("element").modifiers[1].span;
     assert_eq!(&src[span.start..span.end], ".bold()");
 }
 
@@ -65,7 +65,7 @@ fn malformed_lists_chains_and_unclosed_blocks_recover_later_declarations() {
     for bad in [
         r#"import "a.wf" {}"#,
         r#"import "a.wf" { a b }"#,
-        "pub component Nope {}",
+        "pub widget Nope {}",
         "style Bad { border: (1 #fff) }",
         "style Bad { bg: #ggg",
         "component Bad { view { Text(\"x\").bg( } }",
@@ -93,7 +93,14 @@ fn flat_modifier_chains_are_iterative_even_with_a_small_nesting_limit() {
     );
     let parsed = parse_with_max_depth(&src, 1);
     assert!(parsed.diagnostics.is_empty());
-    assert_eq!(parsed.document.components[0].view[0].modifiers.len(), 5000);
+    assert_eq!(
+        parsed.document.components[0].view[0]
+            .as_element()
+            .expect("element")
+            .modifiers
+            .len(),
+        5000
+    );
 }
 
 #[test]
@@ -166,22 +173,21 @@ fn unterminated_import_paths_hand_back_following_declarations_and_strings() {
             assert!(out.document.styles[0].public);
             let last = &out.document.components[0];
             assert_eq!(last.name, "Last");
-            assert_eq!(last.view[0].positional_args.len(), 1);
+            let first = last.view[0].as_element().expect("element");
+            assert_eq!(first.positional_args.len(), 1);
             assert!(matches!(
-                &last.view[0].positional_args[0].kind,
+                &first.positional_args[0].kind,
                 weft_syntax::ExprKind::String(s) if s.as_str() == "one\ntwo"
             ));
         }
     }
     let cleared_by_component = parse("import \"bad\ncomponent C { view { Text(\"a\nb\") } }");
-    assert_eq!(
-        cleared_by_component.document.components[0].view[0]
-            .positional_args
-            .len(),
-        1
-    );
+    let first = cleared_by_component.document.components[0].view[0]
+        .as_element()
+        .expect("element");
+    assert_eq!(first.positional_args.len(), 1);
     assert!(matches!(
-        &cleared_by_component.document.components[0].view[0].positional_args[0].kind,
+        &first.positional_args[0].kind,
         weft_syntax::ExprKind::String(s) if s.as_str() == "a\nb"
     ));
 }

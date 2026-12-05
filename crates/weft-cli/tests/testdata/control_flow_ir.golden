@@ -1,0 +1,35 @@
+program file=app.wf runnable=c0
+record r0 Todo file=app.wf @0..43
+  field #0 id: int @14..21 required
+  field #1 title: string @23..41 = "":string@39..41
+component c0 App @44..787
+  field f0 state mode: int @62..81 = 0:int@80..81
+  field f1 state todos: list<Todo> @84..112 = list([]):list<Todo>@110..112
+  field f2 state tags: list<string> @115..144 = list([]):list<string>@142..144
+  field f3 state chosen: int @147..168 = 0:int@167..168
+  derived_order []
+  action a0 |p0 delta: int @587..592| @586..654 [f3 = ((field_get(l0:Todo@619..623, id):int@619..626 + l1:int@629..632):int@619..632 + p0:int@635..640):int@619..640 @610..640]
+  action a1 @743..766 [f3 = (f3:int@754..760 + 1:int@763..764):int@754..764 @745..764]
+  node n0 view[0] Column @182..781 style={}
+    node n1 if @197..388
+      branch cond=(f0:int@200..204 == 0:int@208..209):bool@200..209 @197..271
+        node n2 view[0].0.branch(0)[0] Text @220..232 label="Zero":string@225..231 style={}
+        node n3 call c1 RowItem site=0 @241..263 args=[f0(label)="Zero":string@256..262 @249..262]
+      branch cond=(f0:int@280..284 == 1:int@288..289):bool@280..289 @277..319
+        node n4 view[0].0.branch(1)[0] Text @300..311 label="One":string@305..310 style={}
+      else
+        node n5 view[0].0.else[0] Text @335..348 label="Other":string@340..347 style={}
+        node n6 call c1 RowItem site=1 @357..380 args=[f0(label)="Other":string@372..379 @365..379]
+    node n7 for l0 todo: Todo @399..403, l1 idx: int @405..408 in f1:list<Todo>@412..417 key field_get(l0:Todo@422..426, id):int@422..429 @395..684
+      node n8 view[0].1.for[0] Column @440..676 gap=l1:int@452..455 style={}
+        node n9 view[0].1.for[0].0 Text @469..490 label=template([l1@476..479, ": ", f0@483..487]):string@474..489 style={}
+        node n10 call c1 RowItem site=2 @501..666 args=[f0(label)=field_get(l0:Todo@529..533, title):string@529..539 @522..539, f1(scale)=int_to_float(l1:int@560..563):float@560..563 @553..563, f2(on_pick)=a0 @577..654]
+    node n11 for l2 tag: string @695..698 in f2:list<string>@702..706 @691..775
+      node n12 view[0].2.for[0] Button @717..767 label=template([l2@726..729]):string@724..731 on_click=a1 style={}
+component c1 RowItem @788..941
+  field f0 prop label: string @810..828 = default
+  field f1 prop scale: float @831..854 = 1.0:float@851..854
+  field f2 prop on_pick: action(int) @857..882 = default
+  derived_order []
+  action a0 @920..934 [call f2(1:int@930..931) @922..932]
+  node n0 view[0] Button @896..935 label=f0:string@903..908 on_click=a0 style={}

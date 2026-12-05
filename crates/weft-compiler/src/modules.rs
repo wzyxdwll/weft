@@ -1,15 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::Arc;
 
 use weft_syntax::{parse, Diagnostic, ParseOutput, Span};
 
-use crate::style::{dependency_order, StyleProperty, StyleSource, StyleTrace};
+use crate::program::{format_path, Component, ComponentId, Context, ViewNodeKind};
+use crate::style::{dependency_order, StyleProperty, StyleSource, StyleSources, StyleTrace};
+use crate::types::{RecordId, TypeTable};
 use crate::{
-    compile_with_imports, finalize_program, AnalysisOutput, LoweringError, ResolvedStyle,
-    StyleTable,
+    compile_with_imports, AnalysisOutput, ComponentScope, ComponentSignature, ContextInfo,
+    ContextScope, ExecutableProgram, LoweringError, RecordScope, ResolvedStyle, StyleTable,
 };
 
 pub(crate) const FILE_BYTES: usize = 1 << 20;
@@ -26,8 +28,8 @@ pub trait SourceResolver {
         let mut id = PathBuf::new();
         for part in path.components() {
             match part {
-                Component::CurDir => {}
-                Component::Normal(name) => id.push(name),
+                PathComponent::CurDir => {}
+                PathComponent::Normal(name) => id.push(name),
                 _ => return Err(invalid("expected normalized root-relative module path")),
             }
         }
@@ -187,6 +189,28 @@ struct Loaded {
     depth: usize,
 }
 
+/// A name that a module declares at file level and that an `import` list can name.
+#[derive(Clone)]
+enum Export {
+    /// `None` for a private style.
+    Style(Option<ResolvedStyle>),
+    /// `id` is `None` until the declaring module is compiled, which an import sees only
+    /// across a module cycle, and uses of the name then stay silent.
+    Record { id: Option<RecordId>, public: bool },
+    /// `sig` is `None` until the declaring module is compiled, which an import sees only
+    /// across a module cycle, and calls to the name then stay silent and add no cycle edge.
+    Component {
+        sig: Option<Arc<ComponentSignature>>,
+        public: bool,
+    },
+    /// `info` is `None` until the declaring module is compiled, which an import sees only
+    /// across a module cycle, and `provide`/`inject` uses of the name then stay silent.
+    Context {
+        info: Option<ContextInfo>,
+        public: bool,
+    },
+}
+
 impl Loaded {
     fn new(path: &Path, src: String, depth: usize) -> Self {
         let source: Arc<str> = Arc::from(src);
@@ -228,47 +252,31 @@ pub fn analyze_module(
     analyze_reachable(resolver, &entry, &module, None, false).map(|(analysis, _)| analysis)
 }
 
-#[derive(Clone, Copy)]
-struct SourceQuery<'a> {
-    component: usize,
-    node: &'a [usize],
-    property: StyleProperty,
-}
-
-/// Compile once and trace the winning write for a single slot in the entry component tree.
-/// Nodes use zero-based child indices, starting with an index in the component's view.
-/// An implicit default, an absent node or an invalid project has no source.
-pub fn analyze_entry_with_style_source(
+/// Compile once and record the winning write for `property` on every built-in element of every
+/// component in every reachable module.
+///
+/// The returned [`StyleSources`] table is keyed by each element's normalized root-relative file
+/// path and source [`Span`]. Elements using an implicit default have no entry, and an invalid
+/// project returns an empty table.
+pub fn analyze_entry_with_style_sources(
     resolver: &dyn SourceResolver,
     entry: &Path,
-    component: usize,
-    node: &[usize],
     property: StyleProperty,
-) -> io::Result<(AnalysisOutput, Option<StyleSource>)> {
+) -> io::Result<(AnalysisOutput, StyleSources)> {
     let entry = resolver.identify(entry)?;
-    analyze_reachable(
-        resolver,
-        &entry,
-        &entry,
-        Some(SourceQuery {
-            component,
-            node,
-            property,
-        }),
-        true,
-    )
+    analyze_reachable(resolver, &entry, &entry, Some(property), true)
 }
 
 fn analyze_reachable(
     resolver: &dyn SourceResolver,
     entry: &Path,
     selected: &Path,
-    query: Option<SourceQuery<'_>>,
+    property: Option<StyleProperty>,
     emit_program: bool,
-) -> io::Result<(AnalysisOutput, Option<StyleSource>)> {
+) -> io::Result<(AnalysisOutput, StyleSources)> {
     if entry
         .components()
-        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+        .any(|c| !matches!(c, PathComponent::Normal(_) | PathComponent::CurDir))
     {
         return Err(invalid("expected root-relative entry identity"));
     }
@@ -299,7 +307,9 @@ fn analyze_reachable(
             let result = relative.and_then(|relative| {
                 let id = resolver.identify(&relative)?;
                 if !id.starts_with(root)
-                    || id.components().any(|c| !matches!(c, Component::Normal(_)))
+                    || id
+                        .components()
+                        .any(|c| !matches!(c, PathComponent::Normal(_)))
                     || id.extension().is_none_or(|ext| ext != "wf")
                 {
                     return Err(invalid(
@@ -343,7 +353,7 @@ fn analyze_reachable(
             format!("module {selected:?} is not reachable from entry {entry:?}"),
         )
     })??;
-    Ok(compile_graph(loaded, selected, query, emit_program))
+    Ok(compile_graph(loaded, selected, property, emit_program))
 }
 
 fn copy_read_result(result: &io::Result<usize>) -> io::Result<usize> {
@@ -356,9 +366,9 @@ fn copy_read_result(result: &io::Result<usize>) -> io::Result<usize> {
 fn compile_graph(
     mut loaded: Vec<Loaded>,
     selected: usize,
-    query: Option<SourceQuery<'_>>,
+    property: Option<StyleProperty>,
     emit_program: bool,
-) -> (AnalysisOutput, Option<StyleSource>) {
+) -> (AnalysisOutput, StyleSources) {
     let edges: Vec<Vec<(usize, Span)>> = loaded
         .iter()
         .map(|m| {
@@ -379,27 +389,75 @@ fn compile_graph(
     let mut heights = vec![1; loaded.len()];
     // Bind names before lowering values. A back edge already has a cycle diagnostic.
     // Public names on that edge must not also produce false missing-export errors.
-    let mut exports: Vec<BTreeMap<Arc<str>, Option<ResolvedStyle>>> = loaded
+    let mut exports: Vec<BTreeMap<Arc<str>, Export>> = loaded
         .iter()
         .map(|m| {
-            m.parsed
-                .document
-                .styles
-                .iter()
-                .map(|decl| {
-                    (
-                        Arc::from(decl.name.as_str()),
-                        decl.public.then(ResolvedStyle::default),
-                    )
-                })
-                .collect()
+            let document = &m.parsed.document;
+            let mut decls: Vec<(usize, &str, Export)> = Vec::with_capacity(
+                document.styles.len()
+                    + document.records.len()
+                    + document.contexts.len()
+                    + document.components.len(),
+            );
+            for decl in &document.styles {
+                decls.push((
+                    decl.span.start,
+                    decl.name.as_str(),
+                    Export::Style(decl.public.then(ResolvedStyle::default)),
+                ));
+            }
+            for decl in &document.records {
+                decls.push((
+                    decl.span.start,
+                    decl.name.as_str(),
+                    Export::Record {
+                        id: None,
+                        public: decl.public,
+                    },
+                ));
+            }
+            for decl in &document.contexts {
+                decls.push((
+                    decl.span.start,
+                    decl.name.as_str(),
+                    Export::Context {
+                        info: None,
+                        public: decl.public,
+                    },
+                ));
+            }
+            for decl in &document.components {
+                decls.push((
+                    decl.span.start,
+                    decl.name.as_str(),
+                    Export::Component {
+                        sig: None,
+                        public: decl.public,
+                    },
+                ));
+            }
+            decls.sort_by_key(|&(start, ..)| start);
+            let mut names = BTreeMap::new();
+            // A declaration that repeats an earlier declaration's name is reported in its own
+            // module and does not overwrite the earlier export slot.
+            for (_, name, export) in decls {
+                names.entry(Arc::from(name)).or_insert(export);
+            }
+            names
         })
         .collect();
+    // One type table for the whole graph, so a type means the same in every module.
+    let mut types = TypeTable::default();
+    let mut lowered_contexts: Vec<Context> = Vec::new();
+    let mut next_context_id = 0usize;
     let mut diagnostics = Vec::new();
     let mut selected_module = None;
-    let mut selected_lowered = None;
-    let mut source = None;
-    let mut origins = query.map(|_| vec![BTreeMap::<Arc<str>, StyleSource>::new(); loaded.len()]);
+    let mut next_component_id = 0usize;
+    let mut lowered_by_module: Vec<Option<Result<Vec<Component>, LoweringError>>> =
+        (0..loaded.len()).map(|_| None).collect();
+    let mut style_sources = StyleSources::default();
+    let mut origins =
+        property.map(|_| vec![BTreeMap::<Arc<str>, StyleSource>::new(); loaded.len()]);
     for i in order {
         let m = &mut loaded[i];
         // Breadth-first loading bounds I/O depth. This second pass includes longer
@@ -416,8 +474,11 @@ fn compile_graph(
             heights[i] = heights[i].max(height);
         }
         let mut imports = StyleTable::new();
-        let mut trace = query.map(|q| StyleTrace {
-            property: q.property,
+        let mut record_imports = RecordScope::new();
+        let mut component_imports = ComponentScope::new();
+        let mut context_imports = ContextScope::new();
+        let mut trace = property.map(|property| StyleTrace {
+            property,
             file: m.file.clone(),
             names: BTreeMap::new(),
         });
@@ -425,7 +486,14 @@ fn compile_graph(
             let Some(target) = target else { continue };
             for (name, span) in &decl.names {
                 let (code, err) = match exports[*target].get_key_value(name.as_str()) {
-                    Some((key, Some(style))) => {
+                    Some((key, Export::Style(Some(_))))
+                        if record_imports.contains_key(key)
+                            || component_imports.contains_key(key)
+                            || context_imports.contains_key(key) =>
+                    {
+                        ("name.duplicate", format!("`{name}` is already imported"))
+                    }
+                    Some((key, Export::Style(Some(style)))) => {
                         if imports.insert(key.clone(), *style).is_none() {
                             if let (Some(trace), Some(origins)) = (&mut trace, &origins) {
                                 if let Some(writer) = origins[*target].get(key) {
@@ -439,13 +507,58 @@ fn compile_graph(
                             format!("duplicate style binding `{name}`"),
                         )
                     }
-                    Some((_, None)) => (
+                    Some((key, Export::Record { id, public: true })) => {
+                        if !imports.contains_key(key)
+                            && !record_imports.contains_key(key)
+                            && !component_imports.contains_key(key)
+                            && !context_imports.contains_key(key)
+                        {
+                            record_imports.insert(key.clone(), *id);
+                            continue;
+                        }
+                        ("name.duplicate", format!("`{name}` is already imported"))
+                    }
+                    Some((key, Export::Component { sig, public: true })) => {
+                        if !imports.contains_key(key)
+                            && !record_imports.contains_key(key)
+                            && !component_imports.contains_key(key)
+                            && !context_imports.contains_key(key)
+                        {
+                            component_imports.insert(key.clone(), sig.clone());
+                            continue;
+                        }
+                        ("name.duplicate", format!("`{name}` is already imported"))
+                    }
+                    Some((key, Export::Context { info, public: true })) => {
+                        if !imports.contains_key(key)
+                            && !record_imports.contains_key(key)
+                            && !component_imports.contains_key(key)
+                            && !context_imports.contains_key(key)
+                        {
+                            context_imports.insert(key.clone(), *info);
+                            continue;
+                        }
+                        ("name.duplicate", format!("`{name}` is already imported"))
+                    }
+                    Some((_, Export::Style(None))) => (
                         "module.private",
                         format!("cannot import private style `{name}`"),
                     ),
+                    Some((_, Export::Record { public: false, .. })) => (
+                        "module.private",
+                        format!("cannot import private record `{name}`"),
+                    ),
+                    Some((_, Export::Component { public: false, .. })) => (
+                        "module.private",
+                        format!("cannot import private component `{name}`"),
+                    ),
+                    Some((_, Export::Context { public: false, .. })) => (
+                        "module.private",
+                        format!("cannot import private context `{name}`"),
+                    ),
                     None => (
                         "module.missing_export",
-                        format!("module does not export style `{name}`"),
+                        format!("module does not export `{name}`"),
                     ),
                 };
                 m.errors.push(Diagnostic::coded(code, err, *span));
@@ -454,30 +567,40 @@ fn compile_graph(
         let compiled = compile_with_imports(
             &m.parsed.document,
             imports,
+            record_imports,
+            component_imports,
+            context_imports,
             std::mem::take(&mut m.errors),
             trace.as_mut(),
             Some(&m.file),
+            &mut types,
+            &mut lowered_contexts,
+            &mut next_context_id,
+            &mut next_component_id,
         );
         let mut module = compiled.module;
-        if let (Some(trace), Some(origins), Some(query)) = (trace, &mut origins, query) {
-            if i == selected {
-                source = m
-                    .parsed
-                    .document
-                    .components
-                    .get(query.component)
-                    .and_then(|c| {
-                        let (&first, rest) = query.node.split_first()?;
-                        rest.iter()
-                            .try_fold(c.view.get(first)?, |node, &j| node.children.get(j))
-                    })
-                    .and_then(|n| trace.on_element(n));
-            }
+        if let (Some(trace), Some(origins)) = (trace, &mut origins) {
+            trace.collect_document(&m.parsed.document, &mut style_sources);
             origins[i] = trace.names;
         }
         for (name, exported) in &mut exports[i] {
-            if exported.is_some() {
-                *exported = module.visible_styles.get(name).copied();
+            if matches!(exported, Export::Style(Some(_))) {
+                *exported = Export::Style(module.visible_styles.get(name).copied());
+            }
+        }
+        for (name, record, _) in &compiled.records {
+            if let Some(Export::Record { id, .. }) = exports[i].get_mut(name) {
+                *id = Some(*record);
+            }
+        }
+        for (name, info) in &compiled.contexts {
+            if let Some(Export::Context { info: slot, .. }) = exports[i].get_mut(name) {
+                *slot = Some(*info);
+            }
+        }
+        for (name, sig) in &compiled.components {
+            if let Some(Export::Component { sig: slot, .. }) = exports[i].get_mut(name) {
+                *slot = Some(Arc::clone(sig));
             }
         }
         for d in m
@@ -489,29 +612,34 @@ fn compile_graph(
             d.file = Some(Arc::clone(&m.file));
         }
         diagnostics.append(&mut m.parsed.diagnostics);
+        if emit_program {
+            lowered_by_module[i] = Some(compiled.lowered);
+        }
         if i == selected {
             diagnostics.extend(module.diagnostics.iter().cloned());
             selected_module = Some(module);
-            if emit_program {
-                selected_lowered = Some(compiled.lowered);
-            }
         } else {
             diagnostics.append(&mut module.diagnostics);
         }
     }
     let program = if emit_program {
-        let entry_file = Arc::clone(&loaded[selected].file);
-        let lowered = selected_lowered.unwrap_or_else(|| {
-            Err(LoweringError::new(
-                "entry module missing lowered components",
-                Span::default(),
-            ))
-        });
-        finalize_program(Some(entry_file), lowered, &mut diagnostics)
+        finalize_graph_program(
+            selected,
+            &loaded,
+            lowered_by_module,
+            next_component_id,
+            types,
+            lowered_contexts,
+            &mut diagnostics,
+        )
     } else {
         None
     };
-    let source = if diagnostics.is_empty() { source } else { None };
+    let style_sources = if diagnostics.is_empty() {
+        style_sources
+    } else {
+        StyleSources::default()
+    };
     let document = std::mem::take(&mut loaded[selected].parsed.document);
     let sources = loaded.into_iter().map(|m| (m.file, m.source)).collect();
     (
@@ -522,7 +650,118 @@ fn compile_graph(
             sources,
             program,
         },
-        source,
+        style_sources,
+    )
+}
+
+fn finalize_graph_program(
+    entry_module: usize,
+    loaded: &[Loaded],
+    lowered_by_module: Vec<Option<Result<Vec<Component>, LoweringError>>>,
+    provisional_count: usize,
+    types: TypeTable,
+    contexts: Vec<Context>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<ExecutableProgram> {
+    if !diagnostics.is_empty() {
+        return None;
+    }
+    let mut by_provisional: Vec<Option<(usize, usize, Component)>> =
+        (0..provisional_count).map(|_| None).collect();
+    let mut entry_prov_ids: Vec<ComponentId> = Vec::new();
+    for (mod_idx, slot) in lowered_by_module.into_iter().enumerate() {
+        let Some(result) = slot else {
+            let mut diag = Diagnostic::coded(
+                "internal.lowering",
+                "module missing lowered components",
+                Span::default(),
+            );
+            diag.file = Some(Arc::clone(&loaded[mod_idx].file));
+            diagnostics.push(diag);
+            return None;
+        };
+        let components = match result {
+            Ok(components) => components,
+            Err(err) => {
+                let mut diag = Diagnostic::coded("internal.lowering", err.message, err.span);
+                diag.file = Some(Arc::clone(&loaded[mod_idx].file));
+                diagnostics.push(diag);
+                return None;
+            }
+        };
+        for (local_idx, comp) in components.into_iter().enumerate() {
+            let prov_id = comp.id();
+            if mod_idx == entry_module {
+                entry_prov_ids.push(prov_id);
+            }
+            by_provisional[prov_id.index()] = Some((mod_idx, local_idx, comp));
+        }
+    }
+
+    // Collect every non-entry component transitively reached from the entry file's components.
+    let mut visited = vec![false; provisional_count];
+    let mut queue = VecDeque::new();
+    let mut reached_non_entry: Vec<(usize, usize, ComponentId)> = Vec::new();
+    for &prov_id in &entry_prov_ids {
+        visited[prov_id.index()] = true;
+        queue.push_back(prov_id);
+    }
+    while let Some(prov_id) = queue.pop_front() {
+        let (_, _, comp) = by_provisional[prov_id.index()]
+            .as_ref()
+            .expect("provisional component id exists");
+        for node in comp.nodes() {
+            if let ViewNodeKind::Call(call) = node.kind() {
+                let callee = call.callee();
+                if !visited[callee.index()] {
+                    visited[callee.index()] = true;
+                    let (mod_idx, local_idx, _) = by_provisional[callee.index()]
+                        .as_ref()
+                        .expect("callee provisional id exists");
+                    if *mod_idx != entry_module {
+                        reached_non_entry.push((*mod_idx, *local_idx, callee));
+                    }
+                    queue.push_back(callee);
+                }
+            }
+        }
+    }
+
+    // Entry components come first in source order, then reached non-entry components ordered
+    // by root-relative path with `/` separators and then by source order.
+    let slash_paths: Vec<String> = loaded
+        .iter()
+        .map(|m| format_path(&m.file).into_owned())
+        .collect();
+    reached_non_entry.sort_by(|&(a_mod, a_local, _), &(b_mod, b_local, _)| {
+        slash_paths[a_mod]
+            .cmp(&slash_paths[b_mod])
+            .then_with(|| a_local.cmp(&b_local))
+    });
+
+    let mut final_order = Vec::with_capacity(entry_prov_ids.len() + reached_non_entry.len());
+    final_order.extend_from_slice(&entry_prov_ids);
+    final_order.extend(reached_non_entry.into_iter().map(|(_, _, id)| id));
+
+    let mut remap: Vec<Option<ComponentId>> = vec![None; provisional_count];
+    for (new_idx, &prov_id) in final_order.iter().enumerate() {
+        remap[prov_id.index()] = Some(ComponentId::new(new_idx));
+    }
+
+    let mut final_components = Vec::with_capacity(final_order.len());
+    for prov_id in final_order {
+        let (_, _, mut comp) = by_provisional[prov_id.index()]
+            .take()
+            .expect("component appears once in final order");
+        comp.remap_component_ids(&remap);
+        final_components.push(comp);
+    }
+
+    let entry_file = Arc::clone(&loaded[entry_module].file);
+    Some(
+        ExecutableProgram::new(Some(entry_file), final_components)
+            .with_types(types)
+            .with_contexts(contexts),
     )
 }
 

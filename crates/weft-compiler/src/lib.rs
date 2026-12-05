@@ -2,28 +2,41 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+mod data;
 mod modules;
 mod numeric;
+mod records;
+mod types;
+use numeric::is_literal_zero;
 pub use numeric::Number;
 pub mod program;
 pub use program::ExecutableProgram;
 mod style;
 pub use modules::{
-    analyze_entry, analyze_entry_with_style_source, analyze_file, analyze_module, FileResolver,
+    analyze_entry, analyze_entry_with_style_sources, analyze_file, analyze_module, FileResolver,
     MemoryResolver, SourceResolver,
 };
 pub use style::{
-    Border, PixelRange, ResolvedStyle, StyleLength, StyleProperty, StyleSource, StyleTable,
-    StyleWeight, MAX_FONT_SIZE, MAX_LAYOUT_DIM,
+    Border, PixelRange, ResolvedStyle, StyleLength, StyleProperty, StyleSource, StyleSources,
+    StyleTable, StyleWeight, MAX_FONT_SIZE, MAX_LAYOUT_DIM,
+};
+pub use types::{
+    ActionTypeId, ListTypeId, RecordDef, RecordField, RecordId, TypeTable, ValueType,
+    MAX_TYPE_DEPTH,
 };
 
 use program::{
-    Action, ActionId, Align, Assignment, BindingId, Component, ComponentId, Field, FieldId, NodeId,
-    NodeLength, NodeStyle, StyleBinding, TemplatePart, TypedExpr, TypedExprKind, ViewNode,
+    compare_op_symbol, logic_op_symbol, Action, ActionId, ActionParam, ActionStmt, Align,
+    Assignment, BindingId, CallViewNode, Component, ComponentId, Context, ContextId,
+    ElementViewNode, Field, FieldId, ForViewNode, IfBranch as IrIfBranch, IfViewNode, Invocation,
+    LoopVar, LoopVarId, NodeId, NodeLength, NodeStyle, OutletViewNode, ParamId, PropArg,
+    PropArgValue, Provide, SlotContent, StyleBinding, TemplatePart, TypedExpr, TypedExprKind,
+    ViewNode, ViewNodeKind,
 };
 use weft_syntax::{
-    parse, BinOp, ComponentDecl, Diagnostic, Document, ElementNode, Expr, ExprKind, FieldDecl,
-    FieldKind, Span, StringSegment, ViewBlockState,
+    parse, ActionBlock, ActionStmt as AstActionStmt, BinOp, CallStmt, CompareOp, ComponentDecl,
+    Diagnostic, Document, ElementNode, Expr, ExprKind, FieldDecl, FieldKind, ForNode, HookKind,
+    IfNode, Node, SlotNodeKind, Span, StringSegment, UnaryOp, ViewBlockState,
 };
 
 /// Typed identifier for every built-in `.wf` UI element.
@@ -102,42 +115,13 @@ pub fn lookup_builtin_element(tag: &str) -> Option<&'static ElementSpec> {
     BUILTIN_ELEMENTS.iter().find(|spec| spec.name == tag)
 }
 
+/// Built-in element names and `slot` cannot name a component (RFC 0007).
+pub(crate) fn is_reserved_component_name(name: &str) -> bool {
+    name == "slot" || lookup_builtin_element(name).is_some()
+}
+
 pub const VALID_ALIGN_VALUES: &[&str] = &["start", "center", "end", "stretch"];
 pub const VALID_WEIGHT_VALUES: &[&str] = &["regular", "medium", "bold"];
-
-/// Static `.wf` primitive value types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValueType {
-    Int,
-    Float,
-    String,
-    Bool,
-}
-
-impl ValueType {
-    pub fn from_annotation(name: &str) -> Option<Self> {
-        match name {
-            "int" => Some(Self::Int),
-            "float" => Some(Self::Float),
-            "string" => Some(Self::String),
-            "bool" => Some(Self::Bool),
-            _ => None,
-        }
-    }
-
-    pub fn is_numeric(self) -> bool {
-        matches!(self, Self::Int | Self::Float)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Int => "int",
-            Self::Float => "float",
-            Self::String => "string",
-            Self::Bool => "bool",
-        }
-    }
-}
 
 /// Combined syntax + semantic analysis output shared by CLI and LSP.
 #[derive(Debug, Clone)]
@@ -169,10 +153,13 @@ pub fn analyze_source(src: &str) -> AnalysisOutput {
         };
     }
     let parsed = parse(src);
-    let compiled = compile_document(&parsed.document, None);
+    let mut types = TypeTable::default();
+    let mut contexts = Vec::new();
+    let compiled = compile_document(&parsed.document, None, &mut types, &mut contexts);
     let mut diagnostics = parsed.diagnostics;
     diagnostics.extend(compiled.module.diagnostics.iter().cloned());
-    let program = finalize_program(None, compiled.lowered, &mut diagnostics);
+    let program = finalize_program(None, compiled.lowered, &mut diagnostics)
+        .map(|p| p.with_types(types).with_contexts(contexts));
     AnalysisOutput {
         document: parsed.document,
         module: compiled.module,
@@ -219,7 +206,7 @@ pub struct ViewBinding {
 }
 
 pub fn compile(document: &Document) -> CompiledModule {
-    compile_document(document, None).module
+    compile_document(document, None, &mut TypeTable::default(), &mut Vec::new()).module
 }
 
 pub(crate) struct LoweringError {
@@ -236,9 +223,89 @@ impl LoweringError {
     }
 }
 
+/// Resolved signature of one `prop` field on a component.
+#[derive(Debug, Clone)]
+pub(crate) struct PropSignature {
+    pub(crate) id: FieldId,
+    pub(crate) name: String,
+    pub(crate) ty: Option<ValueType>,
+    pub(crate) has_init: bool,
+}
+
+/// Resolved signature of a component (its graph-wide provisional id, props and declared outlets),
+/// available before any view in the module or importing modules is checked.
+#[derive(Debug, Clone)]
+pub(crate) struct ComponentSignature {
+    pub(crate) id: ComponentId,
+    pub(crate) name: String,
+    pub(crate) props: Vec<PropSignature>,
+    pub(crate) has_default_outlet: bool,
+    pub(crate) named_outlets: BTreeSet<String>,
+}
+
+/// Component names visible in one module: its imports and its own declarations. A name bound to
+/// `None` was imported across the back edge of a module import cycle, so calls to it stay silent
+/// and add no cycle edge.
+pub(crate) type ComponentScope = BTreeMap<Arc<str>, Option<Arc<ComponentSignature>>>;
+
+/// Resolved metadata of one file-level `context` declaration, shared across importing modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ContextInfo {
+    pub(crate) id: ContextId,
+    pub(crate) ty: Option<ValueType>,
+}
+
+/// Context names visible in one module: its imports and its own declarations. A name bound to
+/// `None` was imported across the back edge of a module import cycle, so `provide` and `inject`
+/// stay silent.
+pub(crate) type ContextScope = BTreeMap<Arc<str>, Option<ContextInfo>>;
+
 pub(crate) struct CompileResult {
     pub(crate) module: CompiledModule,
     pub(crate) lowered: Result<Vec<Component>, LoweringError>,
+    /// Records declared by this module and bound in its namespace, with their visibility.
+    pub(crate) records: Vec<(Arc<str>, RecordId, bool)>,
+    /// Contexts declared by this module and bound in its namespace, for its export table.
+    pub(crate) contexts: Vec<(Arc<str>, ContextInfo)>,
+    /// Components declared by this module and bound in its namespace, for its export table.
+    pub(crate) components: Vec<(Arc<str>, Arc<ComponentSignature>)>,
+}
+
+/// Record names visible in one module: its imports and its own declarations. A name bound to
+/// `None` is poisoned by an earlier error, so uses of it stay silent.
+pub(crate) type RecordScope = BTreeMap<Arc<str>, Option<RecordId>>;
+
+/// Shared state of the checkers: the analysis-wide type table and the visible record names.
+pub(crate) struct Cx<'a> {
+    pub(crate) types: &'a mut TypeTable,
+    pub(crate) records: &'a RecordScope,
+    /// Record constructions seen since the last drain, which the default-recursion check turns
+    /// into dependency edges.
+    pub(crate) constructed: Vec<(RecordId, Span)>,
+}
+
+/// Fields of the component being checked, by name. Record field defaults are checked with an
+/// empty scope.
+pub(crate) type Scope = BTreeMap<String, PendingField>;
+
+/// What a position expects of the expression in it. Only a list literal reads it: the
+/// literal takes its element type from the expected type instead of inferring it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Expected {
+    /// No expected type: a list literal infers its element type from its elements.
+    Infer,
+    /// The position expects this type.
+    Type(ValueType),
+    /// The position has an expected type that failed to resolve. A list literal there has an
+    /// unknown type and reports nothing itself, so the earlier error does not cascade.
+    Poisoned,
+}
+
+impl Expected {
+    /// Expected type of a position whose type, when known, is `ty`.
+    fn resolved(ty: Option<ValueType>) -> Self {
+        ty.map_or(Self::Poisoned, Self::Type)
+    }
 }
 
 fn record_lowering_error(slot: &mut Option<LoweringError>, message: impl Into<String>, span: Span) {
@@ -266,7 +333,12 @@ pub(crate) fn finalize_program(
     }
 }
 
-fn compile_document(document: &Document, file: Option<&Arc<Path>>) -> CompileResult {
+fn compile_document(
+    document: &Document,
+    file: Option<&Arc<Path>>,
+    types: &mut TypeTable,
+    lowered_contexts: &mut Vec<Context>,
+) -> CompileResult {
     let diagnostics = document
         .imports
         .iter()
@@ -278,24 +350,194 @@ fn compile_document(document: &Document, file: Option<&Arc<Path>>) -> CompileRes
             )
         })
         .collect();
-    compile_with_imports(document, StyleTable::new(), diagnostics, None, file)
+    let mut next_context_id = 0usize;
+    let mut next_component_id = 0usize;
+    compile_with_imports(
+        document,
+        StyleTable::new(),
+        RecordScope::new(),
+        ComponentScope::new(),
+        ContextScope::new(),
+        diagnostics,
+        None,
+        file,
+        types,
+        lowered_contexts,
+        &mut next_context_id,
+        &mut next_component_id,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn lower_contexts(
+    document: &Document,
+    file: Option<&Arc<Path>>,
+    cx: &mut Cx<'_>,
+    context_scope: &mut ContextScope,
+    lowered_contexts: &mut Vec<Context>,
+    next_context_id: &mut usize,
+    lowering_error: &mut Option<LoweringError>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<(Arc<str>, ContextInfo)> {
+    let no_fields = Scope::new();
+    let mut local_contexts = Vec::new();
+    for decl in &document.contexts {
+        let id = ContextId::new(*next_context_id);
+        *next_context_id += 1;
+
+        let resolved_ty =
+            records::resolve_annotation(cx, &decl.ty, records::TypePosition::Value, diagnostics);
+        let expected = Expected::resolved(resolved_ty);
+        let mut default_ok = true;
+        let lowered_default = match &decl.default {
+            Some(default_expr) => {
+                let checked = check_expr(cx, default_expr, expected, &no_fields, diagnostics);
+                cx.constructed.clear();
+                match resolved_ty {
+                    Some(declared) => match coerce_checked(declared, checked) {
+                        Ok(Some(expr)) => Some(expr),
+                        Ok(None) => {
+                            default_ok = false;
+                            None
+                        }
+                        Err(found) => {
+                            diagnostics.push(Diagnostic::coded(
+                                "type.mismatch",
+                                format!(
+                                    "type mismatch on context `{}`: declared `{}`, default has type `{}`",
+                                    decl.name,
+                                    cx.types.label(declared),
+                                    cx.types.label(found)
+                                ),
+                                decl.span,
+                            ));
+                            default_ok = false;
+                            None
+                        }
+                    },
+                    None => {
+                        default_ok = false;
+                        None
+                    }
+                }
+            }
+            None => {
+                if let Some(declared) = resolved_ty {
+                    if !cx.types.has_default(declared) {
+                        diagnostics.push(Diagnostic::coded(
+                            "field.initializer",
+                            format!(
+                                "context `{}` of type `{}` has no default value and needs a default expression",
+                                decl.name,
+                                cx.types.label(declared)
+                            ),
+                            decl.span,
+                        ));
+                        default_ok = false;
+                    }
+                }
+                None
+            }
+        };
+
+        let info = ContextInfo {
+            id,
+            ty: resolved_ty,
+        };
+        if !context_scope.contains_key(decl.name.as_str()) {
+            let key: Arc<str> = Arc::from(decl.name.as_str());
+            context_scope.insert(Arc::clone(&key), Some(info));
+            local_contexts.push((key, info));
+        }
+
+        if let Some(ty) = resolved_ty {
+            if default_ok {
+                lowered_contexts.push(Context::new(
+                    id,
+                    decl.name.clone(),
+                    file.cloned(),
+                    decl.public,
+                    ty,
+                    lowered_default,
+                    decl.span,
+                ));
+            } else {
+                record_lowering_error(
+                    lowering_error,
+                    format!("failed to lower default for context `{}`", decl.name),
+                    decl.span,
+                );
+            }
+        } else {
+            record_lowering_error(
+                lowering_error,
+                format!(
+                    "context `{}` has unresolved type during lowering",
+                    decl.name
+                ),
+                decl.span,
+            );
+        }
+    }
+    local_contexts
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compile_with_imports(
     document: &Document,
     imports: StyleTable,
+    record_imports: RecordScope,
+    component_imports: ComponentScope,
+    context_imports: ContextScope,
     mut diagnostics: Vec<Diagnostic>,
     trace: Option<&mut style::StyleTrace>,
     file: Option<&Arc<Path>>,
+    types: &mut TypeTable,
+    lowered_contexts: &mut Vec<Context>,
+    next_context_id: &mut usize,
+    next_component_id: &mut usize,
 ) -> CompileResult {
+    let imported_styles: Vec<Arc<str>> = imports.keys().cloned().collect();
     let visible_styles = style::resolve_definitions(document, imports, &mut diagnostics, trace);
-    let mut seen_components = BTreeSet::new();
-    let mut components = Vec::new();
-    let mut lowered_components = Vec::new();
+    records::check_namespace(
+        document,
+        &imported_styles,
+        &record_imports,
+        &component_imports,
+        &context_imports,
+        &mut diagnostics,
+    );
+    let mut record_scope = record_imports;
+    let local_records =
+        records::lower_records(document, file, types, &mut record_scope, &mut diagnostics);
+    let mut cx = Cx {
+        types,
+        records: &record_scope,
+        constructed: Vec::new(),
+    };
     let mut lowering_error: Option<LoweringError> = None;
+    let mut context_scope = context_imports;
+    let local_contexts = lower_contexts(
+        document,
+        file,
+        &mut cx,
+        &mut context_scope,
+        lowered_contexts,
+        next_context_id,
+        &mut lowering_error,
+        &mut diagnostics,
+    );
+    let mut component_scope = component_imports;
+    let mut local_components: Vec<(Arc<str>, Arc<ComponentSignature>)> = Vec::new();
+    let mut seen_components = BTreeSet::new();
+    let mut prepared_components: Vec<PreparedComponent<'_>> = Vec::new();
+    let mut local_by_id: BTreeMap<ComponentId, usize> = BTreeMap::new();
 
+    // Pass 1: prepare every local component's fields and signature before checking any view,
+    // so declaration order within a file does not matter.
     for comp in &document.components {
-        if !seen_components.insert(comp.name.clone()) {
+        let reserved = is_reserved_component_name(&comp.name);
+        if !reserved && !seen_components.insert(comp.name.clone()) {
             diagnostics.push(Diagnostic::coded(
                 "name.duplicate",
                 format!("duplicate component `{}`", comp.name),
@@ -308,13 +550,65 @@ fn compile_with_imports(
             );
             continue;
         }
-        let comp_id = ComponentId::new(components.len());
-        let (compiled_comp, lowered_comp) =
-            compile_component(comp_id, comp, file, &visible_styles, &mut diagnostics);
+        let comp_id = ComponentId::new(*next_component_id);
+        *next_component_id += 1;
+        let local_index = prepared_components.len();
+        local_by_id.insert(comp_id, local_index);
+        let prepared = prepare_component(comp_id, comp, &context_scope, &mut cx, &mut diagnostics);
+        if !reserved && !component_scope.contains_key(comp.name.as_str()) {
+            let key: Arc<str> = Arc::from(comp.name.as_str());
+            component_scope.insert(Arc::clone(&key), Some(Arc::clone(&prepared.sig)));
+            local_components.push((key, Arc::clone(&prepared.sig)));
+        }
+        prepared_components.push(prepared);
+    }
+
+    // Pass 2: validate and lower every component's view using the full component scope.
+    let mut components = Vec::with_capacity(prepared_components.len());
+    let mut lowered_components = Vec::with_capacity(prepared_components.len());
+    let mut call_edges: Vec<Vec<(usize, Span)>> = vec![Vec::new(); prepared_components.len()];
+    let local_decls: Vec<&ComponentDecl> = prepared_components.iter().map(|p| p.decl).collect();
+
+    for (local_index, prepared) in prepared_components.into_iter().enumerate() {
+        let (compiled_comp, lowered_comp) = finish_component(
+            prepared,
+            file,
+            &visible_styles,
+            &component_scope,
+            &local_by_id,
+            &mut call_edges[local_index],
+            &mut cx,
+            &mut diagnostics,
+        );
         components.push(compiled_comp);
         match lowered_comp {
             Ok(component) => lowered_components.push(component),
             Err(err) => record_lowering_error(&mut lowering_error, err.message, err.span),
+        }
+    }
+
+    // Pass 3: report `component.cycle` once per local component participating in a call cycle.
+    let sccs = records::dependency_components(&call_edges);
+    for members in sccs {
+        let is_cycle = members.len() > 1
+            || (members.len() == 1
+                && call_edges[members[0]]
+                    .iter()
+                    .any(|&(target, _)| target == members[0]));
+        if is_cycle {
+            for member in members {
+                let decl = local_decls[member];
+                diagnostics.push(Diagnostic::coded(
+                    "component.cycle",
+                    format!("component `{}` cannot transitively call itself", decl.name),
+                    decl.name_span,
+                ));
+                record_lowering_error(
+                    &mut lowering_error,
+                    format!("cyclic component `{}` during lowering", decl.name),
+                    decl.name_span,
+                );
+            }
         }
     }
 
@@ -330,14 +624,23 @@ fn compile_with_imports(
             diagnostics,
         },
         lowered,
+        records: local_records,
+        contexts: local_contexts,
+        components: local_components,
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeEntryKind {
+    Field { id: FieldId, kind: FieldKind },
+    Param { id: ParamId },
+    LoopVar { id: LoopVarId },
+}
+
 #[derive(Debug, Clone)]
-struct PendingField {
-    id: FieldId,
-    kind: FieldKind,
-    ty: Option<ValueType>,
+pub(crate) struct PendingField {
+    pub(crate) kind: ScopeEntryKind,
+    pub(crate) ty: Option<ValueType>,
 }
 
 struct FieldDraft {
@@ -347,18 +650,45 @@ struct FieldDraft {
     ty: Option<ValueType>,
     init: Option<TypedExpr>,
     has_init_ast: bool,
+    context: Option<ContextId>,
     span: Span,
 }
 
-struct CheckedExpr {
+pub(crate) struct CheckedExpr {
     ty: Option<ValueType>,
     expr: Option<TypedExpr>,
+}
+
+impl CheckedExpr {
+    /// An expression whose type is unknown because of an earlier error.
+    pub(crate) const fn unknown() -> Self {
+        Self {
+            ty: None,
+            expr: None,
+        }
+    }
+}
+
+fn type_mismatch(message: String, span: Span, diagnostics: &mut Vec<Diagnostic>) -> CheckedExpr {
+    diagnostics.push(Diagnostic::coded("type.mismatch", message, span));
+    CheckedExpr::unknown()
+}
+
+/// Operand types accepted by `==` and `!=`: two numbers in any mix, or two values of one
+/// `string`, `bool`, record or list type. List types are invariant, so `list<int>` and
+/// `list<float>` do not compare.
+fn comparable_for_equality(lt: ValueType, rt: ValueType) -> bool {
+    (lt.is_numeric() && rt.is_numeric()) || lt == rt
 }
 
 struct ViewLowering {
     actions: Vec<Action>,
     bindings: Vec<StyleBinding>,
+    loop_vars: Vec<LoopVar>,
     nodes: Vec<ViewNode>,
+    call_ordinals: BTreeMap<ComponentId, usize>,
+    seen_default_outlet: bool,
+    seen_named_outlets: BTreeSet<String>,
     error: Option<LoweringError>,
 }
 
@@ -367,9 +697,20 @@ impl ViewLowering {
         Self {
             actions: Vec::new(),
             bindings: Vec::new(),
+            loop_vars: Vec::new(),
             nodes: Vec::new(),
+            call_ordinals: BTreeMap::new(),
+            seen_default_outlet: false,
+            seen_named_outlets: BTreeSet::new(),
             error,
         }
+    }
+
+    fn next_call_ordinal(&mut self, callee: ComponentId) -> usize {
+        let slot = self.call_ordinals.entry(callee).or_insert(0);
+        let ordinal = *slot;
+        *slot += 1;
+        ordinal
     }
 
     fn fail(&mut self, message: impl Into<String>, span: Span) {
@@ -377,22 +718,73 @@ impl ViewLowering {
     }
 }
 
-fn compile_component(
+/// Iteratively collect every slot outlet (`slot` and `slot(name)`) appearing anywhere in `nodes`,
+/// including inside element children, slot content providers, `if` branches and `for` loop bodies.
+/// Outlets inside `for` bodies still declare their slots to callers even though they report
+/// `slot.context`.
+fn collect_outlets(nodes: &[Node]) -> (bool, BTreeSet<String>) {
+    let mut has_default = false;
+    let mut named = BTreeSet::new();
+    let mut stack: Vec<&Node> = nodes.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Element(el) => stack.extend(el.children.iter().rev()),
+            Node::Slot(slot) => match &slot.kind {
+                SlotNodeKind::Outlet { name: None } => has_default = true,
+                SlotNodeKind::Outlet {
+                    name: Some((name, _)),
+                } => {
+                    named.insert(name.clone());
+                }
+                SlotNodeKind::Provider { children, .. } => {
+                    stack.extend(children.iter().rev());
+                }
+            },
+            Node::If(if_node) => {
+                if let Some(else_children) = &if_node.else_children {
+                    stack.extend(else_children.iter().rev());
+                }
+                for branch in if_node.branches.iter().rev() {
+                    stack.extend(branch.children.iter().rev());
+                }
+            }
+            Node::For(for_node) => stack.extend(for_node.children.iter().rev()),
+        }
+    }
+    (has_default, named)
+}
+
+struct PreparedComponent<'a> {
     comp_id: ComponentId,
-    comp: &ComponentDecl,
-    file: Option<&Arc<Path>>,
-    styles: &StyleTable,
+    decl: &'a ComponentDecl,
+    scope: Scope,
+    field_drafts: Vec<FieldDraft>,
+    provides: Vec<Provide>,
+    init_order: Vec<FieldId>,
+    derived_deps: BTreeMap<String, Vec<String>>,
+    topo_order: Vec<String>,
+    lowering_error: Option<LoweringError>,
+    sig: Arc<ComponentSignature>,
+}
+
+fn prepare_component<'a>(
+    comp_id: ComponentId,
+    comp: &'a ComponentDecl,
+    contexts: &ContextScope,
+    cx: &mut Cx<'_>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> (CompiledComponent, Result<Component, LoweringError>) {
-    let mut scope: BTreeMap<String, PendingField> = BTreeMap::new();
-    let mut declared_so_far: BTreeMap<String, PendingField> = BTreeMap::new();
+) -> PreparedComponent<'a> {
+    let mut scope = Scope::new();
+    let mut declared_so_far = Scope::new();
     let mut derived_fields: Vec<&FieldDecl> = Vec::new();
     let mut derived_by_name: BTreeMap<String, (FieldId, &FieldDecl)> = BTreeMap::new();
     let mut field_drafts: Vec<FieldDraft> = Vec::new();
     let mut init_order: Vec<FieldId> = Vec::new();
+    let mut annotations: BTreeMap<String, Expected> = BTreeMap::new();
     let mut lowering_error: Option<LoweringError> = None;
 
-    // Pass 1: validate field uniqueness, type annotations, and prop/state initializers in source order.
+    // Pass 1: validate field uniqueness, type annotations, injected contexts, and prop/state
+    // initializers in source order.
     for field in &comp.fields {
         if scope.contains_key(&field.name) {
             diagnostics.push(Diagnostic::coded(
@@ -410,30 +802,100 @@ fn compile_component(
 
         let field_id = FieldId::new(field_drafts.len());
 
-        let annotated_ty = match &field.ty {
-            Some(name) => match ValueType::from_annotation(name) {
-                Some(ty) => Some(ty),
-                None => {
-                    diagnostics.push(Diagnostic::coded(
-                        "type.unknown",
+        if field.kind == FieldKind::Inject {
+            let (context_id, resolved_ty) = match contexts.get(field.name.as_str()) {
+                Some(&Some(info)) => {
+                    if info.ty.is_none() {
+                        record_lowering_error(
+                            &mut lowering_error,
+                            format!(
+                                "injected context `{}` has unresolved type during lowering",
+                                field.name
+                            ),
+                            field.span,
+                        );
+                    }
+                    (Some(info.id), info.ty)
+                }
+                // Imported across the back edge of a module cycle: stay silent.
+                Some(&None) => {
+                    record_lowering_error(
+                        &mut lowering_error,
                         format!(
-                            "unknown type `{name}` on field `{}` (expected int, float, string, or bool)",
+                            "unresolved context `{}` across import cycle during lowering",
                             field.name
                         ),
                         field.span,
-                    ));
-                    None
+                    );
+                    (None, None)
                 }
-            },
-            None => None,
+                None => {
+                    diagnostics.push(Diagnostic::coded(
+                        "name.undefined",
+                        format!("undefined context `{}`", field.name),
+                        field.name_span,
+                    ));
+                    record_lowering_error(
+                        &mut lowering_error,
+                        format!("undefined context `{}` in inject", field.name),
+                        field.name_span,
+                    );
+                    (None, None)
+                }
+            };
+            scope.insert(
+                field.name.clone(),
+                PendingField {
+                    kind: ScopeEntryKind::Field {
+                        id: field_id,
+                        kind: FieldKind::Inject,
+                    },
+                    ty: resolved_ty,
+                },
+            );
+            field_drafts.push(FieldDraft {
+                id: field_id,
+                name: field.name.clone(),
+                kind: FieldKind::Inject,
+                ty: resolved_ty,
+                init: None,
+                has_init_ast: false,
+                context: context_id,
+                span: field.span,
+            });
+            continue;
+        }
+
+        let position = if field.kind == FieldKind::Prop {
+            records::TypePosition::PropType
+        } else {
+            records::TypePosition::Value
         };
+        let (annotated_ty, expected) = match &field.ty {
+            Some(ty) => {
+                let resolved = records::resolve_annotation(cx, ty, position, diagnostics);
+                (resolved, Expected::resolved(resolved))
+            }
+            None => (None, Expected::Infer),
+        };
+        annotations.insert(field.name.clone(), expected);
 
         if matches!(field.kind, FieldKind::Prop | FieldKind::State) {
             init_order.push(field_id);
+            let callback_prop = matches!(annotated_ty, Some(ValueType::Action(_)));
+            if let (true, Some(init)) = (callback_prop, &field.init) {
+                // A callback prop has no initializer; the caller supplies the block.
+                diagnostics.push(Diagnostic::coded(
+                    "action.context",
+                    format!("callback prop `{}` cannot have an initializer", field.name),
+                    init.span,
+                ));
+            }
             let checked_init = field
                 .init
                 .as_ref()
-                .map(|expr| check_expr(expr, &declared_so_far, diagnostics));
+                .filter(|_| !callback_prop)
+                .map(|expr| check_expr(cx, expr, expected, &declared_so_far, diagnostics));
 
             let (resolved_ty, lowered_init) = match (annotated_ty, checked_init) {
                 (Some(ann), Some(checked)) => match coerce_checked(ann, checked) {
@@ -444,15 +906,28 @@ fn compile_component(
                             format!(
                                 "type mismatch on field `{}`: declared `{}`, initializer has type `{}`",
                                 field.name,
-                                ann.label(),
-                                inf.label()
+                                cx.types.label(ann),
+                                cx.types.label(inf)
                             ),
                             field.span,
                         ));
                         (Some(ann), None)
                     }
                 },
-                (Some(ann), None) => (Some(ann), None),
+                (Some(ann), None) => {
+                    if field.kind == FieldKind::State && !cx.types.has_default(ann) {
+                        diagnostics.push(Diagnostic::coded(
+                            "field.initializer",
+                            format!(
+                                "state `{}` of type `{}` has no default value and needs an initializer",
+                                field.name,
+                                cx.types.label(ann)
+                            ),
+                            field.span,
+                        ));
+                    }
+                    (Some(ann), None)
+                }
                 (None, Some(checked)) => (checked.ty, checked.expr),
                 (None, None) => {
                     if field.ty.is_none() && field.init.is_none() {
@@ -470,8 +945,10 @@ fn compile_component(
             };
 
             let pending = PendingField {
-                id: field_id,
-                kind: field.kind,
+                kind: ScopeEntryKind::Field {
+                    id: field_id,
+                    kind: field.kind,
+                },
                 ty: resolved_ty,
             };
             scope.insert(field.name.clone(), pending.clone());
@@ -483,6 +960,7 @@ fn compile_component(
                 ty: resolved_ty,
                 init: lowered_init,
                 has_init_ast: field.init.is_some(),
+                context: None,
                 span: field.span,
             });
         } else {
@@ -490,8 +968,10 @@ fn compile_component(
             scope.insert(
                 field.name.clone(),
                 PendingField {
-                    id: field_id,
-                    kind: FieldKind::Derived,
+                    kind: ScopeEntryKind::Field {
+                        id: field_id,
+                        kind: FieldKind::Derived,
+                    },
                     ty: annotated_ty,
                 },
             );
@@ -502,6 +982,7 @@ fn compile_component(
                 ty: annotated_ty,
                 init: None,
                 has_init_ast: field.init.is_some(),
+                context: None,
                 span: field.span,
             });
             derived_fields.push(field);
@@ -553,9 +1034,16 @@ fn compile_component(
             continue;
         };
 
-        let checked = check_expr(init, &scope, diagnostics);
+        let expected = annotations
+            .get(&field.name)
+            .copied()
+            .unwrap_or(Expected::Infer);
+        let annotated_ty = match expected {
+            Expected::Type(ty) => Some(ty),
+            Expected::Infer | Expected::Poisoned => None,
+        };
+        let checked = check_expr(cx, init, expected, &scope, diagnostics);
         let is_cyclic = cyclic_nodes.contains(name.as_str());
-        let annotated_ty = field.ty.as_deref().and_then(ValueType::from_annotation);
 
         match annotated_ty {
             Some(ann) => match coerce_checked(ann, checked) {
@@ -578,8 +1066,8 @@ fn compile_component(
                         format!(
                             "type mismatch on derived field `{}`: declared `{}`, expression has type `{}`",
                             field.name,
-                            ann.label(),
-                            inf.label()
+                            cx.types.label(ann),
+                            cx.types.label(inf)
                         ),
                         field.span,
                     ));
@@ -607,17 +1095,179 @@ fn compile_component(
         }
     }
 
-    // Pass 4: validate view tree elements (per-element positional args, named args, and children)
+    // Pass 3.5: validate and lower `provide` members after all derived field types are resolved.
+    let mut provides: Vec<Provide> = Vec::with_capacity(comp.provides.len());
+    let mut seen_provides: BTreeSet<ContextId> = BTreeSet::new();
+    for provide in &comp.provides {
+        match contexts.get(provide.name.as_str()) {
+            Some(&Some(info)) => {
+                let is_duplicate = !seen_provides.insert(info.id);
+                if is_duplicate {
+                    diagnostics.push(Diagnostic::coded(
+                        "name.duplicate",
+                        format!(
+                            "component `{}` already provides context `{}`",
+                            comp.name, provide.name
+                        ),
+                        provide.name_span,
+                    ));
+                    record_lowering_error(
+                        &mut lowering_error,
+                        format!("duplicate provide of `{}` during lowering", provide.name),
+                        provide.name_span,
+                    );
+                }
+                let checked = check_expr(
+                    cx,
+                    &provide.value,
+                    Expected::resolved(info.ty),
+                    &scope,
+                    diagnostics,
+                );
+                if let Some(expected_ty) = info.ty {
+                    match coerce_checked(expected_ty, checked) {
+                        Ok(Some(expr)) => {
+                            if !is_duplicate {
+                                provides.push(Provide::new(info.id, expr, provide.span));
+                            }
+                        }
+                        Ok(None) => {
+                            record_lowering_error(
+                                &mut lowering_error,
+                                format!(
+                                    "failed to lower provide expression for `{}`",
+                                    provide.name
+                                ),
+                                provide.span,
+                            );
+                        }
+                        Err(found) => {
+                            diagnostics.push(Diagnostic::coded(
+                                "type.mismatch",
+                                format!(
+                                    "type mismatch on `provide {}`: context expects `{}`, expression has type `{}`",
+                                    provide.name,
+                                    cx.types.label(expected_ty),
+                                    cx.types.label(found)
+                                ),
+                                provide.span,
+                            ));
+                            record_lowering_error(
+                                &mut lowering_error,
+                                format!("type mismatch on provide `{}`", provide.name),
+                                provide.span,
+                            );
+                        }
+                    }
+                } else {
+                    record_lowering_error(
+                        &mut lowering_error,
+                        format!("provided context `{}` has unresolved type", provide.name),
+                        provide.span,
+                    );
+                }
+            }
+            // Imported across the back edge of a module cycle: stay silent.
+            Some(&None) => {
+                check_expr(cx, &provide.value, Expected::Poisoned, &scope, diagnostics);
+                record_lowering_error(
+                    &mut lowering_error,
+                    format!(
+                        "unresolved context `{}` across import cycle during lowering",
+                        provide.name
+                    ),
+                    provide.span,
+                );
+            }
+            None => {
+                diagnostics.push(Diagnostic::coded(
+                    "name.undefined",
+                    format!("undefined context `{}`", provide.name),
+                    provide.name_span,
+                ));
+                check_expr(cx, &provide.value, Expected::Infer, &scope, diagnostics);
+                record_lowering_error(
+                    &mut lowering_error,
+                    format!("undefined context `{}` in provide", provide.name),
+                    provide.name_span,
+                );
+            }
+        }
+    }
+
+    let props = field_drafts
+        .iter()
+        .filter(|draft| draft.kind == FieldKind::Prop)
+        .map(|draft| PropSignature {
+            id: draft.id,
+            name: draft.name.clone(),
+            ty: draft.ty,
+            has_init: draft.has_init_ast,
+        })
+        .collect();
+    let (has_default_outlet, named_outlets) = collect_outlets(&comp.view);
+    let sig = Arc::new(ComponentSignature {
+        id: comp_id,
+        name: comp.name.clone(),
+        props,
+        has_default_outlet,
+        named_outlets,
+    });
+
+    PreparedComponent {
+        comp_id,
+        decl: comp,
+        scope,
+        field_drafts,
+        provides,
+        init_order,
+        derived_deps,
+        topo_order,
+        lowering_error,
+        sig,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_component(
+    prepared: PreparedComponent<'_>,
+    file: Option<&Arc<Path>>,
+    styles: &StyleTable,
+    components: &ComponentScope,
+    local_by_id: &BTreeMap<ComponentId, usize>,
+    call_edges: &mut Vec<(usize, Span)>,
+    cx: &mut Cx<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> (CompiledComponent, Result<Component, LoweringError>) {
+    let PreparedComponent {
+        comp_id,
+        decl: comp,
+        scope,
+        field_drafts,
+        provides,
+        init_order,
+        derived_deps,
+        topo_order,
+        lowering_error,
+        sig: _,
+    } = prepared;
+
+    // Pass 4: validate view tree nodes (elements, component invocations and slot nodes)
     // and collect reactive bindings alongside lowered view IR nodes.
     let mut view_bindings = Vec::new();
     let mut node_styles = Vec::new();
     let mut view_lowering = ViewLowering::new(lowering_error);
     let mut view_roots = Vec::with_capacity(comp.view.len());
     for (idx, node) in comp.view.iter().enumerate() {
-        if let Some(root_id) = validate_and_collect_view(
+        if let Some(root_id) = validate_and_collect_node(
+            cx,
             node,
             &format!("view[{idx}]"),
             &scope,
+            false,
+            components,
+            local_by_id,
+            call_edges,
             &mut view_bindings,
             styles,
             &mut node_styles,
@@ -627,6 +1277,56 @@ fn compile_component(
             view_roots.push(root_id);
         }
     }
+
+    // Pass 4.5: validate and lower lifecycle hooks (`on_mount` and `on_unmount`).
+    // Checked in source order; lowered action IDs follow all view actions with `on_mount` before
+    // `on_unmount`.
+    let mut lowered_mount: Option<(Vec<ActionParam>, Vec<ActionStmt>, Span, Span)> = None;
+    let mut lowered_unmount: Option<(Vec<ActionParam>, Vec<ActionStmt>, Span, Span)> = None;
+    let mut seen_mount = false;
+    let mut seen_unmount = false;
+    for hook in &comp.hooks {
+        let (hook_name, seen_slot, lowered_slot) = match hook.kind {
+            HookKind::Mount => ("on_mount", &mut seen_mount, &mut lowered_mount),
+            HookKind::Unmount => ("on_unmount", &mut seen_unmount, &mut lowered_unmount),
+        };
+        let is_duplicate = *seen_slot;
+        *seen_slot = true;
+        if is_duplicate {
+            diagnostics.push(Diagnostic::coded(
+                "name.duplicate",
+                format!("duplicate `{hook_name}` hook in component"),
+                hook.keyword_span,
+            ));
+            view_lowering.fail(
+                format!("duplicate `{hook_name}` hook during lowering"),
+                hook.keyword_span,
+            );
+        }
+        let checked =
+            validate_action_block(cx, hook.block_span, &hook.block, &[], &scope, diagnostics);
+        if !is_duplicate {
+            if let Some((params, statements)) = checked {
+                *lowered_slot = Some((params, statements, hook.block_span, hook.span));
+            } else {
+                view_lowering.fail(format!("failed to lower `{hook_name}` hook"), hook.span);
+            }
+        }
+    }
+    let on_mount = lowered_mount.map(|(params, statements, block_span, hook_span)| {
+        let action_id = ActionId::new(view_lowering.actions.len());
+        view_lowering
+            .actions
+            .push(Action::new(action_id, params, statements, block_span));
+        (action_id, hook_span)
+    });
+    let on_unmount = lowered_unmount.map(|(params, statements, block_span, hook_span)| {
+        let action_id = ActionId::new(view_lowering.actions.len());
+        view_lowering
+            .actions
+            .push(Action::new(action_id, params, statements, block_span));
+        (action_id, hook_span)
+    });
 
     match comp.view_state {
         ViewBlockState::Missing => {
@@ -681,8 +1381,12 @@ fn compile_component(
 
     let mut derived_order_ids = Vec::with_capacity(topo_order.len());
     for name in &topo_order {
-        if let Some(entry) = scope.get(name) {
-            derived_order_ids.push(entry.id);
+        if let Some(PendingField {
+            kind: ScopeEntryKind::Field { id, .. },
+            ..
+        }) = scope.get(name)
+        {
+            derived_order_ids.push(*id);
         } else {
             view_lowering.fail(
                 format!("derived field `{name}` missing from scope during lowering"),
@@ -717,13 +1421,27 @@ fn compile_component(
             );
             continue;
         }
+        if draft.kind == FieldKind::Inject && draft.context.is_none() {
+            view_lowering.fail(
+                format!(
+                    "injected field `{}` has no resolved context during lowering",
+                    draft.name
+                ),
+                draft.span,
+            );
+            continue;
+        }
         let mut dep_ids = Vec::new();
         if draft.kind == FieldKind::Derived {
             if let Some(names) = derived_deps.get(&draft.name) {
                 dep_ids.reserve(names.len());
                 for dep_name in names {
-                    if let Some(dep_entry) = scope.get(dep_name) {
-                        dep_ids.push(dep_entry.id);
+                    if let Some(PendingField {
+                        kind: ScopeEntryKind::Field { id, .. },
+                        ..
+                    }) = scope.get(dep_name)
+                    {
+                        dep_ids.push(*id);
                     } else {
                         view_lowering.fail(
                             format!(
@@ -737,7 +1455,14 @@ fn compile_component(
             }
         }
         lowered_fields.push(Field::new(
-            draft.id, draft.name, draft.kind, ty, draft.init, dep_ids, draft.span,
+            draft.id,
+            draft.name,
+            draft.kind,
+            ty,
+            draft.init,
+            dep_ids,
+            draft.context,
+            draft.span,
         ));
     }
 
@@ -746,13 +1471,18 @@ fn compile_component(
         None => Ok(Component::new(
             comp_id,
             comp.name.clone(),
+            comp.public,
             file.cloned(),
             comp.span,
             lowered_fields,
+            provides,
             init_order,
             derived_order_ids,
             view_lowering.actions,
+            on_mount,
+            on_unmount,
             view_lowering.bindings,
+            view_lowering.loop_vars,
             view_lowering.nodes,
             view_roots,
         )),
@@ -760,14 +1490,9 @@ fn compile_component(
 
     let reactive_fields = scope
         .into_iter()
-        .map(|(k, v)| {
-            (
-                k,
-                CompiledField {
-                    kind: v.kind,
-                    ty: v.ty,
-                },
-            )
+        .filter_map(|(k, v)| match v.kind {
+            ScopeEntryKind::Field { kind, .. } => Some((k, CompiledField { kind, ty: v.ty })),
+            ScopeEntryKind::Param { .. } | ScopeEntryKind::LoopVar { .. } => None,
         })
         .collect();
 
@@ -788,7 +1513,10 @@ fn compile_component(
 /// Returns `Err(value_ty)` when `value_ty` is not assignable to `target`, or
 /// `Ok(expr)` with an explicit [`TypedExprKind::IntToFloat`] node wrapping the
 /// complete expression whenever `target == Float && value_ty == Int`.
-fn coerce_checked(target: ValueType, checked: CheckedExpr) -> Result<Option<TypedExpr>, ValueType> {
+pub(crate) fn coerce_checked(
+    target: ValueType,
+    checked: CheckedExpr,
+) -> Result<Option<TypedExpr>, ValueType> {
     let Some(value_ty) = checked.ty else {
         return Ok(None);
     };
@@ -808,9 +1536,13 @@ fn coerce_checked(target: ValueType, checked: CheckedExpr) -> Result<Option<Type
     }
 }
 
-fn check_expr(
+/// Check `expr` and lower it. `expected` is the type its position expects, which a list
+/// literal uses for its elements; the caller still compares the result with that type.
+pub(crate) fn check_expr(
+    cx: &mut Cx<'_>,
     expr: &Expr,
-    scope: &BTreeMap<String, PendingField>,
+    expected: Expected,
+    scope: &Scope,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> CheckedExpr {
     match &expr.kind {
@@ -858,12 +1590,38 @@ fn check_expr(
                     StringSegment::Interpolation { name, span } => {
                         has_interpolation = true;
                         match scope.get(name) {
-                            Some(field) => {
-                                parts.push(TemplatePart::Field {
-                                    field: field.id,
-                                    span,
-                                });
-                            }
+                            Some(entry) => match entry.ty {
+                                Some(ty) if !ty.is_scalar() => {
+                                    diagnostics.push(Diagnostic::coded(
+                                        "type.mismatch",
+                                        format!(
+                                            "placeholder `{name}` has type `{}`; a string template displays only `int`, `float`, `string` and `bool` values",
+                                            cx.types.label(ty)
+                                        ),
+                                        span,
+                                    ));
+                                    all_resolved = false;
+                                }
+                                _ => match entry.kind {
+                                    ScopeEntryKind::Field { id, .. } => {
+                                        parts.push(TemplatePart::Field { field: id, span });
+                                    }
+                                    ScopeEntryKind::Param { id } => {
+                                        if entry.ty.is_some() {
+                                            parts.push(TemplatePart::Param { param: id, span });
+                                        } else {
+                                            all_resolved = false;
+                                        }
+                                    }
+                                    ScopeEntryKind::LoopVar { id } => {
+                                        if entry.ty.is_some() {
+                                            parts.push(TemplatePart::Loop { var: id, span });
+                                        } else {
+                                            all_resolved = false;
+                                        }
+                                    }
+                                },
+                            },
                             None => {
                                 diagnostics.push(Diagnostic::coded(
                                     "name.undefined",
@@ -899,11 +1657,29 @@ fn check_expr(
             }
         }
         ExprKind::Ident(name) => match scope.get(name) {
-            Some(field) => CheckedExpr {
-                ty: field.ty,
-                expr: field
-                    .ty
-                    .map(|ty| TypedExpr::new(ty, expr.span, TypedExprKind::FieldRead(field.id))),
+            Some(entry) if matches!(entry.ty, Some(ValueType::Action(_))) => {
+                // A callback is not a value: it cannot be stored or computed with.
+                diagnostics.push(Diagnostic::coded(
+                    "action.context",
+                    format!("callback `{name}` cannot be used as a value"),
+                    expr.span,
+                ));
+                CheckedExpr::unknown()
+            }
+            Some(entry) => CheckedExpr {
+                ty: entry.ty,
+                expr: match (entry.kind, entry.ty) {
+                    (ScopeEntryKind::Field { id, .. }, Some(ty)) => {
+                        Some(TypedExpr::new(ty, expr.span, TypedExprKind::FieldRead(id)))
+                    }
+                    (ScopeEntryKind::Param { id }, Some(ty)) => {
+                        Some(TypedExpr::new(ty, expr.span, TypedExprKind::ParamRead(id)))
+                    }
+                    (ScopeEntryKind::LoopVar { id }, Some(ty)) => {
+                        Some(TypedExpr::new(ty, expr.span, TypedExprKind::LoopRead(id)))
+                    }
+                    _ => None,
+                },
             },
             None => {
                 diagnostics.push(Diagnostic::coded(
@@ -918,14 +1694,12 @@ fn check_expr(
             }
         },
         ExprKind::Binary { op, lhs, rhs } => {
-            let l = check_expr(lhs, scope, diagnostics);
-            let r = check_expr(rhs, scope, diagnostics);
+            let l = check_expr(cx, lhs, Expected::Infer, scope, diagnostics);
+            let r = check_expr(cx, rhs, Expected::Infer, scope, diagnostics);
             match (l.ty, r.ty) {
                 (Some(lt), Some(rt)) => {
                     if lt.is_numeric() && rt.is_numeric() {
-                        if matches!(op, BinOp::Div)
-                            && matches!(rhs.kind, ExprKind::Int(0) | ExprKind::Float(0.0))
-                        {
+                        if matches!(op, BinOp::Div) && is_literal_zero(rhs) {
                             diagnostics.push(Diagnostic::coded(
                                 "number.division_by_zero",
                                 "division by zero",
@@ -958,8 +1732,8 @@ fn check_expr(
                             "type.mismatch",
                             format!(
                                 "binary operator `{op:?}` requires numeric operands, found `{}` and `{}`",
-                                lt.label(),
-                                rt.label()
+                                cx.types.label(lt),
+                                cx.types.label(rt)
                             ),
                             expr.span,
                         ));
@@ -975,10 +1749,142 @@ fn check_expr(
                 },
             }
         }
+        ExprKind::Unary { op, operand } => {
+            let inner = check_expr(cx, operand, Expected::Infer, scope, diagnostics);
+            let Some(ty) = inner.ty else {
+                return CheckedExpr::unknown();
+            };
+            let accepted = match op {
+                UnaryOp::Neg => ty.is_numeric(),
+                UnaryOp::Not => ty == ValueType::Bool,
+            };
+            if !accepted {
+                let (symbol, expected) = match op {
+                    UnaryOp::Neg => ("-", "a numeric operand"),
+                    UnaryOp::Not => ("!", "a `bool` operand"),
+                };
+                return type_mismatch(
+                    format!(
+                        "prefix operator `{symbol}` requires {expected}, found `{}`",
+                        cx.types.label(ty)
+                    ),
+                    expr.span,
+                    diagnostics,
+                );
+            }
+            CheckedExpr {
+                ty: Some(ty),
+                expr: inner.expr.map(|operand| {
+                    TypedExpr::new(
+                        ty,
+                        expr.span,
+                        TypedExprKind::Unary {
+                            op: *op,
+                            operand: Box::new(operand),
+                        },
+                    )
+                }),
+            }
+        }
+        ExprKind::Compare { op, lhs, rhs } => {
+            let equality = matches!(op, CompareOp::Eq | CompareOp::Ne);
+            // A list literal compared with anything but another list literal takes the other
+            // operand's type as its expected type, on either side. Two literals are each
+            // typed on their own.
+            let lhs_literal = matches!(lhs.kind, ExprKind::List(_));
+            let rhs_literal = matches!(rhs.kind, ExprKind::List(_));
+            let (l, r) = if equality && rhs_literal && !lhs_literal {
+                let l = check_expr(cx, lhs, Expected::Infer, scope, diagnostics);
+                let r = check_expr(cx, rhs, Expected::resolved(l.ty), scope, diagnostics);
+                (l, r)
+            } else if equality && lhs_literal && !rhs_literal {
+                let r = check_expr(cx, rhs, Expected::Infer, scope, diagnostics);
+                let l = check_expr(cx, lhs, Expected::resolved(r.ty), scope, diagnostics);
+                (l, r)
+            } else {
+                let l = check_expr(cx, lhs, Expected::Infer, scope, diagnostics);
+                let r = check_expr(cx, rhs, Expected::Infer, scope, diagnostics);
+                (l, r)
+            };
+            let (Some(lt), Some(rt)) = (l.ty, r.ty) else {
+                return CheckedExpr::unknown();
+            };
+            let accepted = if equality {
+                comparable_for_equality(lt, rt)
+            } else {
+                lt.is_numeric() && rt.is_numeric()
+            };
+            if !accepted {
+                let requires = if equality {
+                    "two numbers or two values of the same type"
+                } else {
+                    "two numbers"
+                };
+                return type_mismatch(
+                    format!(
+                        "comparison `{}` requires {requires}, found `{}` and `{}`",
+                        compare_op_symbol(*op),
+                        cx.types.label(lt),
+                        cx.types.label(rt)
+                    ),
+                    expr.span,
+                    diagnostics,
+                );
+            }
+            CheckedExpr {
+                ty: Some(ValueType::Bool),
+                expr: match (l.expr, r.expr) {
+                    (Some(lhs_ir), Some(rhs_ir)) => Some(TypedExpr::new(
+                        ValueType::Bool,
+                        expr.span,
+                        TypedExprKind::Compare {
+                            op: *op,
+                            lhs: Box::new(lhs_ir),
+                            rhs: Box::new(rhs_ir),
+                        },
+                    )),
+                    _ => None,
+                },
+            }
+        }
+        ExprKind::Logical { op, lhs, rhs } => {
+            let l = check_expr(cx, lhs, Expected::Infer, scope, diagnostics);
+            let r = check_expr(cx, rhs, Expected::Infer, scope, diagnostics);
+            let (Some(lt), Some(rt)) = (l.ty, r.ty) else {
+                return CheckedExpr::unknown();
+            };
+            if lt != ValueType::Bool || rt != ValueType::Bool {
+                return type_mismatch(
+                    format!(
+                        "logical operator `{}` requires two `bool` operands, found `{}` and `{}`",
+                        logic_op_symbol(*op),
+                        cx.types.label(lt),
+                        cx.types.label(rt)
+                    ),
+                    expr.span,
+                    diagnostics,
+                );
+            }
+            CheckedExpr {
+                ty: Some(ValueType::Bool),
+                expr: match (l.expr, r.expr) {
+                    (Some(lhs_ir), Some(rhs_ir)) => Some(TypedExpr::new(
+                        ValueType::Bool,
+                        expr.span,
+                        TypedExprKind::Logical {
+                            op: *op,
+                            lhs: Box::new(lhs_ir),
+                            rhs: Box::new(rhs_ir),
+                        },
+                    )),
+                    _ => None,
+                },
+            }
+        }
         ExprKind::ActionBlock(_) => {
             diagnostics.push(Diagnostic::coded(
                 "action.context",
-                "action block is only valid in event handlers such as `on_click`",
+                "action block is only valid for `on_click` or a callback prop",
                 expr.span,
             ));
             CheckedExpr {
@@ -986,6 +1892,14 @@ fn check_expr(
                 expr: None,
             }
         }
+        ExprKind::List(items) => data::check_list(cx, expr, items, expected, scope, diagnostics),
+        ExprKind::Call(call) => data::check_call(cx, expr, call, scope, diagnostics),
+        ExprKind::Field {
+            target,
+            name,
+            name_span,
+        } => data::check_field(cx, expr, target, name, *name_span, scope, diagnostics),
+        ExprKind::MethodCall(call) => data::check_method(cx, expr, call, scope, diagnostics),
     }
 }
 
@@ -1114,17 +2028,1068 @@ fn analyze_derived_graph<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_and_collect_view(
-    node: &ElementNode,
+fn validate_and_collect_node(
+    cx: &mut Cx<'_>,
+    node: &Node,
     path: &str,
-    scope: &BTreeMap<String, PendingField>,
+    scope: &Scope,
+    in_for: bool,
+    components: &ComponentScope,
+    local_by_id: &BTreeMap<ComponentId, usize>,
+    call_edges: &mut Vec<(usize, Span)>,
     out: &mut Vec<ViewBinding>,
     styles: &StyleTable,
     node_styles: &mut Vec<ResolvedStyle>,
     lowering: &mut ViewLowering,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<NodeId> {
-    let spec = lookup_builtin_element(&node.tag);
+    match node {
+        Node::Slot(slot) => match &slot.kind {
+            SlotNodeKind::Outlet { name: None } => {
+                if in_for {
+                    diagnostics.push(Diagnostic::coded(
+                        "slot.context",
+                        "a `slot` outlet cannot appear inside a `for` loop body",
+                        slot.span,
+                    ));
+                    lowering.fail("slot outlet inside `for` loop body", slot.span);
+                    return None;
+                }
+                if lowering.seen_default_outlet {
+                    diagnostics.push(Diagnostic::coded(
+                        "slot.duplicate",
+                        "duplicate default `slot` outlet in component",
+                        slot.span,
+                    ));
+                    lowering.fail("duplicate default slot outlet", slot.span);
+                    return None;
+                }
+                lowering.seen_default_outlet = true;
+                let id = NodeId::new(lowering.nodes.len());
+                lowering.nodes.push(ViewNode::new(
+                    id,
+                    slot.span,
+                    ViewNodeKind::Outlet(OutletViewNode::new(None)),
+                ));
+                Some(id)
+            }
+            SlotNodeKind::Outlet {
+                name: Some((slot_name, _)),
+            } => {
+                if in_for {
+                    diagnostics.push(Diagnostic::coded(
+                        "slot.context",
+                        format!(
+                            "`slot({slot_name})` outlet cannot appear inside a `for` loop body"
+                        ),
+                        slot.span,
+                    ));
+                    lowering.fail(
+                        format!("slot outlet `{slot_name}` inside `for` loop body"),
+                        slot.span,
+                    );
+                    return None;
+                }
+                if !lowering.seen_named_outlets.insert(slot_name.clone()) {
+                    diagnostics.push(Diagnostic::coded(
+                        "slot.duplicate",
+                        format!("duplicate `slot({slot_name})` outlet in component"),
+                        slot.span,
+                    ));
+                    lowering.fail(format!("duplicate slot outlet `{slot_name}`"), slot.span);
+                    return None;
+                }
+                let id = NodeId::new(lowering.nodes.len());
+                lowering.nodes.push(ViewNode::new(
+                    id,
+                    slot.span,
+                    ViewNodeKind::Outlet(OutletViewNode::new(Some(slot_name.clone()))),
+                ));
+                Some(id)
+            }
+            SlotNodeKind::Provider { name, children, .. } => {
+                diagnostics.push(Diagnostic::coded(
+                    "slot.context",
+                    format!(
+                        "`slot({name})` content is only valid directly inside a component invocation"
+                    ),
+                    slot.span,
+                ));
+                lowering.fail(format!("misplaced slot provider `{name}`"), slot.span);
+                for (idx, child) in children.iter().enumerate() {
+                    validate_and_collect_node(
+                        cx,
+                        child,
+                        &format!("{path}.slot({name})[{idx}]"),
+                        scope,
+                        in_for,
+                        components,
+                        local_by_id,
+                        call_edges,
+                        out,
+                        styles,
+                        node_styles,
+                        lowering,
+                        diagnostics,
+                    );
+                }
+                None
+            }
+        },
+        Node::If(if_node) => validate_and_collect_if(
+            cx,
+            if_node,
+            path,
+            scope,
+            in_for,
+            components,
+            local_by_id,
+            call_edges,
+            out,
+            styles,
+            node_styles,
+            lowering,
+            diagnostics,
+        ),
+        Node::For(for_node) => validate_and_collect_for(
+            cx,
+            for_node,
+            path,
+            scope,
+            components,
+            local_by_id,
+            call_edges,
+            out,
+            styles,
+            node_styles,
+            lowering,
+            diagnostics,
+        ),
+        Node::Element(el) => {
+            if let Some(spec) = lookup_builtin_element(&el.tag) {
+                validate_and_collect_element(
+                    cx,
+                    el,
+                    Some(spec),
+                    path,
+                    scope,
+                    in_for,
+                    components,
+                    local_by_id,
+                    call_edges,
+                    out,
+                    styles,
+                    node_styles,
+                    lowering,
+                    diagnostics,
+                )
+            } else if let Some(entry) = components.get(el.tag.as_str()) {
+                match entry {
+                    Some(callee) => validate_and_collect_call(
+                        cx,
+                        el,
+                        callee,
+                        path,
+                        scope,
+                        in_for,
+                        components,
+                        local_by_id,
+                        call_edges,
+                        out,
+                        styles,
+                        node_styles,
+                        lowering,
+                        diagnostics,
+                    ),
+                    // Imported across the back edge of a module cycle: stay silent and add no edge.
+                    None => {
+                        lowering.fail(
+                            format!("unresolved component `{}` across import cycle", el.tag),
+                            el.span,
+                        );
+                        None
+                    }
+                }
+            } else {
+                validate_and_collect_element(
+                    cx,
+                    el,
+                    None,
+                    path,
+                    scope,
+                    in_for,
+                    components,
+                    local_by_id,
+                    call_edges,
+                    out,
+                    styles,
+                    node_styles,
+                    lowering,
+                    diagnostics,
+                )
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_collect_if(
+    cx: &mut Cx<'_>,
+    if_node: &IfNode,
+    path: &str,
+    scope: &Scope,
+    in_for: bool,
+    components: &ComponentScope,
+    local_by_id: &BTreeMap<ComponentId, usize>,
+    call_edges: &mut Vec<(usize, Span)>,
+    out: &mut Vec<ViewBinding>,
+    styles: &StyleTable,
+    node_styles: &mut Vec<ResolvedStyle>,
+    lowering: &mut ViewLowering,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<NodeId> {
+    let node_id = NodeId::new(lowering.nodes.len());
+    lowering.nodes.push(ViewNode::new(
+        node_id,
+        if_node.span,
+        ViewNodeKind::If(IfViewNode::new(Vec::new(), Vec::new())),
+    ));
+
+    let mut refs = Vec::new();
+    let mut lowered_branches = Vec::with_capacity(if_node.branches.len());
+    let mut all_ok = true;
+
+    for (b_idx, branch) in if_node.branches.iter().enumerate() {
+        branch.condition.collect_identifiers(&mut refs);
+        let checked = check_expr(cx, &branch.condition, Expected::Infer, scope, diagnostics);
+        let cond_expr = match checked.ty {
+            Some(ValueType::Bool) => {
+                if checked.expr.is_none() {
+                    lowering.fail("failed to lower `if` condition", branch.condition.span);
+                    all_ok = false;
+                }
+                checked.expr
+            }
+            Some(found) => {
+                diagnostics.push(Diagnostic::coded(
+                    "type.mismatch",
+                    format!(
+                        "`if` condition expects `bool`, found `{}`",
+                        cx.types.label(found)
+                    ),
+                    branch.condition.span,
+                ));
+                lowering.fail("non-bool `if` condition", branch.condition.span);
+                all_ok = false;
+                None
+            }
+            None => {
+                lowering.fail("unresolved `if` condition", branch.condition.span);
+                all_ok = false;
+                None
+            }
+        };
+
+        let mut child_ids = Vec::with_capacity(branch.children.len());
+        for (c_idx, child) in branch.children.iter().enumerate() {
+            if let Some(child_id) = validate_and_collect_node(
+                cx,
+                child,
+                &format!("{path}.branch({b_idx})[{c_idx}]"),
+                scope,
+                in_for,
+                components,
+                local_by_id,
+                call_edges,
+                out,
+                styles,
+                node_styles,
+                lowering,
+                diagnostics,
+            ) {
+                child_ids.push(child_id);
+            }
+        }
+        if child_ids.len() != branch.children.len() {
+            lowering.fail("failed to lower `if` branch body", branch.span);
+            all_ok = false;
+        }
+        if let Some(cond) = cond_expr {
+            lowered_branches.push(IrIfBranch::new(cond, child_ids, branch.span));
+        }
+    }
+
+    let mut else_ids = Vec::new();
+    if let Some(else_children) = &if_node.else_children {
+        else_ids.reserve(else_children.len());
+        for (c_idx, child) in else_children.iter().enumerate() {
+            if let Some(child_id) = validate_and_collect_node(
+                cx,
+                child,
+                &format!("{path}.else[{c_idx}]"),
+                scope,
+                in_for,
+                components,
+                local_by_id,
+                call_edges,
+                out,
+                styles,
+                node_styles,
+                lowering,
+                diagnostics,
+            ) {
+                else_ids.push(child_id);
+            }
+        }
+        if else_ids.len() != else_children.len() {
+            lowering.fail(
+                "failed to lower `else` branch body",
+                if_node.else_span.unwrap_or(if_node.span),
+            );
+            all_ok = false;
+        }
+    }
+
+    let deps = filter_scope_deps(&refs, scope);
+    if !deps.is_empty() {
+        out.push(ViewBinding {
+            node_path: path.to_string(),
+            tag: "if".to_string(),
+            dependencies: deps,
+        });
+    }
+
+    if all_ok {
+        if let Some(slot) = lowering.nodes.get_mut(node_id.index()) {
+            slot.set_if_contents(lowered_branches, else_ids);
+        } else {
+            lowering.fail(
+                "missing view node slot for `if` during lowering",
+                if_node.span,
+            );
+        }
+        Some(node_id)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_collect_for(
+    cx: &mut Cx<'_>,
+    for_node: &ForNode,
+    path: &str,
+    scope: &Scope,
+    components: &ComponentScope,
+    local_by_id: &BTreeMap<ComponentId, usize>,
+    call_edges: &mut Vec<(usize, Span)>,
+    out: &mut Vec<ViewBinding>,
+    styles: &StyleTable,
+    node_styles: &mut Vec<ResolvedStyle>,
+    lowering: &mut ViewLowering,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<NodeId> {
+    let mut refs = Vec::new();
+    for_node.list.collect_identifiers(&mut refs);
+    let checked_list = check_expr(cx, &for_node.list, Expected::Infer, scope, diagnostics);
+    let elem_ty = match checked_list.ty {
+        Some(ValueType::List(list_id)) => {
+            if checked_list.expr.is_none() {
+                lowering.fail("failed to lower `for` list expression", for_node.list.span);
+            }
+            Some(cx.types.list_element(list_id))
+        }
+        Some(found) => {
+            diagnostics.push(Diagnostic::coded(
+                "type.mismatch",
+                format!("`for` expects a `list`, found `{}`", cx.types.label(found)),
+                for_node.list.span,
+            ));
+            lowering.fail("non-list `for` expression", for_node.list.span);
+            None
+        }
+        None => {
+            lowering.fail("unresolved `for` list expression", for_node.list.span);
+            None
+        }
+    };
+
+    // Bind `item` for `key` and body, unless it repeats an existing name.
+    let mut key_scope = scope.clone();
+    let item_var_id = if key_scope.contains_key(&for_node.item) {
+        diagnostics.push(Diagnostic::coded(
+            "name.duplicate",
+            format!("loop variable `{}` repeats an existing name", for_node.item),
+            for_node.item_span,
+        ));
+        lowering.fail(
+            format!("duplicate loop variable `{}`", for_node.item),
+            for_node.item_span,
+        );
+        None
+    } else if let Some(ty) = elem_ty {
+        let id = LoopVarId::new(lowering.loop_vars.len());
+        lowering.loop_vars.push(LoopVar::new(
+            id,
+            for_node.item.clone(),
+            ty,
+            for_node.item_span,
+        ));
+        key_scope.insert(
+            for_node.item.clone(),
+            PendingField {
+                kind: ScopeEntryKind::LoopVar { id },
+                ty: Some(ty),
+            },
+        );
+        Some(id)
+    } else {
+        let id = LoopVarId::new(lowering.loop_vars.len());
+        key_scope.insert(
+            for_node.item.clone(),
+            PendingField {
+                kind: ScopeEntryKind::LoopVar { id },
+                ty: None,
+            },
+        );
+        None
+    };
+
+    // Check optional `key` expression with `item` in scope, before `index` is bound.
+    let mut lowered_key = None;
+    let mut key_ok = true;
+    if let Some(key_expr) = &for_node.key {
+        key_expr.collect_identifiers(&mut refs);
+        let checked_key = check_expr(cx, key_expr, Expected::Infer, &key_scope, diagnostics);
+        match checked_key.ty {
+            Some(ValueType::Int | ValueType::String) => {
+                if let Some(expr) = checked_key.expr {
+                    lowered_key = Some(expr);
+                } else {
+                    lowering.fail("failed to lower `for` key expression", key_expr.span);
+                    key_ok = false;
+                }
+            }
+            Some(found) => {
+                diagnostics.push(Diagnostic::coded(
+                    "type.mismatch",
+                    format!(
+                        "`for` key expects `int` or `string`, found `{}`",
+                        cx.types.label(found)
+                    ),
+                    key_expr.span,
+                ));
+                lowering.fail("invalid `for` key type", key_expr.span);
+                key_ok = false;
+            }
+            None => {
+                lowering.fail("unresolved `for` key expression", key_expr.span);
+                key_ok = false;
+            }
+        }
+    }
+
+    // Bind optional `index` for the loop body, unless it repeats `item` or an outer name.
+    let mut body_scope = key_scope;
+    let mut index_var_id = None;
+    let mut index_ok = true;
+    if let Some((index_name, index_span)) = &for_node.index {
+        if body_scope.contains_key(index_name) {
+            diagnostics.push(Diagnostic::coded(
+                "name.duplicate",
+                format!("loop variable `{index_name}` repeats an existing name"),
+                *index_span,
+            ));
+            lowering.fail(
+                format!("duplicate loop variable `{index_name}`"),
+                *index_span,
+            );
+            index_ok = false;
+        } else {
+            let id = LoopVarId::new(lowering.loop_vars.len());
+            lowering.loop_vars.push(LoopVar::new(
+                id,
+                index_name.clone(),
+                ValueType::Int,
+                *index_span,
+            ));
+            body_scope.insert(
+                index_name.clone(),
+                PendingField {
+                    kind: ScopeEntryKind::LoopVar { id },
+                    ty: Some(ValueType::Int),
+                },
+            );
+            index_var_id = Some(id);
+        }
+    }
+
+    let deps = filter_scope_deps(&refs, scope);
+    if !deps.is_empty() {
+        out.push(ViewBinding {
+            node_path: path.to_string(),
+            tag: "for".to_string(),
+            dependencies: deps,
+        });
+    }
+
+    let node_id = match (item_var_id, checked_list.expr) {
+        (Some(item_id), Some(list_expr)) if key_ok && index_ok => {
+            let id = NodeId::new(lowering.nodes.len());
+            lowering.nodes.push(ViewNode::new(
+                id,
+                for_node.span,
+                ViewNodeKind::For(Box::new(ForViewNode::new(
+                    item_id,
+                    index_var_id,
+                    list_expr,
+                    lowered_key,
+                    Vec::new(),
+                ))),
+            ));
+            Some(id)
+        }
+        _ => None,
+    };
+
+    let mut body_ids = Vec::with_capacity(for_node.children.len());
+    for (idx, child) in for_node.children.iter().enumerate() {
+        if let Some(child_id) = validate_and_collect_node(
+            cx,
+            child,
+            &format!("{path}.for[{idx}]"),
+            &body_scope,
+            true,
+            components,
+            local_by_id,
+            call_edges,
+            out,
+            styles,
+            node_styles,
+            lowering,
+            diagnostics,
+        ) {
+            body_ids.push(child_id);
+        }
+    }
+
+    if let Some(id) = node_id {
+        if body_ids.len() != for_node.children.len() {
+            lowering.fail("failed to lower `for` loop body", for_node.span);
+            None
+        } else if let Some(slot) = lowering.nodes.get_mut(id.index()) {
+            slot.set_for_body(body_ids);
+            Some(id)
+        } else {
+            lowering.fail(
+                "missing view node slot for `for` during lowering",
+                for_node.span,
+            );
+            None
+        }
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_collect_call(
+    cx: &mut Cx<'_>,
+    node: &ElementNode,
+    callee: &ComponentSignature,
+    path: &str,
+    scope: &Scope,
+    in_for: bool,
+    components: &ComponentScope,
+    local_by_id: &BTreeMap<ComponentId, usize>,
+    call_edges: &mut Vec<(usize, Span)>,
+    out: &mut Vec<ViewBinding>,
+    styles: &StyleTable,
+    node_styles: &mut Vec<ResolvedStyle>,
+    lowering: &mut ViewLowering,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<NodeId> {
+    if let Some(&target_local) = local_by_id.get(&callee.id) {
+        call_edges.push((target_local, node.tag_span));
+    }
+
+    for arg in &node.positional_args {
+        diagnostics.push(Diagnostic::coded(
+            "element.arity",
+            format!(
+                "component `{}` takes named `prop` arguments only",
+                callee.name
+            ),
+            arg.span,
+        ));
+        check_expr(cx, arg, Expected::Poisoned, scope, diagnostics);
+        lowering.fail(
+            format!("positional argument on component `{}`", callee.name),
+            arg.span,
+        );
+    }
+
+    for modifier in &node.modifiers {
+        diagnostics.push(Diagnostic::coded(
+            "style.target",
+            format!(
+                "style modifier `.{}` cannot be applied to component `{}`",
+                modifier.name, callee.name
+            ),
+            modifier.span,
+        ));
+        lowering.fail(
+            format!("modifier on component invocation `{}`", callee.name),
+            modifier.span,
+        );
+    }
+
+    let mut refs = Vec::new();
+    let mut supplied_props: BTreeSet<FieldId> = BTreeSet::new();
+    let mut lowered_args: Vec<PropArg> = Vec::with_capacity(node.named_args.len());
+    for arg in &node.named_args {
+        let Some(prop) = callee.props.iter().find(|p| p.name == arg.name) else {
+            diagnostics.push(Diagnostic::coded(
+                "argument.unsupported",
+                format!(
+                    "component `{}` has no `prop` named `{}`",
+                    callee.name, arg.name
+                ),
+                arg.span,
+            ));
+            check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+            lowering.fail(
+                format!("unsupported prop `{}` on `{}`", arg.name, callee.name),
+                arg.span,
+            );
+            continue;
+        };
+        let is_duplicate = !supplied_props.insert(prop.id);
+        if is_duplicate {
+            diagnostics.push(Diagnostic::coded(
+                "argument.duplicate",
+                format!("duplicate argument `{}`", arg.name),
+                arg.span,
+            ));
+            lowering.fail(
+                format!("duplicate prop `{}` on `{}`", arg.name, callee.name),
+                arg.span,
+            );
+        }
+        match prop.ty {
+            Some(ValueType::Action(expected_action_ty)) => {
+                let expected_params = cx.types.action_params(expected_action_ty).to_vec();
+                match &arg.value.kind {
+                    ExprKind::ActionBlock(block) => {
+                        let checked_block = validate_action_block(
+                            cx,
+                            arg.value.span,
+                            block,
+                            &expected_params,
+                            scope,
+                            diagnostics,
+                        );
+                        if !is_duplicate {
+                            if let Some((params, statements)) = checked_block {
+                                let action_id = ActionId::new(lowering.actions.len());
+                                lowering.actions.push(Action::new(
+                                    action_id,
+                                    params,
+                                    statements,
+                                    arg.value.span,
+                                ));
+                                lowered_args.push(PropArg::new(
+                                    prop.id,
+                                    PropArgValue::Action(action_id),
+                                    arg.span,
+                                ));
+                            } else {
+                                lowering.fail(
+                                    format!("failed to lower callback prop `{}`", arg.name),
+                                    arg.span,
+                                );
+                            }
+                        }
+                    }
+                    ExprKind::Ident(name) => match scope.get(name) {
+                        Some(PendingField {
+                            kind:
+                                ScopeEntryKind::Field {
+                                    id: caller_field_id,
+                                    ..
+                                },
+                            ty: Some(ValueType::Action(actual_action_ty)),
+                        }) => {
+                            if *actual_action_ty == expected_action_ty {
+                                if !is_duplicate {
+                                    lowered_args.push(PropArg::new(
+                                        prop.id,
+                                        PropArgValue::ForwardCallback(*caller_field_id),
+                                        arg.span,
+                                    ));
+                                }
+                            } else {
+                                diagnostics.push(Diagnostic::coded(
+                                    "type.mismatch",
+                                    format!(
+                                        "forwarded callback `{name}` has type `{}`, expected `{}`",
+                                        cx.types.label(ValueType::Action(*actual_action_ty)),
+                                        cx.types.label(ValueType::Action(expected_action_ty))
+                                    ),
+                                    arg.span,
+                                ));
+                                lowering.fail(
+                                    format!("callback type mismatch on prop `{}`", arg.name),
+                                    arg.span,
+                                );
+                            }
+                        }
+                        Some(PendingField { ty: None, .. }) => {
+                            lowering.fail(
+                                format!("unresolved argument on callback prop `{}`", arg.name),
+                                arg.span,
+                            );
+                        }
+                        Some(PendingField {
+                            ty: Some(found_ty), ..
+                        }) => {
+                            if !is_duplicate {
+                                diagnostics.push(Diagnostic::coded(
+                                    "type.mismatch",
+                                    format!(
+                                        "prop `{}` expects `{}`, found `{}`",
+                                        arg.name,
+                                        cx.types.label(ValueType::Action(expected_action_ty)),
+                                        cx.types.label(*found_ty)
+                                    ),
+                                    arg.span,
+                                ));
+                            }
+                            lowering.fail(
+                                format!("non-callback value on callback prop `{}`", arg.name),
+                                arg.span,
+                            );
+                        }
+                        None => {
+                            diagnostics.push(Diagnostic::coded(
+                                "name.undefined",
+                                format!("undefined identifier `{name}`"),
+                                arg.value.span,
+                            ));
+                            lowering.fail(
+                                format!("undefined identifier `{name}` on prop `{}`", arg.name),
+                                arg.span,
+                            );
+                        }
+                    },
+                    ExprKind::Error => {
+                        lowering.fail(
+                            format!("syntax error in callback prop `{}`", arg.name),
+                            arg.span,
+                        );
+                    }
+                    ExprKind::List(items) => {
+                        for item in items {
+                            check_expr(cx, item, Expected::Poisoned, scope, diagnostics);
+                        }
+                        if !is_duplicate {
+                            diagnostics.push(Diagnostic::coded(
+                                "type.mismatch",
+                                format!(
+                                    "prop `{}` expects `{}`, found a list",
+                                    arg.name,
+                                    cx.types.label(ValueType::Action(expected_action_ty))
+                                ),
+                                arg.span,
+                            ));
+                        }
+                        lowering.fail(
+                            format!("list passed to callback prop `{}`", arg.name),
+                            arg.span,
+                        );
+                    }
+                    _ => {
+                        let checked =
+                            check_expr(cx, &arg.value, Expected::Infer, scope, diagnostics);
+                        if !is_duplicate {
+                            if let Some(found) = checked.ty {
+                                diagnostics.push(Diagnostic::coded(
+                                    "type.mismatch",
+                                    format!(
+                                        "prop `{}` expects `{}`, found `{}`",
+                                        arg.name,
+                                        cx.types.label(ValueType::Action(expected_action_ty)),
+                                        cx.types.label(found)
+                                    ),
+                                    arg.span,
+                                ));
+                            }
+                        }
+                        lowering.fail(
+                            format!("non-callback value on callback prop `{}`", arg.name),
+                            arg.span,
+                        );
+                    }
+                }
+            }
+            Some(prop_ty) => {
+                arg.value.collect_identifiers(&mut refs);
+                let checked =
+                    check_expr(cx, &arg.value, Expected::Type(prop_ty), scope, diagnostics);
+                if !is_duplicate {
+                    match coerce_checked(prop_ty, checked) {
+                        Ok(Some(expr)) => {
+                            lowered_args.push(PropArg::new(
+                                prop.id,
+                                PropArgValue::Expr(expr),
+                                arg.span,
+                            ));
+                        }
+                        Ok(None) => {
+                            lowering.fail(format!("failed to lower prop `{}`", arg.name), arg.span);
+                        }
+                        Err(found) => {
+                            diagnostics.push(Diagnostic::coded(
+                                "type.mismatch",
+                                format!(
+                                    "prop `{}` expects `{}`, found `{}`",
+                                    arg.name,
+                                    cx.types.label(prop_ty),
+                                    cx.types.label(found)
+                                ),
+                                arg.span,
+                            ));
+                            lowering
+                                .fail(format!("type mismatch on prop `{}`", arg.name), arg.span);
+                        }
+                    }
+                }
+            }
+            None => {
+                if !matches!(arg.value.kind, ExprKind::ActionBlock(_)) {
+                    check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+                }
+                lowering.fail(
+                    format!(
+                        "unresolved type for prop `{}` on `{}`",
+                        arg.name, callee.name
+                    ),
+                    arg.span,
+                );
+            }
+        }
+    }
+
+    for prop in &callee.props {
+        if supplied_props.contains(&prop.id) || prop.has_init {
+            continue;
+        }
+        let Some(ty) = prop.ty else {
+            continue;
+        };
+        if !cx.types.has_default(ty) {
+            diagnostics.push(Diagnostic::coded(
+                "prop.missing",
+                format!(
+                    "missing required prop `{}` for component `{}`",
+                    prop.name, callee.name
+                ),
+                node.tag_span,
+            ));
+            lowering.fail(
+                format!(
+                    "missing required prop `{}` on call to `{}`",
+                    prop.name, callee.name
+                ),
+                node.tag_span,
+            );
+        }
+    }
+
+    let deps = filter_scope_deps(&refs, scope);
+    if !deps.is_empty() {
+        out.push(ViewBinding {
+            node_path: path.to_string(),
+            tag: node.tag.clone(),
+            dependencies: deps,
+        });
+    }
+
+    let site_ordinal = lowering.next_call_ordinal(callee.id);
+    let node_id = NodeId::new(lowering.nodes.len());
+    lowering.nodes.push(ViewNode::new(
+        node_id,
+        node.span,
+        ViewNodeKind::Call(CallViewNode::new(
+            callee.id,
+            site_ordinal,
+            lowered_args,
+            Vec::new(),
+            Vec::new(),
+        )),
+    ));
+
+    let mut default_nodes = Vec::new();
+    let mut named_slots = Vec::new();
+    let mut seen_providers: BTreeSet<&str> = BTreeSet::new();
+    let mut has_default_content = false;
+    let mut default_expected = 0usize;
+
+    for child in &node.children {
+        match child {
+            Node::Slot(slot) => match &slot.kind {
+                SlotNodeKind::Provider {
+                    name,
+                    name_span,
+                    children,
+                } => {
+                    let is_duplicate = !seen_providers.insert(name.as_str());
+                    let is_known = callee.named_outlets.contains(name.as_str());
+                    if is_duplicate {
+                        diagnostics.push(Diagnostic::coded(
+                            "slot.duplicate",
+                            format!(
+                                "duplicate `slot({name})` content in call to `{}`",
+                                callee.name
+                            ),
+                            slot.span,
+                        ));
+                        lowering.fail(
+                            format!("duplicate slot provider `{name}` on `{}`", callee.name),
+                            slot.span,
+                        );
+                    } else if !is_known {
+                        diagnostics.push(Diagnostic::coded(
+                            "slot.unknown",
+                            format!("component `{}` has no `slot({name})` outlet", callee.name),
+                            *name_span,
+                        ));
+                        lowering.fail(
+                            format!("unknown slot `{name}` on `{}`", callee.name),
+                            *name_span,
+                        );
+                    }
+                    let mut slot_nodes = Vec::with_capacity(children.len());
+                    for (c_idx, grand_child) in children.iter().enumerate() {
+                        if let Some(child_id) = validate_and_collect_node(
+                            cx,
+                            grand_child,
+                            &format!("{path}.slot({name})[{c_idx}]"),
+                            scope,
+                            in_for,
+                            components,
+                            local_by_id,
+                            call_edges,
+                            out,
+                            styles,
+                            node_styles,
+                            lowering,
+                            diagnostics,
+                        ) {
+                            slot_nodes.push(child_id);
+                        }
+                    }
+                    if slot_nodes.len() != children.len() {
+                        lowering.fail(format!("failed to lower slot `{name}` content"), slot.span);
+                    }
+                    if !is_duplicate && is_known {
+                        named_slots.push(SlotContent::new(name.clone(), slot.span, slot_nodes));
+                    }
+                }
+                SlotNodeKind::Outlet { .. } => {
+                    has_default_content = true;
+                    let d_idx = default_expected;
+                    default_expected += 1;
+                    if let Some(child_id) = validate_and_collect_node(
+                        cx,
+                        child,
+                        &format!("{path}.{d_idx}"),
+                        scope,
+                        in_for,
+                        components,
+                        local_by_id,
+                        call_edges,
+                        out,
+                        styles,
+                        node_styles,
+                        lowering,
+                        diagnostics,
+                    ) {
+                        default_nodes.push(child_id);
+                    }
+                }
+            },
+            Node::Element(_) | Node::If(_) | Node::For(_) => {
+                has_default_content = true;
+                let d_idx = default_expected;
+                default_expected += 1;
+                if let Some(child_id) = validate_and_collect_node(
+                    cx,
+                    child,
+                    &format!("{path}.{d_idx}"),
+                    scope,
+                    in_for,
+                    components,
+                    local_by_id,
+                    call_edges,
+                    out,
+                    styles,
+                    node_styles,
+                    lowering,
+                    diagnostics,
+                ) {
+                    default_nodes.push(child_id);
+                }
+            }
+        }
+    }
+
+    if has_default_content && !callee.has_default_outlet {
+        diagnostics.push(Diagnostic::coded(
+            "element.children",
+            format!("component `{}` has no default `slot` outlet", callee.name),
+            node.span,
+        ));
+        lowering.fail(
+            format!("unexpected default content on component `{}`", callee.name),
+            node.span,
+        );
+    }
+
+    if default_nodes.len() != default_expected {
+        lowering.fail(
+            format!("failed to lower default content of `{}`", callee.name),
+            node.span,
+        );
+    } else if let Some(slot) = lowering.nodes.get_mut(node_id.index()) {
+        slot.set_call_content(default_nodes, named_slots);
+    } else {
+        lowering.fail(
+            format!("missing view node slot for `{}` during lowering", node.tag),
+            node.span,
+        );
+    }
+
+    Some(node_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_collect_element(
+    cx: &mut Cx<'_>,
+    node: &ElementNode,
+    spec: Option<&'static ElementSpec>,
+    path: &str,
+    scope: &Scope,
+    in_for: bool,
+    components: &ComponentScope,
+    local_by_id: &BTreeMap<ComponentId, usize>,
+    call_edges: &mut Vec<(usize, Span)>,
+    out: &mut Vec<ViewBinding>,
+    styles: &StyleTable,
+    node_styles: &mut Vec<ResolvedStyle>,
+    lowering: &mut ViewLowering,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<NodeId> {
     if let Some(spec) = &spec {
         let count = node.positional_args.len();
         let (min_pos, max_pos) = spec.positional_range;
@@ -1176,7 +3141,11 @@ fn validate_and_collect_view(
         Some(BuiltinElement::Text | BuiltinElement::Button)
     );
     for (pos_idx, arg) in node.positional_args.iter().enumerate() {
-        let checked = check_expr(arg, scope, diagnostics);
+        let checked = if pos_idx == 0 && expects_label {
+            check_label(cx, arg, scope, diagnostics)
+        } else {
+            check_expr(cx, arg, Expected::Infer, scope, diagnostics)
+        };
         arg.collect_identifiers(&mut refs);
         if pos_idx == 0 && expects_label {
             if let Some(expr) = checked.expr {
@@ -1245,6 +3214,7 @@ fn validate_and_collect_view(
             "align" => {
                 if supported_on_element {
                     if let Some(val) = check_enum_arg(
+                        cx,
                         &arg.name,
                         &arg.value,
                         VALID_ALIGN_VALUES,
@@ -1264,12 +3234,13 @@ fn validate_and_collect_view(
                         lowering.fail("failed to lower `align` argument", arg.span);
                     }
                 } else if !matches!(arg.value.kind, ExprKind::Ident(_)) {
-                    check_expr(&arg.value, scope, diagnostics);
+                    check_expr(cx, &arg.value, Expected::Infer, scope, diagnostics);
                 }
             }
             "weight" => {
                 if supported_on_element {
                     if check_enum_arg(
+                        cx,
                         &arg.name,
                         &arg.value,
                         VALID_WEIGHT_VALUES,
@@ -1282,11 +3253,11 @@ fn validate_and_collect_view(
                         lowering.fail("failed to lower `weight` argument", arg.span);
                     }
                 } else if !matches!(arg.value.kind, ExprKind::Ident(_)) {
-                    check_expr(&arg.value, scope, diagnostics);
+                    check_expr(cx, &arg.value, Expected::Infer, scope, diagnostics);
                 }
             }
             "gap" | "padding" | "width" | "height" | "size" => {
-                let checked = check_expr(&arg.value, scope, diagnostics);
+                let checked = check_expr(cx, &arg.value, Expected::Infer, scope, diagnostics);
                 if let Some(ty) = checked.ty {
                     if supported_on_element && !ty.is_numeric() {
                         diagnostics.push(Diagnostic::coded(
@@ -1294,7 +3265,7 @@ fn validate_and_collect_view(
                             format!(
                                 "argument `{}` expects a number, found `{}`",
                                 arg.name,
-                                ty.label()
+                                cx.types.label(ty)
                             ),
                             arg.span,
                         ));
@@ -1348,13 +3319,17 @@ fn validate_and_collect_view(
                 }
             }
             "on_click" => {
-                let lowered_assignments = validate_action(&arg.value, scope, arg.span, diagnostics);
+                let lowered_action =
+                    validate_action(cx, &arg.value, &[], scope, arg.span, diagnostics);
                 if supported_on_element {
-                    if let Some(assignments) = lowered_assignments {
+                    if let Some((params, statements)) = lowered_action {
                         let action_id = ActionId::new(lowering.actions.len());
-                        lowering
-                            .actions
-                            .push(Action::new(action_id, assignments, arg.value.span));
+                        lowering.actions.push(Action::new(
+                            action_id,
+                            params,
+                            statements,
+                            arg.value.span,
+                        ));
                         on_click = Some(action_id);
                     } else {
                         lowering.fail("failed to lower `on_click` action", arg.span);
@@ -1373,7 +3348,7 @@ fn validate_and_collect_view(
                         arg.span,
                     );
                 }
-                check_expr(&arg.value, scope, diagnostics);
+                check_expr(cx, &arg.value, Expected::Infer, scope, diagnostics);
             }
         }
     }
@@ -1426,26 +3401,33 @@ fn validate_and_collect_view(
         let id = NodeId::new(lowering.nodes.len());
         lowering.nodes.push(ViewNode::new(
             id,
-            spec.kind,
-            path.to_string(),
             node.span,
-            node_style,
-            align,
-            gap,
-            label,
-            on_click,
-            Vec::new(),
-            node_bindings,
+            ViewNodeKind::Element(Box::new(ElementViewNode::new(
+                spec.kind,
+                path.to_string(),
+                node_style,
+                align,
+                gap,
+                label,
+                on_click,
+                Vec::new(),
+                node_bindings,
+            ))),
         ));
         id
     });
 
     let mut child_ids = Vec::with_capacity(node.children.len());
     for (idx, child) in node.children.iter().enumerate() {
-        if let Some(child_id) = validate_and_collect_view(
+        if let Some(child_id) = validate_and_collect_node(
+            cx,
             child,
             &format!("{path}.{idx}"),
             scope,
+            in_for,
+            components,
+            local_by_id,
+            call_edges,
             out,
             styles,
             node_styles,
@@ -1463,7 +3445,7 @@ fn validate_and_collect_view(
                 node.span,
             );
         } else if let Some(slot) = lowering.nodes.get_mut(id.index()) {
-            slot.set_children(child_ids);
+            slot.set_element_children(child_ids);
         } else {
             lowering.fail(
                 format!("missing view node slot for `{}` during lowering", node.tag),
@@ -1476,10 +3458,11 @@ fn validate_and_collect_view(
 }
 
 fn check_enum_arg<'a>(
+    cx: &mut Cx<'_>,
     arg_name: &str,
     expr: &'a Expr,
     allowed: &[&str],
-    scope: &BTreeMap<String, PendingField>,
+    scope: &Scope,
     arg_span: Span,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<&'a str> {
@@ -1506,25 +3489,192 @@ fn check_enum_arg<'a>(
                 ),
                 arg_span,
             ));
-            check_expr(expr, scope, diagnostics);
+            check_expr(cx, expr, Expected::Infer, scope, diagnostics);
             None
         }
     }
 }
 
+/// Check the label of a `Text` or `Button`, which displays `int`, `float`, `string` and
+/// `bool` values only.
+fn check_label(
+    cx: &mut Cx<'_>,
+    arg: &Expr,
+    scope: &Scope,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CheckedExpr {
+    let callback = match &arg.kind {
+        ExprKind::Ident(name) => scope
+            .get(name)
+            .and_then(|field| field.ty)
+            .filter(|ty| matches!(ty, ValueType::Action(_))),
+        _ => None,
+    };
+    let checked = match callback {
+        Some(ty) => CheckedExpr {
+            ty: Some(ty),
+            expr: None,
+        },
+        None => check_expr(cx, arg, Expected::Infer, scope, diagnostics),
+    };
+    match checked.ty {
+        Some(ty) if !ty.is_scalar() => type_mismatch(
+            format!(
+                "a label displays only `int`, `float`, `string` and `bool` values, found `{}`",
+                cx.types.label(ty)
+            ),
+            arg.span,
+            diagnostics,
+        ),
+        _ => checked,
+    }
+}
+
 fn validate_action(
+    cx: &mut Cx<'_>,
     expr: &Expr,
-    scope: &BTreeMap<String, PendingField>,
+    expected_params: &[ValueType],
+    scope: &Scope,
     arg_span: Span,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Option<Vec<Assignment>> {
+) -> Option<(Vec<ActionParam>, Vec<ActionStmt>)> {
     match &expr.kind {
-        ExprKind::ActionBlock(stmts) => {
-            let mut assignments = Vec::with_capacity(stmts.len());
-            let mut all_lowered = true;
-            for stmt in stmts {
-                let checked = check_expr(&stmt.value, scope, diagnostics);
-                match scope.get(&stmt.target) {
+        ExprKind::ActionBlock(block) => {
+            validate_action_block(cx, expr.span, block, expected_params, scope, diagnostics)
+        }
+        ExprKind::Ident(name) => {
+            if let Some(PendingField {
+                kind: ScopeEntryKind::Field { id, .. },
+                ty: Some(ValueType::Action(action_ty)),
+            }) = scope.get(name)
+            {
+                let actual_params = cx.types.action_params(*action_ty);
+                if actual_params == expected_params {
+                    return Some((
+                        Vec::new(),
+                        vec![ActionStmt::Invoke(Invocation::new(
+                            *id,
+                            expr.span,
+                            Vec::new(),
+                            expr.span,
+                        ))],
+                    ));
+                }
+                let expected_ty = cx.types.action_of(expected_params);
+                diagnostics.push(Diagnostic::coded(
+                    "type.mismatch",
+                    format!(
+                        "forwarded callback `{name}` has type `{}`, expected `{}`",
+                        cx.types.label(ValueType::Action(*action_ty)),
+                        cx.types.label(expected_ty)
+                    ),
+                    arg_span,
+                ));
+                return None;
+            }
+            diagnostics.push(Diagnostic::coded(
+                "action.context",
+                "`on_click` expects an action block such as `{ count = count + 1 }` or a parameterless callback prop",
+                arg_span,
+            ));
+            check_expr(cx, expr, Expected::Infer, scope, diagnostics);
+            None
+        }
+        ExprKind::Error => None,
+        _ => {
+            diagnostics.push(Diagnostic::coded(
+                "action.context",
+                "`on_click` expects an action block such as `{ count = count + 1 }` or a parameterless callback prop",
+                arg_span,
+            ));
+            check_expr(cx, expr, Expected::Infer, scope, diagnostics);
+            None
+        }
+    }
+}
+
+/// Check an inline action block against `expected_params` and lower its parameters and
+/// statements in source order.
+fn validate_action_block(
+    cx: &mut Cx<'_>,
+    block_span: Span,
+    block: &ActionBlock,
+    expected_params: &[ValueType],
+    scope: &Scope,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<(Vec<ActionParam>, Vec<ActionStmt>)> {
+    let count_matches = block.params.len() == expected_params.len();
+    if !count_matches {
+        let span = block.params_span.unwrap_or(block_span);
+        diagnostics.push(Diagnostic::coded(
+            "type.mismatch",
+            format!(
+                "action block declares {} parameter(s), expected {}",
+                block.params.len(),
+                expected_params.len()
+            ),
+            span,
+        ));
+    }
+
+    let mut all_lowered = count_matches;
+    let mut lowered_params = Vec::with_capacity(block.params.len());
+    let owned_scope;
+    let body_scope: &Scope = if block.params.is_empty() {
+        scope
+    } else {
+        let mut local = scope.clone();
+        for (idx, param) in block.params.iter().enumerate() {
+            if local.contains_key(&param.name) {
+                diagnostics.push(Diagnostic::coded(
+                    "name.duplicate",
+                    format!("parameter `{}` repeats an existing name", param.name),
+                    param.span,
+                ));
+                all_lowered = false;
+                continue;
+            }
+            let param_id = ParamId::new(idx);
+            let ty = count_matches.then(|| expected_params[idx]);
+            if let Some(ty) = ty {
+                lowered_params.push(ActionParam::new(
+                    param_id,
+                    param.name.clone(),
+                    ty,
+                    param.span,
+                ));
+            }
+            local.insert(
+                param.name.clone(),
+                PendingField {
+                    kind: ScopeEntryKind::Param { id: param_id },
+                    ty,
+                },
+            );
+        }
+        owned_scope = local;
+        &owned_scope
+    };
+
+    let mut statements = Vec::with_capacity(block.stmts.len());
+    for stmt in &block.stmts {
+        match stmt {
+            AstActionStmt::Assign(stmt) => {
+                // The value of an assignment to a state field is checked against that field's type.
+                let entry = body_scope.get(&stmt.target);
+                let expected = match entry {
+                    Some(PendingField {
+                        kind:
+                            ScopeEntryKind::Field {
+                                kind: FieldKind::State,
+                                ..
+                            },
+                        ty,
+                    }) => Expected::resolved(*ty),
+                    _ => Expected::Poisoned,
+                };
+                let checked = check_expr(cx, &stmt.value, expected, body_scope, diagnostics);
+                match entry {
                     None => {
                         diagnostics.push(Diagnostic::coded(
                             "name.undefined",
@@ -1533,70 +3683,259 @@ fn validate_action(
                         ));
                         all_lowered = false;
                     }
-                    Some(field) if field.kind != FieldKind::State => {
+                    Some(PendingField {
+                        kind: ScopeEntryKind::Param { .. },
+                        ..
+                    }) => {
                         diagnostics.push(Diagnostic::coded(
                             "action.immutable",
                             format!(
-                                "cannot mutate {:?} field `{}`; only `state` fields can be assigned",
-                                field.kind, stmt.target
+                                "cannot assign to callback parameter `{}`; parameters are read-only",
+                                stmt.target
                             ),
                             stmt.target_span,
                         ));
                         all_lowered = false;
                     }
-                    Some(field) => {
-                        if let Some(target_ty) = field.ty {
-                            match coerce_checked(target_ty, checked) {
-                                Ok(Some(value)) => {
-                                    assignments.push(Assignment::new(
-                                        field.id,
-                                        stmt.target_span,
-                                        value,
-                                        stmt.span,
-                                    ));
-                                }
-                                Ok(None) => {
-                                    all_lowered = false;
-                                }
-                                Err(rhs_ty) => {
-                                    diagnostics.push(Diagnostic::coded(
-                                        "type.mismatch",
-                                        format!(
-                                            "cannot assign `{}` value to `state {}: {}`",
-                                            rhs_ty.label(),
-                                            stmt.target,
-                                            target_ty.label()
-                                        ),
-                                        stmt.span,
-                                    ));
-                                    all_lowered = false;
-                                }
-                            }
-                        } else {
+                    Some(PendingField {
+                        kind: ScopeEntryKind::LoopVar { .. },
+                        ..
+                    }) => {
+                        diagnostics.push(Diagnostic::coded(
+                            "action.immutable",
+                            format!(
+                                "cannot assign to loop variable `{}`; loop variables are read-only",
+                                stmt.target
+                            ),
+                            stmt.target_span,
+                        ));
+                        all_lowered = false;
+                    }
+                    Some(PendingField {
+                        kind: ScopeEntryKind::Field { kind, .. },
+                        ..
+                    }) if *kind != FieldKind::State => {
+                        diagnostics.push(Diagnostic::coded(
+                            "action.immutable",
+                            format!(
+                                "cannot mutate {:?} field `{}`; only `state` fields can be assigned",
+                                kind, stmt.target
+                            ),
+                            stmt.target_span,
+                        ));
+                        all_lowered = false;
+                    }
+                    Some(PendingField {
+                        kind: ScopeEntryKind::Field { id, .. },
+                        ty: Some(target_ty),
+                    }) => match coerce_checked(*target_ty, checked) {
+                        Ok(Some(value)) => {
+                            statements.push(ActionStmt::Assign(Assignment::new(
+                                *id,
+                                stmt.target_span,
+                                value,
+                                stmt.span,
+                            )));
+                        }
+                        Ok(None) => {
                             all_lowered = false;
                         }
+                        Err(rhs_ty) => {
+                            diagnostics.push(Diagnostic::coded(
+                                "type.mismatch",
+                                format!(
+                                    "cannot assign `{}` value to `state {}: {}`",
+                                    cx.types.label(rhs_ty),
+                                    stmt.target,
+                                    cx.types.label(*target_ty)
+                                ),
+                                stmt.span,
+                            ));
+                            all_lowered = false;
+                        }
+                    },
+                    Some(PendingField { ty: None, .. }) => {
+                        all_lowered = false;
                     }
                 }
             }
-            all_lowered.then_some(assignments)
-        }
-        ExprKind::Error => None,
-        _ => {
-            diagnostics.push(Diagnostic::coded(
-                "action.context",
-                "`on_click` expects an action block such as `{ count = count + 1 }`",
-                arg_span,
-            ));
-            check_expr(expr, scope, diagnostics);
-            None
+            AstActionStmt::Call(call) => {
+                if let Some(inv) = check_call_stmt(cx, call, body_scope, diagnostics) {
+                    statements.push(ActionStmt::Invoke(inv));
+                } else {
+                    all_lowered = false;
+                }
+            }
         }
     }
+    all_lowered.then_some((lowered_params, statements))
 }
 
-fn filter_scope_deps(refs: &[String], scope: &BTreeMap<String, PendingField>) -> Vec<String> {
+/// Check a `name(args)` call statement inside an action block and lower it to an [`Invocation`].
+fn check_call_stmt(
+    cx: &mut Cx<'_>,
+    call: &CallStmt,
+    scope: &Scope,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Invocation> {
+    let (field_id, params) = match scope.get(&call.callee) {
+        Some(PendingField {
+            kind: ScopeEntryKind::Field { id, .. },
+            ty: Some(ValueType::Action(action_ty)),
+        }) => (*id, cx.types.action_params(*action_ty).to_vec()),
+        Some(PendingField {
+            kind: ScopeEntryKind::Param { .. },
+            ..
+        }) => {
+            diagnostics.push(Diagnostic::coded(
+                "call.unknown",
+                format!("parameter `{}` is not a callback", call.callee),
+                call.callee_span,
+            ));
+            for arg in &call.args {
+                check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+            }
+            return None;
+        }
+        Some(PendingField {
+            kind: ScopeEntryKind::LoopVar { .. },
+            ..
+        }) => {
+            diagnostics.push(Diagnostic::coded(
+                "call.unknown",
+                format!("loop variable `{}` is not a callback", call.callee),
+                call.callee_span,
+            ));
+            for arg in &call.args {
+                check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+            }
+            return None;
+        }
+        Some(PendingField {
+            kind: ScopeEntryKind::Field { .. },
+            ty: Some(ty),
+        }) => {
+            diagnostics.push(Diagnostic::coded(
+                "call.unknown",
+                format!(
+                    "field `{}` has type `{}` and is not a callback",
+                    call.callee,
+                    cx.types.label(*ty)
+                ),
+                call.callee_span,
+            ));
+            for arg in &call.args {
+                check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+            }
+            return None;
+        }
+        Some(PendingField {
+            kind: ScopeEntryKind::Field { .. },
+            ty: None,
+        }) => {
+            for arg in &call.args {
+                check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+            }
+            return None;
+        }
+        None if cx.records.contains_key(call.callee.as_str()) => {
+            diagnostics.push(Diagnostic::coded(
+                "call.unknown",
+                format!(
+                    "record `{}` is not a callback and cannot be invoked as a statement",
+                    call.callee
+                ),
+                call.callee_span,
+            ));
+            for arg in &call.args {
+                check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+            }
+            return None;
+        }
+        None => {
+            diagnostics.push(Diagnostic::coded(
+                "name.undefined",
+                format!("undefined callback `{}`", call.callee),
+                call.callee_span,
+            ));
+            for arg in &call.args {
+                check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+            }
+            return None;
+        }
+    };
+
+    let mut lowered = Some(Vec::with_capacity(params.len()));
+    if call.args.len() != params.len() {
+        diagnostics.push(Diagnostic::coded(
+            "call.arity",
+            format!(
+                "callback `{}` takes {} argument(s), found {}",
+                call.callee,
+                params.len(),
+                call.args.len()
+            ),
+            call.callee_span,
+        ));
+        for arg in &call.args {
+            if arg.name.is_some() {
+                diagnostics.push(Diagnostic::coded(
+                    "element.arity",
+                    format!("callback `{}` takes positional arguments only", call.callee),
+                    arg.span,
+                ));
+            }
+            check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+        }
+        return None;
+    }
+
+    for (arg, &param) in call.args.iter().zip(&params) {
+        if arg.name.is_some() {
+            diagnostics.push(Diagnostic::coded(
+                "element.arity",
+                format!("callback `{}` takes positional arguments only", call.callee),
+                arg.span,
+            ));
+            lowered = None;
+        }
+        let checked = check_expr(cx, &arg.value, Expected::Type(param), scope, diagnostics);
+        match coerce_checked(param, checked) {
+            Ok(Some(value)) => {
+                if let Some(list) = &mut lowered {
+                    list.push(value);
+                }
+            }
+            Ok(None) => lowered = None,
+            Err(found) => {
+                diagnostics.push(Diagnostic::coded(
+                    "type.mismatch",
+                    format!(
+                        "argument of `{}` expects `{}`, found `{}`",
+                        call.callee,
+                        cx.types.label(param),
+                        cx.types.label(found)
+                    ),
+                    arg.span,
+                ));
+                lowered = None;
+            }
+        }
+    }
+
+    lowered.map(|args| Invocation::new(field_id, call.callee_span, args, call.span))
+}
+
+fn filter_scope_deps(refs: &[String], scope: &Scope) -> Vec<String> {
     let mut unique = BTreeSet::new();
     for name in refs {
-        if scope.contains_key(name) {
+        if matches!(
+            scope.get(name),
+            Some(PendingField {
+                kind: ScopeEntryKind::Field { .. },
+                ..
+            })
+        ) {
             unique.insert(name.clone());
         }
     }
@@ -1835,7 +4174,13 @@ mod tests {
             weft_syntax::ViewBlockState::Malformed
         );
         assert_eq!(nested_err_view.document.components[0].view.len(), 1);
-        assert_eq!(nested_err_view.document.components[0].view[0].tag, "Column");
+        assert_eq!(
+            nested_err_view.document.components[0].view[0]
+                .as_element()
+                .expect("element")
+                .tag,
+            "Column"
+        );
         assert!(nested_err_view
             .diagnostics
             .iter()

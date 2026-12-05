@@ -1,4 +1,4 @@
-use weft_syntax::{BinOp, Expr, ExprKind, Span};
+use weft_syntax::{BinOp, Expr, ExprKind, Span, UnaryOp};
 
 /// The same arithmetic is used to fold constant M1 style arguments and to execute bindings.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,6 +46,15 @@ impl Number {
         }
     }
 
+    /// Prefix `-`. Integer negation saturates like the other integer operators and float
+    /// negation flips the sign, so it can neither fail nor produce a non-finite value.
+    pub fn negate(self) -> Self {
+        match self {
+            Self::Int(n) => Self::Int(n.saturating_neg()),
+            Self::Float(n) => Self::Float(-n),
+        }
+    }
+
     pub(crate) fn constant(expr: &Expr) -> Result<Option<Self>, (&'static str, Span)> {
         match Self::constant_eval(expr)? {
             ConstEval::Const(n) => Ok(Some(n)),
@@ -64,9 +73,7 @@ impl Number {
                 if matches!(left, ConstEval::HasError) || matches!(right, ConstEval::HasError) {
                     return Ok(ConstEval::HasError);
                 }
-                if matches!(op, BinOp::Div)
-                    && matches!(rhs.kind, ExprKind::Int(0) | ExprKind::Float(0.0))
-                {
+                if matches!(op, BinOp::Div) && is_literal_zero(rhs) {
                     // check_expr already diagnoses a literal zero divisor.
                     return Ok(ConstEval::Dynamic);
                 }
@@ -83,9 +90,31 @@ impl Number {
                     _ => Ok(ConstEval::Dynamic),
                 }
             }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => Ok(match Self::constant_eval(operand)? {
+                ConstEval::Const(n) => ConstEval::Const(n.negate()),
+                other => other,
+            }),
             _ => Ok(ConstEval::Dynamic),
         }
     }
+}
+
+/// A literal `0` or `0.0` divisor, optionally under prefix `-`, such as `0`, `-0` or `-(0.0)`.
+/// Shared by `check_expr` and the constant folding above so that such a divisor is diagnosed
+/// exactly once, by `check_expr`.
+pub(crate) fn is_literal_zero(expr: &Expr) -> bool {
+    let mut current = expr;
+    while let ExprKind::Unary {
+        op: UnaryOp::Neg,
+        operand,
+    } = &current.kind
+    {
+        current = operand;
+    }
+    matches!(current.kind, ExprKind::Int(0) | ExprKind::Float(0.0))
 }
 
 #[cfg(test)]
@@ -95,7 +124,18 @@ mod tests {
     #[test]
     fn known_zero_divisors_in_legacy_arguments_are_diagnosed_once() {
         for numerator in ["4", "n"] {
-            for divisor in ["0", "0.0", "(3 - 3)", "(3.0 - 3)"] {
+            for divisor in [
+                "0",
+                "0.0",
+                "(3 - 3)",
+                "(3.0 - 3)",
+                "-0",
+                "-0.0",
+                "-(0.0)",
+                "- -0",
+                "-(3 - 3)",
+                "-(3.0 - 3)",
+            ] {
                 for modifier in ["", ".width(8)"] {
                     let expr_text = format!("{numerator} / {divisor}");
                     let argument = format!("width: {expr_text}");
@@ -113,6 +153,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prefix_minus_folds_dimension_arguments() {
+        for (argument, valid) in [
+            ("width: -4", false),
+            ("height: -0.5", false),
+            ("padding: -(2 - 4 - 1)", true),
+            ("gap: -(2 - 4)", true),
+            ("gap: -(-4)", true),
+            ("size: - -12", true),
+            ("width: -(2 - 4) - 5", false),
+            ("gap: -n", true),
+        ] {
+            let element = if argument.starts_with("size") {
+                format!("Text(\"x\", {argument})")
+            } else {
+                format!("Column({argument}) {{ Row }}")
+            };
+            let source = format!("component C {{ state n = 2 view {{ {element} }} }}");
+            let out = analyze_source(&source);
+            if valid {
+                assert!(
+                    out.diagnostics.is_empty(),
+                    "{argument}: {:?}",
+                    out.diagnostics
+                );
+            } else {
+                assert_eq!(
+                    out.diagnostics.len(),
+                    1,
+                    "{argument}: {:?}",
+                    out.diagnostics
+                );
+                assert_eq!(out.diagnostics[0].code, "style.value", "{argument}");
+                let span = out.diagnostics[0].span;
+                assert_eq!(&source[span.start..span.end], argument, "{argument}");
+            }
+        }
+    }
+
+    #[test]
+    fn negation_saturates_integers_and_flips_float_sign() {
+        use crate::Number;
+        assert_eq!(Number::Int(5).negate(), Number::Int(-5));
+        assert_eq!(Number::Int(i64::MIN).negate(), Number::Int(i64::MAX));
+        assert_eq!(Number::Int(i64::MAX).negate(), Number::Int(i64::MIN + 1));
+        assert_eq!(Number::Float(2.5).negate(), Number::Float(-2.5));
+        let Number::Float(zero) = Number::Float(0.0).negate() else {
+            panic!("float stays float");
+        };
+        assert!(zero == 0.0 && zero.is_sign_negative());
     }
 
     #[test]

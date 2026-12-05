@@ -9,7 +9,7 @@ const CHINESE_DOC: &str = include_str!("../../../docs/language.zh-CN.md");
 
 /// The examples the reference must contain, as (expected result, source). Pinning them makes the
 /// test fail when a required example is replaced, even by another valid example.
-const REQUIRED_EXAMPLES: [(&str, &str); 25] = [
+const REQUIRED_EXAMPLES: [(&str, &str); 35] = [
     (
         "ok",
         r#"component Counter {
@@ -101,6 +101,39 @@ component Literals {
     state first: string = "a"
     derived both: string = first + "b"
     view { Text(both) }
+}
+"#,
+    ),
+    (
+        "ok",
+        r#"component Operators {
+    state count: int = 3
+    state ratio: float = 1.5
+    state name: string = "weft"
+    state enabled: bool = true
+    derived delta: int = -count + 10
+    derived ready: bool = enabled && count >= 3 || name == "debug"
+    derived inverted: bool = !enabled
+    derived mixed: bool = count < ratio * 4
+    view { Text("{delta} {ready} {inverted} {mixed}") }
+}
+"#,
+    ),
+    (
+        "type.mismatch",
+        r#"component Unordered {
+    state name: string = "weft"
+    derived bad: bool = name < "z"
+    view { Text("{bad}") }
+}
+"#,
+    ),
+    (
+        "syntax.expected",
+        r#"component Chained {
+    state n: int = 5
+    derived inRange: bool = 0 < n < 10
+    view { Text("{inRange}") }
 }
 "#,
     ),
@@ -271,6 +304,95 @@ component Range {
         Text("First")
         Text("Second")
     }
+}
+"#,
+    ),
+    (
+        "ok",
+        r#"record Todo {
+    id: int,
+    title: string = "untitled",
+    done: bool = false,
+}
+
+component Detail {
+    state todo = Todo(id: 1, title: "Milk")
+    derived title = todo.title
+    derived done = todo.done
+    view {
+        Column(gap: 8) {
+            Text("{title}: {done}")
+            Button("Done", on_click: { todo = todo.with(done: true) })
+        }
+    }
+}
+"#,
+    ),
+    (
+        "ok",
+        r#"record Todo { id: int, title: string = "untitled" }
+
+component Todos {
+    state todos: list<Todo> = []
+    state ratios: list<float> = [7 / 2, 1.5]
+    derived count = todos.len()
+    derived empty = todos == []
+    view {
+        Column(gap: 8) {
+            Text("Todos: {count}, empty: {empty}")
+            Button("Add", on_click: { todos = todos.append(Todo(id: count)) })
+            Button("Rename first", on_click: {
+                todos = todos.set_at(0, Todo(id: 0, title: "First"))
+            })
+            Button("Remove first", on_click: { todos = todos.remove_at(0) })
+        }
+    }
+}
+"#,
+    ),
+    (
+        "record.field record.field",
+        r#"record Todo { id: int, title: string = "untitled" }
+
+component Missing {
+    state todo = Todo(title: "Milk")
+    derived color = todo.color
+    view { Text("x") }
+}
+"#,
+    ),
+    (
+        "type.recursive",
+        r#"record Tree { value: int, children: list<Tree> }
+
+component Forest {
+    view { Text("x") }
+}
+"#,
+    ),
+    (
+        "type.inference",
+        r#"component Empty {
+    state items = []
+    view { Text("x") }
+}
+"#,
+    ),
+    (
+        "type.mismatch type.mismatch",
+        r#"component Invariant {
+    state whole: list<int> = [1, 2]
+    state ratios: list<float> = whole
+    derived same = [1] == [1.0]
+    view { Text("{same}") }
+}
+"#,
+    ),
+    (
+        "type.mismatch",
+        r#"component Shown {
+    state items: list<int> = [1, 2]
+    view { Text("Items: {items}") }
 }
 "#,
     ),
