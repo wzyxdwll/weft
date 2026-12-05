@@ -64,7 +64,7 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 
 六项均已实现，并在 Windows x64 上通过本地验证矩阵。引擎抽离后，原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。合并结果 `451a41a` 已通过上述四项 CI。[M2.5 CI](https://github.com/wzyxdwll/weft/actions/runs/47053541219)
 
-### M3a — 组件组合、控制流与宿主契约
+### M3a — 组件组合、控制流与宿主契约 ✅
 - [x] **宿主 API 与类型系统 RFC**：[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) 定义宿主契约与类型系统扩展；M3a 实现了 `props`、回调、`list`、`record` 与根组件 prop 默认值，`option<T>` 值与宿主事件规划于 M3b
 - [x] **实例身份**：跨组件树、控制流、更新与热重载的稳定实例身份（[RFC 0007](docs/rfcs/0007-components-and-control-flow.md)）
 - [x] **响应式运行时 RFC**：响应式所有权作用域、带世代校验的槽位回收与按需相等性截断（[RFC 0005](docs/rfcs/0005-reactive-scopes.md)）
@@ -72,7 +72,7 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 - [x] **Context 与生命周期**：跨层级 `context` 注入（`provide`/`inject`）与 `on_mount` / `on_unmount` 生命周期钩子（[RFC 0007](docs/rfcs/0007-components-and-control-flow.md)）
 - [x] **控制流与表达式**：`if / else`、带 `key` 的 `for item in list`（[RFC 0007](docs/rfcs/0007-components-and-control-flow.md)），以及比较、逻辑与一元运算符（[RFC 0004](docs/rfcs/0004-expression-operators.md)）
 
-六项均已实现，并在 Windows x64 上通过本地验证矩阵。计数器与清单示例的原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。M3a 的 CI 尚待运行；合并结果通过 CI 后，本里程碑再标记为完成。
+六项均已实现，并在 Windows x64 上通过本地验证矩阵。计数器与清单示例的原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。合并结果 `38da3b0` 已通过上述四项 CI。[M3a CI](https://github.com/wzyxdwll/weft/actions/runs/47485052361)
 
 ### M3b — 交互、输入、滚动与主题
 - [ ] **可选值与宿主事件**：`option<T>`（`none`、`some(x)` 与模式绑定 `if`）以及已绑定根组件 `action` prop 的宿主事件投递（[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md)）

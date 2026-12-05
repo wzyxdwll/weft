@@ -64,7 +64,7 @@ Non-goals: no `.wf` grammar or semantic changes, no visual changes, no scheduler
 
 All six items are implemented and pass the local validation matrix on Windows x64. After the engine extraction, the native `run` and `dev` smoke tests passed on Windows x64 with AMD Radeon graphics on Vulkan. The same four CI jobs passed on the merged result at `451a41a`. [M2.5 CI](https://github.com/wzyxdwll/weft/actions/runs/47053541219)
 
-### M3a — Composition, Control Flow & Host Contract
+### M3a — Composition, Control Flow & Host Contract ✅
 - [x] **Host API & Type-System RFC**: [RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) specifies the host contract and type-system extensions; M3a implements `props`, callbacks, `list`, `record`, and root-prop defaults, while `option<T>` values and host events are planned for M3b
 - [x] **Instance Identity**: Stable per-instance identity across component trees, control flow, updates, and hot reloads ([RFC 0007](docs/rfcs/0007-components-and-control-flow.md))
 - [x] **Reactive Runtime RFC**: Reactive ownership scopes, generational slot reclamation, and opt-in equality cutoff ([RFC 0005](docs/rfcs/0005-reactive-scopes.md))
@@ -72,7 +72,7 @@ All six items are implemented and pass the local validation matrix on Windows x6
 - [x] **Context & Lifecycle**: Cross-tree `context` injection (`provide`/`inject`) and `on_mount` / `on_unmount` lifecycle hooks ([RFC 0007](docs/rfcs/0007-components-and-control-flow.md))
 - [x] **Control Flow & Expressions**: `if / else`, keyed `for item in list` ([RFC 0007](docs/rfcs/0007-components-and-control-flow.md)), and comparison, logical, and unary operators ([RFC 0004](docs/rfcs/0004-expression-operators.md))
 
-All six items are implemented and pass the local validation matrix on Windows x64. The native `run` and `dev` smoke tests of the counter and the checklist passed on Windows x64 with AMD Radeon graphics on Vulkan. CI for M3a is pending; the milestone is marked complete when CI passes on the merged result.
+All six items are implemented and pass the local validation matrix on Windows x64. The native `run` and `dev` smoke tests of the counter and the checklist passed on Windows x64 with AMD Radeon graphics on Vulkan. The same four CI jobs passed on the merged result at `38da3b0`. [M3a CI](https://github.com/wzyxdwll/weft/actions/runs/47485052361)
 
 ### M3b — Interaction, Input, Scroll & Themes
 - [ ] **Option Values & Host Events**: `option<T>` (`none`, `some(x)`, pattern-binding `if`) and host event delivery for bound root `action` props ([RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md))
