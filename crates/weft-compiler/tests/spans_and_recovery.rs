@@ -182,19 +182,19 @@ fn unexpected_char_in_derived_absorbs_without_derivative_errors_and_preserves_la
     let single_src = concat!(
         "component OnlyComparison {\n",
         "    state n: int = 5\n",
-        "    derived big: bool = n > 3\n",
+        "    derived big: bool = n @ 3\n",
         "    view { Text(\"{big}\") }\n",
         "}\n",
     );
     let single = analyze_source(single_src);
     assert_eq!(single.diagnostics.len(), 1);
     assert_eq!(single.diagnostics[0].code, "syntax.character");
-    assert_eq!(slice(single_src, single.diagnostics[0].span), ">");
+    assert_eq!(slice(single_src, single.diagnostics[0].span), "@");
 
     let combined_src = concat!(
         "component ComparisonAndLater {\n",
         "    state n: int = 5\n",
-        "    derived big: bool = n > 3\n",
+        "    derived big: bool = n @ 3\n",
         "    derived later_undef: int = unknown_later\n",
         "    state later_type: int = \"wrong\"\n",
         "    view { Text(\"{big}\") }\n",
@@ -206,7 +206,7 @@ fn unexpected_char_in_derived_absorbs_without_derivative_errors_and_preserves_la
         codes,
         vec!["syntax.character", "type.mismatch", "name.undefined"]
     );
-    assert_eq!(slice(combined_src, combined.diagnostics[0].span), ">");
+    assert_eq!(slice(combined_src, combined.diagnostics[0].span), "@");
     assert_eq!(
         slice(combined_src, combined.diagnostics[1].span),
         "state later_type: int = \"wrong\""
@@ -228,7 +228,7 @@ fn unexpected_char_in_derived_absorbs_without_derivative_errors_and_preserves_la
         "pub style card { bg: #123 }\n",
         "component Helper {\n",
         "    state n: int = 5\n",
-        "    derived big: bool = n > 3\n",
+        "    derived big: bool = n @ 3\n",
         "    view { Text(\"{big}\") }\n",
         "}\n",
     );
@@ -246,7 +246,7 @@ fn unexpected_char_in_derived_absorbs_without_derivative_errors_and_preserves_la
         graph.diagnostics[0].file.as_deref(),
         Some(Path::new("styles.wf"))
     );
-    assert_eq!(slice(styles_src, graph.diagnostics[0].span), ">");
+    assert_eq!(slice(styles_src, graph.diagnostics[0].span), "@");
     assert_eq!(graph.diagnostics[1].code, "name.undefined");
     assert_eq!(
         graph.diagnostics[1].file.as_deref(),
@@ -410,34 +410,41 @@ fn unexpected_characters_stay_invisible_outside_expressions_and_recover_inside_e
             src: "component A { state n = 1 derived d: bool = n >> 3 view { Text(\"x\") } }",
             parse_only: false,
             expected_parse_codes: None,
-            expected_analysis_codes: Some(&["syntax.character", "syntax.character"]),
+            // RFC 0004: `>>` lexes as two `>` operators. The second one has no left operand, so
+            // this recovers exactly like `n + + 3` (see the `+` comparison test below).
+            expected_analysis_codes: Some(&[
+                "field.initializer",
+                "syntax.expected",
+                "syntax.expected",
+                "syntax.expected",
+            ]),
             expected_slices: &[],
         },
         Case {
             id: 18,
+            // RFC 0004: `>=` is now a valid comparison.
             src: "component A { state n = 1 derived d: bool = n >= 3 view { Text(\"x\") } }",
             parse_only: false,
             expected_parse_codes: None,
-            expected_analysis_codes: Some(&["syntax.character"]),
-            expected_slices: &[("syntax.character", ">")],
+            expected_analysis_codes: Some(&[]),
+            expected_slices: &[],
         },
         Case {
             id: 19,
+            // RFC 0004: `1 > 2` is valid, so only the unrelated type error remains.
             src: "component A { derived d = 1 > 2 derived e: int = \"s\" view { Text(\"x\") } }",
             parse_only: false,
             expected_parse_codes: None,
-            expected_analysis_codes: Some(&["syntax.character", "type.mismatch"]),
-            expected_slices: &[
-                ("syntax.character", ">"),
-                ("type.mismatch", "derived e: int = \"s\""),
-            ],
+            expected_analysis_codes: Some(&["type.mismatch"]),
+            expected_slices: &[("type.mismatch", "derived e: int = \"s\"")],
         },
         Case {
             id: 20,
+            // RFC 0004: `&&` over two bools is now valid.
             src: "component A { state b = true derived d = b && b view { Text(\"x\") } }",
             parse_only: false,
             expected_parse_codes: None,
-            expected_analysis_codes: Some(&["syntax.character", "syntax.character"]),
+            expected_analysis_codes: Some(&[]),
             expected_slices: &[],
         },
         Case {
@@ -453,16 +460,19 @@ fn unexpected_characters_stay_invisible_outside_expressions_and_recover_inside_e
             src: "component A { state n = 1 derived d = (n > 1) + 2 view { Text(\"x\") } }",
             parse_only: false,
             expected_parse_codes: None,
-            expected_analysis_codes: Some(&["syntax.character"]),
-            expected_slices: &[("syntax.character", ">")],
+            // RFC 0004: `(n > 1)` is a bool, and `bool + int` is an ordinary type error.
+            expected_analysis_codes: Some(&["type.mismatch"]),
+            expected_slices: &[("type.mismatch", "(n > 1) + 2")],
         },
         Case {
             id: 23,
+            // RFC 0004: `n >` is a comparison missing its right operand, which recovers exactly
+            // like `n +` (see the `+` comparison test below).
             src: "component A { state n = 1 derived d: bool = n > state m = zz view { Text(\"x\") } }",
             parse_only: false,
             expected_parse_codes: None,
-            expected_analysis_codes: Some(&["name.undefined", "syntax.character"]),
-            expected_slices: &[("name.undefined", "zz"), ("syntax.character", ">")],
+            expected_analysis_codes: Some(&["field.initializer", "name.undefined", "syntax.expected"]),
+            expected_slices: &[("name.undefined", "zz"), ("syntax.expected", "state")],
         },
         Case {
             id: 24,
@@ -471,6 +481,39 @@ fn unexpected_characters_stay_invisible_outside_expressions_and_recover_inside_e
             expected_parse_codes: None,
             expected_analysis_codes: Some(&["name.undefined", "syntax.character"]),
             expected_slices: &[("name.undefined", "zz"), ("syntax.character", "~")],
+        },
+        // Group C: new operator tokens in expression recovery (RFC 0004).
+        Case {
+            id: 25,
+            src: "component A { view { Text(\"x\" @ -1) } }",
+            parse_only: false,
+            expected_parse_codes: Some(&["syntax.character"]),
+            expected_analysis_codes: Some(&["syntax.character"]),
+            expected_slices: &[("syntax.character", "@")],
+        },
+        Case {
+            id: 26,
+            src: "component A { state n = 1 derived d: bool = n < 3 < 5 view { Text(\"x\") } }",
+            parse_only: false,
+            expected_parse_codes: Some(&["syntax.expected"]),
+            expected_analysis_codes: Some(&["syntax.expected"]),
+            expected_slices: &[("syntax.expected", "<")],
+        },
+        Case {
+            id: 27,
+            src: "component A { state n = 1 derived d = n == 1 == true view { Text(\"{d}\") } }",
+            parse_only: false,
+            expected_parse_codes: Some(&["syntax.expected"]),
+            expected_analysis_codes: Some(&["syntax.expected"]),
+            expected_slices: &[("syntax.expected", "==")],
+        },
+        Case {
+            id: 28,
+            src: "component A { view { Text(\"x\" & 1) } }",
+            parse_only: false,
+            expected_parse_codes: Some(&["syntax.character"]),
+            expected_analysis_codes: Some(&["syntax.character"]),
+            expected_slices: &[("syntax.character", "&")],
         },
     ];
 
@@ -549,8 +592,100 @@ fn unexpected_characters_stay_invisible_outside_expressions_and_recover_inside_e
     assert_eq!(
         slice(
             "component A { view { Column(gap: 12 @) { Text(\"x\") } } }",
-            trailing_arg.document.components[0].view[0].named_args[0].span
+            trailing_arg.document.components[0].view[0]
+                .as_element()
+                .expect("element")
+                .named_args[0]
+                .span
         ),
         "gap: 12"
     );
+}
+
+/// Case 29 changed on purpose (RFC 0006): a lone `|` is a token now, not an invalid
+/// character, so it is reported like any other token that cannot continue an expression.
+#[test]
+fn lone_pipe_is_a_token_and_recovers_like_other_stray_tokens() {
+    fn found(src: &str, diagnostics: &[Diagnostic]) -> Vec<(&'static str, String)> {
+        diagnostics
+            .iter()
+            .map(|d| (d.code, slice(src, d.span).to_string()))
+            .collect()
+    }
+
+    let pipe = "component A { state n = 1 derived d = n | 1 view { Text(\"x\") } }";
+    let expected = vec![
+        ("syntax.expected", "|".to_string()),
+        ("syntax.expected", "1".to_string()),
+    ];
+    assert_eq!(found(pipe, &weft_syntax::parse(pipe).diagnostics), expected);
+    assert_eq!(found(pipe, &analyze_source(pipe).diagnostics), expected);
+
+    let paren = pipe.replace('|', ")");
+    let codes = |src: &str| -> Vec<&'static str> {
+        analyze_source(src)
+            .diagnostics
+            .iter()
+            .map(|d| d.code)
+            .collect()
+    };
+    assert_eq!(codes(pipe), codes(&paren));
+}
+
+/// Cases 17 and 23 changed on purpose: a missing right operand after a new operator must
+/// recover exactly as it does after `+`.
+///
+/// RFC 0006 changed `n || || 3` on purpose: `||` now starts an empty-parameter action block
+/// (`|| { ... }`), so the second `||` parses as a parameter list missing `{` rather than a
+/// stray binary operator.
+#[test]
+fn new_operators_with_a_missing_operand_recover_like_plus() {
+    fn codes(src: &str) -> Vec<&'static str> {
+        let analyzed = analyze_source(src);
+        let mut codes: Vec<&'static str> = analyzed.diagnostics.iter().map(|d| d.code).collect();
+        codes.sort_unstable();
+        codes
+    }
+
+    for operator in [">", ">=", "<", "<=", "==", "!=", "&&", "||"] {
+        for template in [
+            "component A { state n = 1 derived d: bool = n OP OP 3 view { Text(\"x\") } }",
+            "component A { state n = 1 derived d: bool = n OP state m = zz view { Text(\"x\") } }",
+            "component A { state n = 1 derived d: bool = n OP view { Text(\"x\") } }",
+        ] {
+            let plus = template.replace("OP", "+");
+            let new = template.replace("OP", operator);
+            if operator == "||" && template.contains("OP OP") {
+                assert_eq!(
+                    codes(&new),
+                    vec!["syntax.expected", "syntax.expected"],
+                    "`{operator}` in {template}"
+                );
+            } else {
+                assert_eq!(codes(&plus), codes(&new), "`{operator}` in {template}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prefix_chain_over_the_limit_reports_only_syntax_depth() {
+    for operator in ["-", "!"] {
+        let chain = operator.repeat(100);
+        let src =
+            format!("component A {{ state n = {chain}1 derived d = n view {{ Text(\"x\") }} }}");
+        let analyzed = analyze_source(&src);
+        let codes: Vec<&str> = analyzed.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["syntax.depth"], "{operator}");
+    }
+}
+
+#[test]
+fn chained_comparison_does_not_cascade_into_type_diagnostics() {
+    // `n < 3 < 5` would be `bool < int`, a `type.mismatch`, if the chain were typed.
+    let src =
+        "component A { state n = 1 derived d = n < 3 < 5 derived e: int = d view { Text(\"x\") } }";
+    let analyzed = analyze_source(src);
+    let codes: Vec<&str> = analyzed.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(codes, vec!["syntax.expected"]);
 }

@@ -1,4 +1,4 @@
-use weft_syntax::{parse, ExprKind, Lexer, Span, StringSegment, TokenKind};
+use weft_syntax::{parse, ActionStmt, ExprKind, Lexer, Span, StringSegment, TokenKind};
 
 fn slice(src: &str, span: Span) -> &str {
     &src[span.start..span.end]
@@ -44,17 +44,22 @@ fn expr_spans_cover_literals_nested_binary_parens_and_assign_targets() {
     assert_eq!(slice(src, ll.span), "a");
     assert_eq!(slice(src, lr.span), "10");
 
-    let btn = &comp.view[0];
+    let btn = comp.view[0].as_element().expect("element");
     assert_eq!(slice(src, btn.positional_args[0].span), "\"go\"");
     let action = &btn.named_args[0].value;
     assert_eq!(slice(src, action.span), "{ a = (a + 1) }");
-    let ExprKind::ActionBlock(stmts) = &action.kind else {
+    let ExprKind::ActionBlock(block) = &action.kind else {
         panic!("expected action block");
     };
-    assert_eq!(stmts.len(), 1);
-    assert_eq!(slice(src, stmts[0].target_span), "a");
-    assert_eq!(slice(src, stmts[0].span), "a = (a + 1)");
-    assert_eq!(slice(src, stmts[0].value.span), "a + 1");
+    assert!(block.params.is_empty());
+    assert!(block.params_span.is_none());
+    assert_eq!(block.stmts.len(), 1);
+    let ActionStmt::Assign(stmt) = &block.stmts[0] else {
+        panic!("expected assignment statement");
+    };
+    assert_eq!(slice(src, stmt.target_span), "a");
+    assert_eq!(slice(src, stmt.span), "a = (a + 1)");
+    assert_eq!(slice(src, stmt.value.span), "a + 1");
 }
 
 #[test]
@@ -63,7 +68,10 @@ fn string_template_segment_spans_handle_multibyte_escapes_and_whitespace() {
     let parsed = parse(src);
     assert!(parsed.diagnostics.is_empty());
 
-    let expr = &parsed.document.components[0].view[0].positional_args[0];
+    let expr = &parsed.document.components[0].view[0]
+        .as_element()
+        .expect("element")
+        .positional_args[0];
     let ExprKind::String(lit) = &expr.kind else {
         panic!("expected string literal");
     };
@@ -141,7 +149,7 @@ fn lexical_number_overflow_and_unexpected_char_recover_to_error_expr() {
     let cmp_src = concat!(
         "component C {\n",
         "    state n: int = 5\n",
-        "    derived big: bool = n > 3\n",
+        "    derived big: bool = n @ 3\n",
         "    state after: int = 1\n",
         "    view { Text(\"{big}\") }\n",
         "}\n",
@@ -149,11 +157,109 @@ fn lexical_number_overflow_and_unexpected_char_recover_to_error_expr() {
     let parsed = parse(cmp_src);
     assert_eq!(parsed.diagnostics.len(), 1);
     assert_eq!(parsed.diagnostics[0].code, "syntax.character");
-    assert_eq!(slice(cmp_src, parsed.diagnostics[0].span), ">");
+    assert_eq!(slice(cmp_src, parsed.diagnostics[0].span), "@");
     let comp = &parsed.document.components[0];
     assert_eq!(comp.fields.len(), 3);
     let big_init = comp.fields[1].init.as_ref().expect("big init");
     assert_eq!(big_init.kind, ExprKind::Error);
-    assert_eq!(slice(cmp_src, big_init.span), "n > 3");
+    assert_eq!(slice(cmp_src, big_init.span), "n @ 3");
     assert_eq!(comp.fields[2].name, "after");
+}
+
+#[test]
+fn operator_tokens_use_longest_match_and_lone_ampersand_stays_invalid() {
+    fn kinds(src: &str) -> Vec<TokenKind> {
+        let (tokens, diagnostics) = Lexer::new(src).tokenize();
+        assert!(diagnostics.is_empty(), "{src}: {diagnostics:?}");
+        let mut kinds: Vec<TokenKind> = tokens.into_iter().map(|t| t.kind).collect();
+        assert_eq!(kinds.pop(), Some(TokenKind::Eof));
+        kinds
+    }
+    let ident = |name: &str| TokenKind::Ident(name.to_string());
+
+    for (src, expected) in [
+        ("==", TokenKind::EqEq),
+        ("!=", TokenKind::BangEq),
+        ("!", TokenKind::Bang),
+        ("<", TokenKind::Lt),
+        ("<=", TokenKind::Le),
+        (">", TokenKind::Gt),
+        (">=", TokenKind::Ge),
+        ("&&", TokenKind::AndAnd),
+        ("||", TokenKind::OrOr),
+        ("=", TokenKind::Eq),
+    ] {
+        assert_eq!(kinds(src), vec![expected], "{src}");
+    }
+
+    // Two-character operators win, with or without whitespace around them.
+    assert_eq!(kinds("a<=b"), vec![ident("a"), TokenKind::Le, ident("b")]);
+    assert_eq!(kinds("a>=b"), vec![ident("a"), TokenKind::Ge, ident("b")]);
+    assert_eq!(kinds("a==b"), vec![ident("a"), TokenKind::EqEq, ident("b")]);
+    assert_eq!(
+        kinds("a!=b"),
+        vec![ident("a"), TokenKind::BangEq, ident("b")]
+    );
+    assert_eq!(
+        kinds("a=!b"),
+        vec![ident("a"), TokenKind::Eq, TokenKind::Bang, ident("b")]
+    );
+    assert_eq!(
+        kinds("a=-1"),
+        vec![
+            ident("a"),
+            TokenKind::Eq,
+            TokenKind::Minus,
+            TokenKind::IntLit(1)
+        ]
+    );
+    assert_eq!(
+        kinds("a>>b"),
+        vec![ident("a"), TokenKind::Gt, TokenKind::Gt, ident("b")]
+    );
+    assert_eq!(
+        kinds("a<<b"),
+        vec![ident("a"), TokenKind::Lt, TokenKind::Lt, ident("b")]
+    );
+    assert_eq!(kinds("a<=>b").len(), 4);
+    assert_eq!(
+        kinds("!!a"),
+        vec![TokenKind::Bang, TokenKind::Bang, ident("a")]
+    );
+    assert_eq!(
+        kinds("a&&&&b"),
+        vec![ident("a"), TokenKind::AndAnd, TokenKind::AndAnd, ident("b")]
+    );
+    assert_eq!(kinds("===")[..], [TokenKind::EqEq, TokenKind::Eq][..]);
+
+    // A lone `&` is still `syntax.character`.
+    for (src, text) in [("a & b", "&"), ("a &", "&")] {
+        let (tokens, diagnostics) = Lexer::new(src).tokenize();
+        assert_eq!(diagnostics.len(), 1, "{src}");
+        assert_eq!(diagnostics[0].code, "syntax.character", "{src}");
+        assert_eq!(slice(src, diagnostics[0].span), text, "{src}");
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::InvalidChar));
+    }
+    // RFC 0006: `[`, `]` and a lone `|` are tokens, and `||` is still one token.
+    assert_eq!(
+        kinds("[a]"),
+        vec![TokenKind::LBracket, ident("a"), TokenKind::RBracket]
+    );
+    assert_eq!(
+        kinds("a | b"),
+        vec![ident("a"), TokenKind::Pipe, ident("b")]
+    );
+    assert_eq!(kinds("|"), vec![TokenKind::Pipe]);
+    assert_eq!(kinds("||"), vec![TokenKind::OrOr]);
+    assert_eq!(
+        kinds("|||"),
+        vec![TokenKind::OrOr, TokenKind::Pipe],
+        "`||` wins over `|`"
+    );
+    // `&&&` is `&&` followed by a lone `&`.
+    let (tokens, diagnostics) = Lexer::new("a&&&b").tokenize();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(slice("a&&&b", diagnostics[0].span), "&");
+    assert_eq!(tokens[1].kind, TokenKind::AndAnd);
+    assert_eq!(tokens[2].kind, TokenKind::InvalidChar);
 }

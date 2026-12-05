@@ -16,9 +16,10 @@ use crate::coordinator::{
     drive_window_redraw, FrameCoordinator, PointerState, RedrawHost, RenderStepOutcome,
 };
 use crate::frame::{
-    build_frame, build_frame_with_text_budget, checked_f32_value, hit_test_buttons, HitButton,
+    build_frame, build_frame_with_text_budget, checked_f32_value, hit_test_buttons,
+    ButtonOccurrence, HitButton,
 };
-use crate::live::LiveComponent;
+use crate::live::{InstanceId, LiveComponent};
 use crate::value::{SharedStr, StringMemoryBudget, Value};
 
 fn dummy_measure(text: &str, size: f32, _: FontWeight, _: Option<f32>) -> Size {
@@ -73,8 +74,20 @@ fn live_component_updates_state_and_derived_reactively() {
     assert_eq!(live.field_value("count"), Ok(Value::Int(3)));
     assert_eq!(live.field_value("doubled"), Ok(Value::Int(6)));
     let root_id = live.component().view_roots()[0];
-    let text_id = live.component().node(root_id).children()[0];
-    let label = live.component().node(text_id).label().unwrap().clone();
+    let text_id = live
+        .component()
+        .node(root_id)
+        .as_element()
+        .unwrap()
+        .children()[0];
+    let label = live
+        .component()
+        .node(text_id)
+        .as_element()
+        .unwrap()
+        .label()
+        .unwrap()
+        .clone();
     assert_eq!(
         live.eval(&label),
         Ok(Value::String("Count: 3, x2=6".into()))
@@ -389,6 +402,7 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
     assert_ne!(coord.hit_buttons[0].rect, initial_rect);
 
     // 3. Reverse draw-order hit test for overlapping buttons + shared-edge + zero-area
+    let dummy_node = coord.component.component().view_roots()[0];
     let buttons = vec![
         HitButton {
             index: 0,
@@ -398,7 +412,11 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
                 width: 100.0,
                 height: 40.0,
             },
+            owner: InstanceId::ROOT,
+            node: dummy_node,
+            keys: Box::new([]),
             action: None,
+            loop_values: Box::new([]),
         },
         HitButton {
             index: 1,
@@ -408,7 +426,11 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
                 width: 100.0,
                 height: 40.0,
             },
+            owner: InstanceId::ROOT,
+            node: dummy_node,
+            keys: Box::new([]),
             action: None,
+            loop_values: Box::new([]),
         },
         HitButton {
             index: 2,
@@ -418,7 +440,11 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
                 width: 100.0,
                 height: 40.0,
             },
+            owner: InstanceId::ROOT,
+            node: dummy_node,
+            keys: Box::new([]),
             action: None,
+            loop_values: Box::new([]),
         },
         HitButton {
             index: 3,
@@ -428,7 +454,11 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
                 width: 0.0,
                 height: 20.0,
             },
+            owner: InstanceId::ROOT,
+            node: dummy_node,
+            keys: Box::new([]),
             action: None,
+            loop_values: Box::new([]),
         },
     ];
     // Overlap region (75, 20): picks top-most non-zero button 1 (not 0, not zero-area 3)
@@ -439,11 +469,18 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
 
 #[test]
 fn pointer_state_clear_resets_both_hover_and_pressed() {
+    let live = live_from(analyze_source(r#"component C { view { Button("a") } }"#)).unwrap();
+    let occ = ButtonOccurrence {
+        generation: 0,
+        owner: InstanceId::ROOT,
+        node: live.component().view_roots()[0],
+        keys: Box::new([]),
+    };
     let mut pointer = PointerState {
         physical_pos: Some((100.0, 100.0)),
         cursor_pos: Some((100.0, 100.0)),
-        hovered_button: Some(1),
-        pressed_button: Some(1),
+        hovered_button: Some(occ.clone()),
+        pressed_button: Some(occ),
     };
     assert!(pointer.clear());
     assert_eq!(pointer.physical_pos, None);
@@ -898,9 +935,9 @@ fn coordinator_handles_gpu_occlusion_dpi_scale_change_and_broken_pipe_diagnostic
         f64::from(btn_b_rect.y + 10.0),
         1.0,
     );
-    assert_eq!(coord.pointer.hovered_button, Some(1));
+    assert_eq!(coord.pointer.hovered_button, coord.button_occurrence(1));
     coord.on_mouse_pressed();
-    assert_eq!(coord.pointer.pressed_button, Some(1));
+    assert_eq!(coord.pointer.pressed_button, coord.button_occurrence(1));
     assert!(coord.on_scale_factor_changed(2.0));
     assert!(coord.is_scale_factor_pending());
     assert_eq!(coord.pointer.pressed_button, None);
@@ -1342,9 +1379,9 @@ fn dpi_observed_before_scale_event_suspends_clicks() {
     let btn_a = coord.hit_buttons[0].rect;
     let btn_b = coord.hit_buttons[1].rect;
     coord.on_cursor_moved(f64::from(btn_b.x + 10.0), f64::from(btn_b.y + 10.0), 1.0);
-    assert_eq!(coord.pointer.hovered_button, Some(1));
+    assert_eq!(coord.pointer.hovered_button, coord.button_occurrence(1));
     coord.on_mouse_pressed_at_scale(1.0);
-    assert_eq!(coord.pointer.pressed_button, Some(1));
+    assert_eq!(coord.pointer.pressed_button, coord.button_occurrence(1));
 
     // 2. Without any ScaleFactorChanged or CursorMoved, render observes 2x and returns
     //    NeedsRedraw, Skipped, and eval error -> hover/press cleared, clicks suspended!
@@ -1424,7 +1461,7 @@ fn dpi_observed_before_scale_event_suspends_clicks() {
         f64::from(btn_a_2x.y + 10.0) * 2.0,
         2.0,
     );
-    assert_eq!(coord.pointer.hovered_button, Some(0));
+    assert_eq!(coord.pointer.hovered_button, coord.button_occurrence(0));
     coord.on_mouse_pressed_at_scale(2.0);
     assert!(coord.on_mouse_released_at_scale(2.0, &mut Vec::new()));
 
@@ -1433,7 +1470,7 @@ fn dpi_observed_before_scale_event_suspends_clicks() {
         f64::from(btn_b_2x.y + 10.0) * 2.0,
         2.0,
     );
-    assert_eq!(coord.pointer.hovered_button, Some(1));
+    assert_eq!(coord.pointer.hovered_button, coord.button_occurrence(1));
     coord.on_mouse_pressed_at_scale(2.0);
     assert!(coord.on_mouse_released_at_scale(2.0, &mut Vec::new()));
 
@@ -2014,7 +2051,8 @@ fn observing_release_epoch_makes_retained_decrement_visible() {
         let tracked = SharedStr::tracked_from_arc(
             Arc::from("01234567890123456789012345678901"),
             Arc::clone(&budget.retained_bytes),
-            Arc::clone(&budget.release_epoch),
+            Arc::clone(&budget.generation.retained_string_bytes),
+            Arc::clone(&budget.generation.release_epoch),
         );
         assert_eq!(budget.retained(), 32);
         let epoch0 = budget.release_epoch();
@@ -2036,6 +2074,11 @@ fn observing_release_epoch_makes_retained_decrement_visible() {
             budget.retained(),
             0,
             "retained bytes decrement must be visible as soon as release_epoch advances"
+        );
+        assert_eq!(
+            budget.generation.retained_string_bytes(),
+            0,
+            "generation retained string bytes decrement must be visible as soon as release_epoch advances"
         );
         handle.join().unwrap();
     }
@@ -2112,7 +2155,7 @@ fn production_redraw_syncs_dpi_before_zero_size_and_device_recovery() {
     //    then release back at 1x -> stale 1x press MUST be cleared and NOT trigger A!
     coord.on_cursor_moved(ax_1x, ay_1x, 1.0);
     coord.on_mouse_pressed_at_scale(1.0);
-    assert_eq!(coord.pointer.pressed_button, Some(0));
+    assert_eq!(coord.pointer.pressed_button, coord.button_occurrence(0));
 
     host.health = Ok(false);
     host.health_polls = 0;
@@ -2147,7 +2190,7 @@ fn production_redraw_syncs_dpi_before_zero_size_and_device_recovery() {
     //    MUST be cleared and NOT trigger A!
     coord.on_cursor_moved(ax_1x, ay_1x, 1.0);
     coord.on_mouse_pressed_at_scale(1.0);
-    assert_eq!(coord.pointer.pressed_button, Some(0));
+    assert_eq!(coord.pointer.pressed_button, coord.button_occurrence(0));
 
     host.health = Ok(true);
     host.present_calls = 0;
@@ -2457,5 +2500,459 @@ fn bare_string_literal_enforces_single_string_budget_before_measurement() {
     assert!(
         !measure_called.get(),
         "measurer must not be called when bare literal exceeds single-string budget"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// RFC 0004: comparison, logical and unary operators
+// ---------------------------------------------------------------------------
+
+/// Build a component from `derived` or `state` lines and return its live instance.
+fn live_with_fields(fields: &str) -> Result<LiveComponent, String> {
+    let src = format!("component Ops {{ {fields} view {{ Text(\"x\") }} }}");
+    let analysis = analyze_source(&src);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{fields}: {:?}",
+        analysis.diagnostics
+    );
+    live_from(analysis)
+}
+
+fn evaluates_to(expr: &str, expected: Value) {
+    let mut live = live_with_fields(&format!("derived d = {expr}"))
+        .unwrap_or_else(|err| panic!("`{expr}` failed to instantiate: {err}"));
+    assert_eq!(live.field_value("d"), Ok(expected), "{expr}");
+}
+
+#[test]
+fn comparisons_over_ints_floats_and_mixed_operands_follow_the_rfc() {
+    for (expr, expected) in [
+        // Two ints compare exactly as i64, even where f64 could not tell them apart.
+        ("1 < 2", true),
+        ("2 < 2", false),
+        ("2 <= 2", true),
+        ("3 > 2", true),
+        ("2 >= 3", false),
+        ("2 == 2", true),
+        ("2 != 2", false),
+        ("-1 < 0", true),
+        ("9007199254740993 == 9007199254740992", false),
+        ("9007199254740993 > 9007199254740992", true),
+        ("9223372036854775807 > 9223372036854775806", true),
+        // Two floats.
+        ("1.5 < 2.5", true),
+        ("2.5 <= 2.5", true),
+        ("0.1 + 0.2 == 0.3", false),
+        ("0.1 + 0.2 > 0.3", true),
+        // Negative zero equals zero.
+        ("0.0 == -0.0", true),
+        ("-0.0 < 0.0", false),
+        ("-0.0 >= 0.0", true),
+        ("0.0 != -0.0", false),
+        // Mixed operands promote the int with `as f64`, in either order.
+        ("1 < 1.5", true),
+        ("1.5 > 1", true),
+        ("2 == 2.0", true),
+        ("2.0 != 2", false),
+        ("3 >= 3.5", false),
+        // Above 2^53 the promotion rounds, as the RFC documents.
+        ("9007199254740993 == 9007199254740992.0", true),
+        ("9007199254740992.0 == 9007199254740993", true),
+        ("9223372036854775807 == 9223372036854775808.0", true),
+        ("9007199254740993 > 9007199254740992.0", false),
+    ] {
+        evaluates_to(expr, Value::Bool(expected));
+    }
+}
+
+#[test]
+fn string_and_bool_equality_compare_by_value() {
+    for (expr, expected) in [
+        ("\"a\" == \"a\"", true),
+        ("\"a\" == \"b\"", false),
+        ("\"a\" != \"b\"", true),
+        ("\"\" == \"\"", true),
+        ("\"a\" == \"A\"", false),
+        // Interpolated strings compare by their produced text.
+        ("\"n={n}\" == \"n=7\"", true),
+        ("\"n={n}\" != \"n=8\"", true),
+        ("label == \"hi\"", true),
+        // Exact UTF-8 bytes: precomposed and decomposed forms are different strings.
+        ("\"\u{e9}\" == \"e\u{301}\"", false),
+        ("\"\u{e9}\" == \"\u{e9}\"", true),
+        ("true == true", true),
+        ("true == false", false),
+        ("true != false", true),
+        ("flag == !flag", false),
+        ("(1 < 2) == (3 < 4)", true),
+    ] {
+        let mut live = live_with_fields(&format!(
+            "state n = 7 state label = \"hi\" state flag = true derived d = {expr}"
+        ))
+        .unwrap();
+        assert_eq!(live.field_value("d"), Ok(Value::Bool(expected)), "{expr}");
+    }
+}
+
+#[test]
+fn logical_operators_short_circuit_and_skipped_operands_cannot_fail() {
+    // `1 / z` fails at run time because `z` is zero, but only when it is evaluated.
+    for (expr, expected) in [
+        ("false && 1 / z == 0", false),
+        ("true || 1 / z == 0", true),
+        ("false && true && 1 / z == 0", false),
+        ("true || false || 1 / z == 0", true),
+        ("(false && 1 / z == 0) || true", true),
+        ("!(false && 1 / z == 0)", true),
+        ("false && (1 / z == 0 || 1 / z == 1)", false),
+    ] {
+        let mut live = live_with_fields(&format!("state z = 0 derived d = {expr}"))
+            .unwrap_or_else(|err| panic!("`{expr}` failed to instantiate: {err}"));
+        assert_eq!(live.field_value("d"), Ok(Value::Bool(expected)), "{expr}");
+    }
+
+    // The operand is evaluated when the left side does not decide the result.
+    for expr in [
+        "true && 1 / z == 0",
+        "false || 1 / z == 0",
+        // Operands evaluate left to right, so a failing left operand is reached first.
+        "1 / z == 0 && false",
+        "1 / z == 0 || true",
+    ] {
+        let err = live_with_fields(&format!("state z = 0 derived d = {expr}"))
+            .err()
+            .unwrap_or_else(|| panic!("`{expr}` must fail"));
+        assert!(err.contains("division by zero"), "{expr}: {err}");
+    }
+
+    // Short-circuiting also applies to state initializers and to actions.
+    let mut live = live_with_fields(
+        "state z = 0 state ok: bool = false && 1 / z == 0 state hit: bool = false",
+    )
+    .unwrap();
+    assert_eq!(live.field_value("ok"), Ok(Value::Bool(false)));
+    assert_eq!(live.field_value("hit"), Ok(Value::Bool(false)));
+}
+
+#[test]
+fn short_circuit_in_a_button_action_skips_the_failing_operand() {
+    let src = r#"
+        component Guard {
+            state z: int = 0
+            state out: bool = true
+            view {
+                Column {
+                    Button("skip", on_click: { out = z != 0 && 1 / z == 1 })
+                    Button("fail", on_click: { out = z == 0 && 1 / z == 1 })
+                }
+            }
+        }
+    "#;
+    let analysis = analyze_source(src);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let mut live = live_from(analysis).unwrap();
+    let skip = live.component().actions()[0].id();
+    let fail = live.component().actions()[1].id();
+    live.run_action(skip).unwrap();
+    assert_eq!(live.field_value("out"), Ok(Value::Bool(false)));
+    assert!(live.run_action(fail).is_err());
+    assert_eq!(live.field_value("out"), Ok(Value::Bool(false)));
+}
+
+#[test]
+fn negation_saturates_integers_and_negative_zero_displays_as_minus_zero() {
+    evaluates_to("-5", Value::Int(-5));
+    evaluates_to("- -5", Value::Int(5));
+    evaluates_to("-(2 - 7)", Value::Int(5));
+    evaluates_to("-2.5", Value::Float(-2.5));
+    evaluates_to("-(-2.5)", Value::Float(2.5));
+    evaluates_to("-(1 + 2) * 3", Value::Int(-9));
+    evaluates_to("!true", Value::Bool(false));
+    evaluates_to("!!true", Value::Bool(true));
+    evaluates_to("!(1 > 2)", Value::Bool(true));
+    // The most negative integer saturates to the largest one, as in the other integer operators.
+    evaluates_to(
+        "-(-9223372036854775807 - 1)",
+        Value::Int(9_223_372_036_854_775_807),
+    );
+    evaluates_to(
+        "-9223372036854775807",
+        Value::Int(-9_223_372_036_854_775_807),
+    );
+    let mut live = live_with_fields("state m = -9223372036854775807 - 1 derived neg = -m").unwrap();
+    assert_eq!(live.field_value("m"), Ok(Value::Int(i64::MIN)));
+    assert_eq!(live.field_value("neg"), Ok(Value::Int(i64::MAX)));
+
+    // Float negation flips the sign; the negation of `0.0` is negative zero shown as `-0`.
+    let mut live =
+        live_with_fields("state zero = 0.0 derived nz = -zero derived shown = \"{nz}\"").unwrap();
+    match live.field_value("nz") {
+        Ok(Value::Float(v)) => assert!(v == 0.0 && v.is_sign_negative()),
+        other => panic!("expected a float, got {other:?}"),
+    }
+    assert_eq!(live.field_value("shown"), Ok(Value::String("-0".into())));
+    assert_eq!(live.field_value("zero"), Ok(Value::Float(0.0)));
+}
+
+#[test]
+fn derived_conjunction_updates_when_the_second_operand_changes_after_the_first() {
+    let src = r#"
+        component Gate {
+            state flag: bool = false
+            state x: int = 0
+            derived hit: bool = flag && x > 3
+            derived either: bool = flag || x > 3
+            view {
+                Column {
+                    Text(hit)
+                    Button("flag", on_click: { flag = true })
+                    Button("unflag", on_click: { flag = false })
+                    Button("big", on_click: { x = 5 })
+                    Button("small", on_click: { x = 1 })
+                }
+            }
+        }
+    "#;
+    let analysis = analyze_source(src);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let mut live = live_from(analysis).unwrap();
+    let ids: Vec<_> = live.component().actions().iter().map(|a| a.id()).collect();
+    let (flag_on, flag_off, big, small) = (ids[0], ids[1], ids[2], ids[3]);
+    let check = |live: &mut LiveComponent, hit: bool, either: bool, step: &str| {
+        assert_eq!(live.field_value("hit"), Ok(Value::Bool(hit)), "{step}");
+        assert_eq!(
+            live.field_value("either"),
+            Ok(Value::Bool(either)),
+            "{step}"
+        );
+    };
+    check(&mut live, false, false, "initial");
+    // `x` becomes large while `flag` is still false: both stay false.
+    live.run_action(big).unwrap();
+    check(&mut live, false, true, "x = 5, flag false");
+    // `flag` turns on afterwards: the conjunction now becomes true.
+    live.run_action(flag_on).unwrap();
+    check(&mut live, true, true, "flag set after x");
+    live.run_action(small).unwrap();
+    check(&mut live, false, true, "x = 1, flag true");
+    // `x` changes after `flag` was already true: the conjunction follows it.
+    live.run_action(big).unwrap();
+    check(&mut live, true, true, "x = 5 after flag");
+    live.run_action(flag_off).unwrap();
+    check(&mut live, false, true, "flag cleared");
+    live.run_action(small).unwrap();
+    check(&mut live, false, false, "both cleared");
+    // Starting from a false `flag` with a small `x`, flag first and x second.
+    live.run_action(flag_on).unwrap();
+    check(&mut live, false, true, "flag first");
+    live.run_action(big).unwrap();
+    check(&mut live, true, true, "x second");
+}
+
+#[test]
+fn bool_results_display_as_true_and_false_in_text() {
+    let src = r#"
+        component Shown {
+            state count: int = 2
+            view {
+                Column {
+                    Text(count > 3)
+                    Text("big: {big}")
+                    Button("+2", on_click: { count = count + 2 })
+                }
+            }
+            derived big: bool = count > 3
+        }
+    "#;
+    let analysis = analyze_source(src);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let mut live = live_from(analysis).unwrap();
+    let root = live.component().view_roots()[0];
+    let children = live
+        .component()
+        .node(root)
+        .as_element()
+        .unwrap()
+        .children()
+        .to_vec();
+    let labels: Vec<_> = children[..2]
+        .iter()
+        .map(|id| {
+            live.component()
+                .node(*id)
+                .as_element()
+                .unwrap()
+                .label()
+                .unwrap()
+                .clone()
+        })
+        .collect();
+    let shown = |live: &mut LiveComponent, label: &_| {
+        live.eval(label)
+            .expect("label evaluates")
+            .into_arc_str()
+            .to_string()
+    };
+    assert_eq!(shown(&mut live, &labels[0]), "false");
+    assert_eq!(shown(&mut live, &labels[1]), "big: false");
+    let action = live.component().actions()[0].id();
+    live.run_action(action).unwrap();
+    assert_eq!(shown(&mut live, &labels[0]), "true");
+    assert_eq!(shown(&mut live, &labels[1]), "big: true");
+}
+
+#[test]
+fn skipped_operand_naming_an_errored_field_keeps_the_guarded_value_until_the_guard_opens() {
+    let src = r#"
+        component Guarded {
+            state z: int = 1
+            state gate: bool = false
+            derived bad: bool = 10 / z > 1
+            derived d: bool = gate && bad
+            view {
+                Column {
+                    Text(d)
+                    Button("zero", on_click: { z = 0 })
+                    Button("open", on_click: { gate = true })
+                }
+            }
+        }
+    "#;
+    let analysis = analyze_source(src);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let mut live = live_from(analysis).unwrap();
+    let ids: Vec<_> = live.component().actions().iter().map(|a| a.id()).collect();
+    let frame = |live: &mut LiveComponent| {
+        build_frame(
+            live,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            None,
+            None,
+            dummy_measure,
+        )
+    };
+    assert_eq!(live.field_value("d"), Ok(Value::Bool(false)));
+
+    // `bad` now holds a division-by-zero error, but `d` does not evaluate it.
+    live.run_action(ids[0]).unwrap();
+    assert!(live.field_value("bad").is_err());
+    assert_eq!(live.field_value("d"), Ok(Value::Bool(false)));
+    let (list, _) = frame(&mut live).expect("a frame that shows only `d` builds");
+    let texts: Vec<String> = list
+        .commands()
+        .iter()
+        .filter_map(|cmd| match cmd {
+            PaintCommand::DrawText { text, .. } => Some(text.as_ref().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.contains(&"false".to_owned()), "{texts:?}");
+
+    // Once the guard opens, `d` reads the failing field and fails with it.
+    live.run_action(ids[1]).unwrap();
+    let err = live
+        .field_value("d")
+        .expect_err("d must fail once gate opens");
+    assert!(err.contains("division by zero"), "{err}");
+    assert!(frame(&mut live).is_err());
+}
+
+#[test]
+fn guarded_chain_beyond_the_dynamic_depth_limit_activates_without_a_depth_error() {
+    // 300 guarded fields: `d0 = gate`, `d_i = gate && d_{i-1}`. Flipping `gate` makes every field
+    // active at once, which must be pulled iteratively.
+    let links = 300;
+    let mut fields = String::from("state gate: bool = false derived d0: bool = gate ");
+    for i in 1..links {
+        fields.push_str(&format!("derived d{i}: bool = gate && d{} ", i - 1));
+    }
+    let src = format!(
+        "component Chain {{ {fields} view {{ Column {{ Text(d{last}) Button(\"open\", on_click: {{ gate = true }}) Button(\"close\", on_click: {{ gate = false }}) }} }} }}",
+        last = links - 1
+    );
+    let analysis = analyze_source(&src);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let mut live = live_from(analysis).unwrap();
+    let ids: Vec<_> = live.component().actions().iter().map(|a| a.id()).collect();
+    let last = format!("d{}", links - 1);
+    assert_eq!(live.field_value(&last), Ok(Value::Bool(false)));
+    live.run_action(ids[0]).unwrap();
+    assert_eq!(live.field_value(&last), Ok(Value::Bool(true)));
+    assert_eq!(live.field_value("d0"), Ok(Value::Bool(true)));
+    live.run_action(ids[1]).unwrap();
+    assert_eq!(live.field_value(&last), Ok(Value::Bool(false)));
+    live.run_action(ids[0]).unwrap();
+    assert_eq!(live.field_value(&last), Ok(Value::Bool(true)));
+}
+
+#[test]
+fn closed_guard_leaves_a_skipped_field_stale_until_its_own_recomputation_precleans_it() {
+    let src = r#"
+        component Guarded {
+            state tick: int = 0
+            state n: int = 1
+            derived bad: bool = n > 1
+            derived out: bool = (tick < 0) && bad
+            view {
+                Column {
+                    Text(out)
+                    Button("input", on_click: { n = 2 })
+                    Button("tick", on_click: { tick = 1 })
+                }
+            }
+        }
+    "#;
+    let analysis = analyze_source(src);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let mut live = live_from(analysis).unwrap();
+    let ids: Vec<_> = live.component().actions().iter().map(|a| a.id()).collect();
+    let bad_runs = |live: &LiveComponent| live.memo_recompute_counts["bad"].load(Ordering::Relaxed);
+    assert_eq!(live.field_value("out"), Ok(Value::Bool(false)));
+    let initial = bad_runs(&live);
+
+    // `bad`'s input changes, but `out` last read only `tick`, so its read stays clean.
+    live.run_action(ids[0]).unwrap();
+    assert_eq!(live.field_value("out"), Ok(Value::Bool(false)));
+    assert_eq!(
+        bad_runs(&live),
+        initial,
+        "a clean read must leave `bad` stale"
+    );
+
+    // `tick` changes, so `out` recomputes and first brings `bad` up to date.
+    live.run_action(ids[1]).unwrap();
+    assert_eq!(live.field_value("out"), Ok(Value::Bool(false)));
+    assert_eq!(
+        bad_runs(&live),
+        initial + 1,
+        "the recomputation of `out` precleans `bad` once"
     );
 }

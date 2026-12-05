@@ -1,0 +1,65 @@
+pub style card {
+    padding_x: 20
+    padding_y: 16
+    width: 480
+    bg: #1e293b
+    radius: 16
+    border: (1, #334155)
+}
+
+pub style row_card {
+    padding_x: 10
+    padding_y: 6
+    bg: #0f172a
+    radius: 10
+    border: (1, #334155)
+}
+
+pub style btn {
+    radius: 8
+    padding_x: 12
+    padding_y: 6
+    size: 13
+    color: #f8fafc
+    bg: #334155
+    hover_bg: #475569
+}
+
+pub style btn_primary {
+    use: btn
+    bg: #0ea5e9
+    hover_bg: #38bdf8
+}
+
+pub style btn_compact {
+    use: btn
+    padding_x: 8
+    padding_y: 4
+    width: 40
+    size: 12
+}
+
+pub style btn_done {
+    use: btn_compact
+    bg: #0ea5e9
+    hover_bg: #38bdf8
+}
+
+pub style btn_danger {
+    use: btn_compact
+    width: 44
+    bg: #991b1b
+    hover_bg: #b91c1c
+}
+
+pub style badge {
+    width: 58
+    size: 12
+    color: #38bdf8
+    bold: true
+}
+
+pub style muted {
+    size: 12
+    color: #94a3b8
+}

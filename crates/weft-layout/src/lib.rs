@@ -101,7 +101,10 @@ pub struct LayoutNodeResult {
 }
 
 /// Compute Flexbox layout for a UI tree inside `viewport` using `taffy`.
-pub fn compute_layout(root: &LayoutNodeSpec, viewport: Size) -> LayoutNodeResult {
+///
+/// Returns an error if laying out a deep tree requires a larger worker stack and the operating
+/// system cannot start the layout thread.
+pub fn compute_layout(root: &LayoutNodeSpec, viewport: Size) -> Result<LayoutNodeResult, String> {
     let available = tf::Size {
         width: tf::AvailableSpace::Definite(viewport.width),
         height: tf::AvailableSpace::Definite(viewport.height),
@@ -109,12 +112,35 @@ pub fn compute_layout(root: &LayoutNodeSpec, viewport: Size) -> LayoutNodeResult
     compute_layout_with_available(root, available)
 }
 
-fn compute_layout_with_available(
+/// Nesting depth above which Taffy's recursive Flexbox pass runs on an 8 MiB worker stack.
+///
+/// Measured on debug `weft.exe` with reduced PE stack reserves: a depth-64 layout tree (63 nested
+/// elements under the viewport node) on the direct path overflows a 512 KiB main-thread stack and
+/// passes at 640 KiB, consuming over half of Windows's default 1 MiB main-thread stack before
+/// `winit` event dispatch in `weft run` and `weft dev`. Lowering the threshold to 32 leaves ample
+/// headroom on the main thread while keeping shallow trees direct.
+const DEEP_LAYOUT_DEPTH_THRESHOLD: usize = 32;
+const DEEP_LAYOUT_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn spec_depth_exceeds(root: &LayoutNodeSpec, limit: usize) -> bool {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > limit {
+            return true;
+        }
+        for child in &node.children {
+            stack.push((child, depth + 1));
+        }
+    }
+    false
+}
+
+fn compute_layout_direct(
     root: &LayoutNodeSpec,
     available: tf::Size<tf::AvailableSpace>,
 ) -> LayoutNodeResult {
     let mut tree: TaffyTree<Option<Size>> = TaffyTree::new();
-    let root_id = build_taffy_node(&mut tree, root);
+    let root_id = build_taffy_tree(&mut tree, root);
 
     tree.compute_layout_with_measure(
         root_id,
@@ -137,17 +163,32 @@ fn compute_layout_with_available(
     )
     .expect("taffy layout computation failed");
 
-    extract_results(&tree, root_id, root, 0.0, 0.0)
+    extract_results(&tree, root_id, root)
 }
 
-fn build_taffy_node(tree: &mut TaffyTree<Option<Size>>, spec: &LayoutNodeSpec) -> tf::NodeId {
-    let child_ids: Vec<tf::NodeId> = spec
-        .children
-        .iter()
-        .map(|child| build_taffy_node(tree, child))
-        .collect();
+fn compute_layout_with_available(
+    root: &LayoutNodeSpec,
+    available: tf::Size<tf::AvailableSpace>,
+) -> Result<LayoutNodeResult, String> {
+    if spec_depth_exceeds(root, DEEP_LAYOUT_DEPTH_THRESHOLD) {
+        return std::thread::scope(|scope| {
+            match std::thread::Builder::new()
+                .name("weft-deep-layout".into())
+                .stack_size(DEEP_LAYOUT_STACK_BYTES)
+                .spawn_scoped(scope, move || compute_layout_direct(root, available))
+            {
+                Ok(handle) => match handle.join() {
+                    Ok(result) => Ok(result),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                },
+                Err(err) => Err(format!("could not start layout thread: {err}")),
+            }
+        });
+    }
+    Ok(compute_layout_direct(root, available))
+}
 
-    let s = &spec.style;
+fn to_taffy_style(s: &LayoutStyle) -> tf::Style {
     let width = if let Some(w) = s.width {
         tf::Dimension::length(w)
     } else if s.fill_width {
@@ -164,7 +205,7 @@ fn build_taffy_node(tree: &mut TaffyTree<Option<Size>>, spec: &LayoutNodeSpec) -
         tf::Dimension::auto()
     };
 
-    let taffy_style = tf::Style {
+    tf::Style {
         display: tf::Display::Flex,
         flex_direction: match s.direction {
             FlexDirection::Row => tf::FlexDirection::Row,
@@ -194,46 +235,85 @@ fn build_taffy_node(tree: &mut TaffyTree<Option<Size>>, spec: &LayoutNodeSpec) -
         },
         size: tf::Size { width, height },
         ..Default::default()
-    };
-
-    if child_ids.is_empty() {
-        if spec.intrinsic_size.is_some() {
-            tree.new_leaf_with_context(taffy_style, spec.intrinsic_size)
-                .expect("taffy new_leaf_with_context failed")
-        } else {
-            tree.new_leaf(taffy_style).expect("taffy new_leaf failed")
-        }
-    } else {
-        tree.new_with_children(taffy_style, &child_ids)
-            .expect("taffy new_with_children failed")
     }
+}
+
+fn build_taffy_tree(tree: &mut TaffyTree<Option<Size>>, root: &LayoutNodeSpec) -> tf::NodeId {
+    enum Task<'a> {
+        Enter(&'a LayoutNodeSpec),
+        Build(&'a LayoutNodeSpec, usize),
+    }
+    let mut stack = vec![Task::Enter(root)];
+    let mut built: Vec<tf::NodeId> = Vec::new();
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(spec) => {
+                let count = spec.children.len();
+                stack.push(Task::Build(spec, count));
+                for child in spec.children.iter().rev() {
+                    stack.push(Task::Enter(child));
+                }
+            }
+            Task::Build(spec, child_count) => {
+                let split = built.len() - child_count;
+                let taffy_style = to_taffy_style(&spec.style);
+                let node_id = if child_count == 0 {
+                    if spec.intrinsic_size.is_some() {
+                        tree.new_leaf_with_context(taffy_style, spec.intrinsic_size)
+                            .expect("taffy new_leaf_with_context failed")
+                    } else {
+                        tree.new_leaf(taffy_style).expect("taffy new_leaf failed")
+                    }
+                } else {
+                    tree.new_with_children(taffy_style, &built[split..])
+                        .expect("taffy new_with_children failed")
+                };
+                built.truncate(split);
+                built.push(node_id);
+            }
+        }
+    }
+    built.pop().expect("root taffy node")
 }
 
 fn extract_results(
     tree: &TaffyTree<Option<Size>>,
-    node_id: tf::NodeId,
-    spec: &LayoutNodeSpec,
-    parent_x: f32,
-    parent_y: f32,
+    root_id: tf::NodeId,
+    root_spec: &LayoutNodeSpec,
 ) -> LayoutNodeResult {
-    let layout = tree.layout(node_id).expect("missing taffy layout");
-    let abs_x = parent_x + layout.location.x;
-    let abs_y = parent_y + layout.location.y;
-    let rect = Rect {
-        x: abs_x,
-        y: abs_y,
-        width: layout.size.width,
-        height: layout.size.height,
-    };
-
-    let taffy_children = tree.children(node_id).expect("missing taffy children");
-    let children = taffy_children
-        .into_iter()
-        .zip(spec.children.iter())
-        .map(|(cid, cspec)| extract_results(tree, cid, cspec, abs_x, abs_y))
-        .collect();
-
-    LayoutNodeResult { rect, children }
+    enum Task<'a> {
+        Enter(tf::NodeId, &'a LayoutNodeSpec, f32, f32),
+        Finish(Rect, usize),
+    }
+    let mut stack = vec![Task::Enter(root_id, root_spec, 0.0, 0.0)];
+    let mut results: Vec<LayoutNodeResult> = Vec::new();
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(node_id, spec, parent_x, parent_y) => {
+                let layout = tree.layout(node_id).expect("missing taffy layout");
+                let abs_x = parent_x + layout.location.x;
+                let abs_y = parent_y + layout.location.y;
+                let rect = Rect {
+                    x: abs_x,
+                    y: abs_y,
+                    width: layout.size.width,
+                    height: layout.size.height,
+                };
+                let taffy_children = tree.children(node_id).expect("missing taffy children");
+                let count = taffy_children.len().min(spec.children.len());
+                stack.push(Task::Finish(rect, count));
+                for (cid, cspec) in taffy_children.into_iter().zip(spec.children.iter()).rev() {
+                    stack.push(Task::Enter(cid, cspec, abs_x, abs_y));
+                }
+            }
+            Task::Finish(rect, child_count) => {
+                let split = results.len() - child_count;
+                let children = results.split_off(split);
+                results.push(LayoutNodeResult { rect, children });
+            }
+        }
+    }
+    results.pop().expect("root layout result")
 }
 
 /// Convenience helper for natural-sized linear column/row layout calculations using content
@@ -262,7 +342,7 @@ pub fn compute_stack_layout(style: LayoutStyle, child_sizes: &[Size]) -> (Size, 
             .map(tf::AvailableSpace::Definite)
             .unwrap_or(tf::AvailableSpace::MaxContent),
     };
-    let result = compute_layout_with_available(&root, available);
+    let result = compute_layout_direct(&root, available);
     let total = Size {
         width: result.rect.width,
         height: result.rect.height,
@@ -299,7 +379,7 @@ mod tests {
             intrinsic_size: None,
             children: vec![leaf],
         };
-        let result = compute_layout_with_available(&root, tf::Size::MAX_CONTENT);
+        let result = compute_layout_with_available(&root, tf::Size::MAX_CONTENT).unwrap();
         assert_eq!(
             result.rect,
             Rect {
@@ -382,7 +462,8 @@ mod tests {
                 width: 600.0,
                 height: 400.0,
             },
-        );
+        )
+        .unwrap();
         assert_eq!(result.children[0].rect.x, 200.0);
         assert_eq!(result.children[0].rect.y, 150.0);
     }
@@ -429,7 +510,8 @@ mod tests {
                 width: 600.0,
                 height: 400.0,
             },
-        );
+        )
+        .unwrap();
         assert_eq!(col_res.children[0].rect.width, 276.0);
         assert_eq!(col_res.children[0].rect.height, 36.0);
         assert_eq!(col_res.children[1].rect.width, 120.0);
@@ -460,7 +542,8 @@ mod tests {
                 width: 600.0,
                 height: 400.0,
             },
-        );
+        )
+        .unwrap();
         assert_eq!(row_res.children[0].rect.width, 90.0);
         assert_eq!(row_res.children[0].rect.height, 100.0);
 
@@ -488,7 +571,8 @@ mod tests {
                 width: 600.0,
                 height: 400.0,
             },
-        );
+        )
+        .unwrap();
         assert_eq!(start_res.children[0].rect.width, 80.0);
         assert_eq!(start_res.children[0].rect.height, 36.0);
     }

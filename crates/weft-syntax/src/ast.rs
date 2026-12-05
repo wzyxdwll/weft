@@ -4,7 +4,60 @@ use crate::Span;
 pub struct Document {
     pub components: Vec<ComponentDecl>,
     pub styles: Vec<StyleDecl>,
+    pub records: Vec<RecordDecl>,
+    pub contexts: Vec<ContextDecl>,
     pub imports: Vec<ImportDecl>,
+}
+
+/// A file-level `context` declaration: `[pub] context name: type [= default]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub public: bool,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+/// A file-level `record` declaration with named, typed fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub public: bool,
+    pub fields: Vec<RecordFieldDecl>,
+    pub span: Span,
+}
+
+/// One `name: type [= default]` entry of a record declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordFieldDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+/// A parsed type annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeExpr {
+    pub kind: TypeExprKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExprKind {
+    /// A bare type name such as `int` or a record name.
+    Name(String),
+    /// `name<arg, ...>`; the grammar admits one argument and more are kept for diagnostics.
+    Generic { name: String, args: Vec<TypeExpr> },
+    /// `action` or `action(T, ...)`.
+    Action(Vec<TypeExpr>),
+    /// A malformed annotation that the parser has already reported. It names no type, so the
+    /// compiler reports nothing more for it.
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -53,9 +106,39 @@ pub enum ViewBlockState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentDecl {
     pub name: String,
+    pub name_span: Span,
+    pub public: bool,
     pub fields: Vec<FieldDecl>,
+    pub provides: Vec<ProvideDecl>,
+    pub hooks: Vec<HookDecl>,
     pub view_state: ViewBlockState,
-    pub view: Vec<ElementNode>,
+    pub view: Vec<Node>,
+    pub span: Span,
+}
+
+/// Kind of component lifecycle hook (`on_mount` or `on_unmount`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookKind {
+    Mount,
+    Unmount,
+}
+
+/// A component-level lifecycle hook member: `( "on_mount" | "on_unmount" ) action`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HookDecl {
+    pub kind: HookKind,
+    pub keyword_span: Span,
+    pub block: ActionBlock,
+    pub block_span: Span,
+    pub span: Span,
+}
+
+/// A component-level `provide name = expr` member.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProvideDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub value: Expr,
     pub span: Span,
 }
 
@@ -64,25 +147,124 @@ pub enum FieldKind {
     Prop,
     State,
     Derived,
+    Inject,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldDecl {
     pub kind: FieldKind,
     pub name: String,
-    pub ty: Option<String>,
+    pub name_span: Span,
+    pub ty: Option<TypeExpr>,
     pub init: Option<Expr>,
+    pub span: Span,
+}
+
+/// One node inside a `view` block, element child block, slot content block, or control-flow body.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Node {
+    Element(ElementNode),
+    Slot(SlotNode),
+    If(IfNode),
+    For(ForNode),
+}
+
+impl Node {
+    pub const fn span(&self) -> Span {
+        match self {
+            Self::Element(el) => el.span,
+            Self::Slot(slot) => slot.span,
+            Self::If(node) => node.span,
+            Self::For(node) => node.span,
+        }
+    }
+
+    pub fn as_element(&self) -> Option<&ElementNode> {
+        match self {
+            Self::Element(el) => Some(el),
+            _ => None,
+        }
+    }
+
+    pub fn as_slot(&self) -> Option<&SlotNode> {
+        match self {
+            Self::Slot(slot) => Some(slot),
+            _ => None,
+        }
+    }
+
+    pub fn as_if(&self) -> Option<&IfNode> {
+        match self {
+            Self::If(node) => Some(node),
+            _ => None,
+        }
+    }
+
+    pub fn as_for(&self) -> Option<&ForNode> {
+        match self {
+            Self::For(node) => Some(node),
+            _ => None,
+        }
+    }
+}
+
+/// One `if` or `else if` branch of an [`IfNode`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfBranch {
+    pub condition: Expr,
+    pub children: Vec<Node>,
+    pub span: Span,
+}
+
+/// Conditional view node: `if cond { ... } [ else if cond { ... } ]* [ else { ... } ]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfNode {
+    pub branches: Vec<IfBranch>,
+    pub else_children: Option<Vec<Node>>,
+    pub else_span: Option<Span>,
+    pub span: Span,
+}
+
+/// Repeated view node: `for item [, index] in list [key expr] { ... }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForNode {
+    pub item: String,
+    pub item_span: Span,
+    pub index: Option<(String, Span)>,
+    pub list: Expr,
+    pub key: Option<Expr>,
+    pub children: Vec<Node>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElementNode {
     pub tag: String,
+    pub tag_span: Span,
     pub positional_args: Vec<Expr>,
     pub named_args: Vec<NamedArg>,
     pub modifiers: Vec<StyleEntry>,
-    pub children: Vec<ElementNode>,
+    pub children: Vec<Node>,
     pub span: Span,
+}
+
+/// A `slot`, `slot(name)`, or `slot(name) { ... }` node in view position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotNode {
+    pub kind: SlotNodeKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SlotNodeKind {
+    /// Bare `slot` (`None`) or `slot(name)` (`Some((name, name_span))`).
+    Outlet { name: Option<(String, Span)> },
+    /// `slot(name) { children }`.
+    Provider {
+        name: String,
+        name_span: Span,
+        children: Vec<Node>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,12 +282,95 @@ pub enum BinOp {
     Div,
 }
 
+/// Prefix operators: arithmetic negation and boolean not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+/// Non-associative comparison operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Short-circuiting boolean operators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicOp {
+    And,
+    Or,
+}
+
+/// A `Name(args)` call. Boxed in [`ExprKind`] to keep every expression node small.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallExpr {
+    pub name: String,
+    pub name_span: Span,
+    pub args: Vec<CallArg>,
+}
+
+/// A `target.name(args)` call. Boxed in [`ExprKind`] to keep every expression node small.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodCallExpr {
+    pub target: Expr,
+    pub name: String,
+    pub name_span: Span,
+    pub args: Vec<CallArg>,
+}
+
+/// One argument of a call or method call, optionally named (`name: value`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallArg {
+    pub name: Option<(String, Span)>,
+    pub value: Expr,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssignStmt {
     pub target: String,
     pub target_span: Span,
     pub value: Expr,
     pub span: Span,
+}
+
+/// One parameter name declared in an action block's `|a, b|` header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionParam {
+    pub name: String,
+    pub span: Span,
+}
+
+/// A `name(args)` callback invocation statement inside an action block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallStmt {
+    pub callee: String,
+    pub callee_span: Span,
+    pub args: Vec<CallArg>,
+    pub span: Span,
+}
+
+/// One statement inside an [`ActionBlock`]: an assignment or a callback invocation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActionStmt {
+    Assign(AssignStmt),
+    Call(CallStmt),
+}
+
+/// An inline action block `[ "|" params "|" ] "{" statements "}"`. Boxed in [`ExprKind`]
+/// to keep every expression node small.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionBlock {
+    pub params: Vec<ActionParam>,
+    /// Byte span of the parameter list (`|...|` or `||`), if written.
+    pub params_span: Option<Span>,
+    pub stmts: Vec<ActionStmt>,
 }
 
 /// Source-byte range of one decoded escape sequence inside a string literal.
@@ -233,7 +498,33 @@ pub enum ExprKind {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
-    ActionBlock(Vec<AssignStmt>),
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Compare {
+        op: CompareOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Logical {
+        op: LogicOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    ActionBlock(Box<ActionBlock>),
+    /// `[a, b, c]`.
+    List(Vec<Expr>),
+    /// `Name(args)`: a record construction in expression position.
+    Call(Box<CallExpr>),
+    /// `target.name`.
+    Field {
+        target: Box<Expr>,
+        name: String,
+        name_span: Span,
+    },
+    /// `target.name(args)`.
+    MethodCall(Box<MethodCallExpr>),
     Error,
 }
 
@@ -250,18 +541,25 @@ impl Expr {
                 ExprKind::Ident(name) => out.push(name.clone()),
                 ExprKind::String(s) => extract_interpolations(s, out),
                 ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Error => {}
-                ExprKind::Binary { lhs, rhs, .. } => {
+                ExprKind::Binary { lhs, rhs, .. }
+                | ExprKind::Compare { lhs, rhs, .. }
+                | ExprKind::Logical { lhs, rhs, .. } => {
                     stack.push(rhs);
                     stack.push(lhs);
                 }
-                ExprKind::ActionBlock(stmts) => {
-                    for stmt in stmts.iter().rev() {
-                        stack.push(&stmt.value);
-                    }
-                    for stmt in stmts {
-                        out.push(stmt.target.clone());
-                    }
+                ExprKind::Unary { operand, .. } => stack.push(operand),
+                ExprKind::List(items) => stack.extend(items.iter().rev()),
+                ExprKind::Call(call) => {
+                    stack.extend(call.args.iter().rev().map(|a| &a.value));
                 }
+                ExprKind::Field { target, .. } => stack.push(target),
+                ExprKind::MethodCall(call) => {
+                    stack.extend(call.args.iter().rev().map(|a| &a.value));
+                    stack.push(&call.target);
+                }
+                // Action blocks are deferred event handlers, not eager dependencies of the
+                // enclosing expression.
+                ExprKind::ActionBlock(_) => {}
             }
         }
     }

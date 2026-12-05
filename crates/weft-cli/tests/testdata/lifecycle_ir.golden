@@ -1,0 +1,20 @@
+program file=app.wf runnable=c0
+component c0 App @0..189
+  field f0 state log: list<string> @18..46 = list([]):list<string>@44..46
+  derived_order []
+  action a0 |p0 msg: string @146..149| @145..176 [f0 = list_append(f0:list<string>@159..162, p0:string@170..173):list<string>@159..174 @153..174]
+  action a1 @58..85 [f0 = list_append(f0:list<string>@66..69, "app":string@77..82):list<string>@66..83 @60..83]
+  hook on_mount a1 @49..85
+  node n0 view[0] Column @99..183 style={}
+    node n1 call c1 Child site=0 @114..177 args=[f0(label)="Item":string@127..133 @120..133, f1(on_event)=a0 @135..176]
+component c1 Child @190..454
+  field f0 prop label: string @210..228 = default
+  field f1 prop on_event: action(string) @231..260 = default
+  field f2 state ready: bool @263..288 = false:bool@283..288
+  derived_order []
+  action a0 @428..447 [call f1(f0:string@439..444) @430..445]
+  action a1 @341..390 [f2 = true:bool@355..359 @347..359, call f1(template(["hi:", f0@378..383]):string@373..385) @364..386]
+  action a2 @302..329 [call f1(template(["bye:", f0@319..324]):string@313..326) @304..327]
+  hook on_mount a1 @332..390
+  hook on_unmount a2 @291..329
+  node n0 view[0] Button @404..448 label=f0:string@411..416 on_click=a0 style={}

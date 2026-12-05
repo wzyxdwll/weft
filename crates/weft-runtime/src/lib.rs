@@ -4,6 +4,11 @@ use std::marker::PhantomData;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod scope;
+
+pub use scope::ScopeId;
+use scope::{ScopeFrameKind, ScopeSlot, SlotPool};
+
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 /// Maximum number of times any single effect may re-enter itself along a causal cycle
 /// (`e -> ... -> e`) within one `flush()`. Acyclic causal paths (those that do not pass
@@ -29,27 +34,38 @@ enum CausalNode {
 
 /// Type-erased handle referencing a signal or memo within a specific [`Runtime`],
 /// used to declare unconditionally required static upstream dependencies for [`Runtime::create_memo_with_deps`].
+///
+/// The handle records the slot generation it was issued with, so it stops validating once the
+/// signal or memo it names has been disposed through [`Runtime::dispose_scope`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UntypedSignalId {
     runtime_id: u64,
     index: usize,
+    generation: u64,
 }
 
 /// Copyable handle to a reactive signal or memo stored in [`Runtime`].
 /// Invariant in `T` (`PhantomData<fn(T) -> T>`) and guarded by `runtime_id`.
+///
+/// The handle records the slot generation it was issued with. Once the owning scope is disposed
+/// with [`Runtime::dispose_scope`], every function that accepts the handle panics with
+/// `SignalId refers to a disposed signal`, even if the slot has been reused by a newer node.
 #[derive(Debug)]
 pub struct SignalId<T> {
     runtime_id: u64,
     index: usize,
+    generation: u64,
     _marker: PhantomData<fn(T) -> T>,
 }
 
 impl<T> SignalId<T> {
-    /// Erase the value type while retaining the runtime ownership guard and slot index.
+    /// Erase the value type while retaining the runtime ownership guard, slot index and
+    /// slot generation.
     pub fn untyped(self) -> UntypedSignalId {
         UntypedSignalId {
             runtime_id: self.runtime_id,
             index: self.index,
+            generation: self.generation,
         }
     }
 }
@@ -63,10 +79,40 @@ impl<T> Clone for SignalId<T> {
 impl<T> Copy for SignalId<T> {}
 
 /// Copyable handle to a reactive effect registered in [`Runtime`].
+///
+/// The handle records the slot generation it was issued with. Once the owning scope is disposed
+/// with [`Runtime::dispose_scope`], every function that accepts the handle panics with
+/// `EffectId refers to a disposed effect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EffectId {
     runtime_id: u64,
     index: usize,
+    generation: u64,
+}
+
+/// A recorded read of a signal or memo slot.
+///
+/// The generation names the occupant that was read. A record whose generation no longer matches
+/// the slot (because the source was freed, and possibly reused) never validates and never edits
+/// the subscriber sets of the slot's next occupant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DepRecord {
+    index: usize,
+    generation: u64,
+    version: u64,
+}
+
+/// A declared static upstream dependency: slot index and the generation it was declared with.
+type StaticDep = (usize, u64);
+
+/// Type-erased `PartialEq` over two cached memo values of the same `T`.
+type MemoEqFn = fn(&dyn Any, &dyn Any) -> bool;
+
+fn memo_values_equal<T: PartialEq + 'static>(a: &dyn Any, b: &dyn Any) -> bool {
+    match (a.downcast_ref::<T>(), b.downcast_ref::<T>()) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,9 +126,13 @@ type MemoComputeFn = Box<dyn FnMut(&mut Runtime) -> Box<dyn Any>>;
 
 struct MemoInfo {
     compute: Option<MemoComputeFn>,
-    dependencies: Vec<(usize, u64)>,
+    dependencies: Vec<DepRecord>,
     /// Unconditionally read upstream signal/memo slots declared via `create_memo_with_deps`.
-    static_deps: Vec<usize>,
+    static_deps: Vec<StaticDep>,
+    /// Present for equality memos: keeps the cached value and version on an equal recomputation.
+    eq: Option<MemoEqFn>,
+    /// `false` until the first evaluation stored a value; the first value is never compared.
+    has_value: bool,
     state: NodeState,
     disposed: bool,
     in_computing: bool,
@@ -92,6 +142,13 @@ struct MemoInfo {
 struct SignalSlot {
     value: Box<dyn Any>,
     version: u64,
+    /// Increases when the slot is freed; handles and dependency records carry the generation of
+    /// the occupant they were issued for.
+    generation: u64,
+    /// `false` while the slot is free or retired.
+    alive: bool,
+    /// Index of the owning scope in `Runtime::scopes`.
+    owner: usize,
     effect_subscribers: BTreeSet<usize>,
     memo_subscribers: BTreeSet<usize>,
     /// Present when this signal is a first-class derived memo (`create_memo`).
@@ -136,22 +193,27 @@ impl OrderedIndexSet {
 
 #[derive(Debug, Default)]
 struct IndexedDeps {
-    list: Vec<(usize, u64)>,
+    list: Vec<DepRecord>,
     positions: HashMap<usize, usize>,
 }
 
 impl IndexedDeps {
-    fn record(&mut self, sig_idx: usize, version: u64) {
+    fn record(&mut self, sig_idx: usize, generation: u64, version: u64) {
+        let record = DepRecord {
+            index: sig_idx,
+            generation,
+            version,
+        };
         if let Some(&pos) = self.positions.get(&sig_idx) {
-            self.list[pos].1 = version;
+            self.list[pos] = record;
         } else {
             let pos = self.list.len();
-            self.list.push((sig_idx, version));
+            self.list.push(record);
             self.positions.insert(sig_idx, pos);
         }
     }
 
-    fn clear_and_take(&mut self) -> (Vec<(usize, u64)>, usize) {
+    fn clear_and_take(&mut self) -> (Vec<DepRecord>, usize) {
         let live_len = self.list.len();
         let cap = self.positions.capacity();
         // When historical table capacity vastly exceeds the current live dependency count
@@ -169,12 +231,12 @@ impl IndexedDeps {
         (std::mem::take(&mut self.list), clear_bucket_work)
     }
 
-    fn release_storage(&mut self) -> Vec<(usize, u64)> {
+    fn release_storage(&mut self) -> Vec<DepRecord> {
         self.positions = HashMap::new();
         std::mem::take(&mut self.list)
     }
 
-    fn clone_list(&self) -> Vec<(usize, u64)> {
+    fn clone_list(&self) -> Vec<DepRecord> {
         self.list.clone()
     }
 
@@ -221,6 +283,12 @@ struct EffectSlot {
     causal_gen: u64,
     state: NodeState,
     disposed: bool,
+    /// Increases when the slot is freed; see `SignalSlot::generation`.
+    generation: u64,
+    /// `false` while the slot is free or retired.
+    alive: bool,
+    /// Index of the owning scope in `Runtime::scopes`.
+    owner: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,13 +301,13 @@ enum CleanTask {
     Visit(usize),
     CheckDeps {
         memo_idx: usize,
-        deps: Vec<(usize, u64)>,
+        deps: Vec<DepRecord>,
         dep_pos: usize,
         force_recompute: bool,
     },
     PrecleanStatic {
         memo_idx: usize,
-        static_deps: Vec<usize>,
+        static_deps: Vec<StaticDep>,
         dep_pos: usize,
     },
 }
@@ -257,12 +325,25 @@ enum CleanTask {
 ///   The flush queue deduplicates by effect while preserving distinct causal paths in a shared
 ///   immutable causal DAG: only paths that have already passed through a budget-exhausted effect
 ///   are pruned, so independent acyclic updates coalesced with a capped cycle are still delivered.
+/// - **Scopes ([`Runtime::create_scope`])**: ownership groups for signals, memos, effects and
+///   nested scopes. [`Runtime::dispose_scope`] frees all of them iteratively and their arena
+///   slots are reused; handles carry a slot generation, so a handle to a disposed node panics
+///   instead of aliasing the slot's next occupant.
+/// - **Equality memos ([`Runtime::create_memo_eq`])**: opt-in cutoff that keeps the cached value
+///   and version when a recomputation is equal.
 /// - **Unwind safety**: if a user callback unwinds, internal stacks and flags are reset and the
 ///   runtime enters a poisoned state ([`Runtime::is_poisoned`]) while resuming the original panic.
 pub struct Runtime {
     id: u64,
     signals: Vec<SignalSlot>,
     effects: Vec<EffectSlot>,
+    /// Scope arena. Slot `ROOT_SCOPE` is the root scope; it is never freed and cannot be named.
+    scopes: Vec<ScopeSlot>,
+    /// Scopes entered by `run_in_scope` and by running memos and effects, innermost last.
+    scope_stack: Vec<scope::ScopeFrame>,
+    signal_pool: SlotPool,
+    effect_pool: SlotPool,
+    scope_pool: SlotPool,
     active_stack: Vec<ActiveConsumer>,
     active_causal_stack: Vec<usize>,
     active_memo_deps: Vec<IndexedDeps>,
@@ -352,6 +433,11 @@ impl Runtime {
             id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
             signals: Vec::new(),
             effects: Vec::new(),
+            scopes: vec![ScopeSlot::root()],
+            scope_stack: Vec::new(),
+            signal_pool: SlotPool::default(),
+            effect_pool: SlotPool::default(),
+            scope_pool: SlotPool::default(),
             active_stack: Vec::new(),
             active_causal_stack: Vec::new(),
             active_memo_deps: Vec::new(),
@@ -472,6 +558,10 @@ impl Runtime {
             }
         }
         self.reset_flush_scratch();
+        // The runtime is unusable after a poison, so no node can refer to a deferred slot
+        // any more: let it join the free lists and forget any entered scope frames.
+        self.leave_scope_frames(0);
+        self.reclaim_deferred_slots();
     }
 
     /// Drop user-owned values or closures inside a poison boundary so a panicking `Drop`
@@ -483,23 +573,87 @@ impl Runtime {
         }
     }
 
+    /// Drop two user-owned values inside one poison boundary. Both are always dropped; if either
+    /// destructor panics the runtime is poisoned and the first panic resumes, so a secondary
+    /// destructor panic can neither be lost to a double panic nor replace the first one.
+    fn drop_guarded_pair<A, B>(&mut self, first: A, second: B) {
+        let first = catch_unwind(AssertUnwindSafe(move || drop(first)));
+        let second = catch_unwind(AssertUnwindSafe(move || drop(second)));
+        match (first, second) {
+            (Ok(()), Ok(())) => {}
+            (Err(payload), Ok(())) | (Ok(()), Err(payload)) => {
+                self.poison_and_reset();
+                resume_unwind(payload);
+            }
+            (Err(payload), Err(secondary)) => {
+                self.poison_and_reset();
+                drop_silencing_panics(secondary);
+                resume_unwind(payload);
+            }
+        }
+    }
+
+    /// Drop a rejected input inside a poison boundary and then panic with the API error `msg`,
+    /// so a panicking destructor can neither abort nor mask the handle error.
+    fn reject_dropping<T>(&mut self, value: T, msg: &'static str) -> ! {
+        if let Err(drop_payload) = catch_unwind(AssertUnwindSafe(move || drop(value))) {
+            self.poison_and_reset();
+            drop_silencing_panics(drop_payload);
+        }
+        std::panic::panic_any(msg);
+    }
+
+    /// Panics unless `id` names a live signal or memo of this runtime.
+    fn assert_signal_handle(&self, runtime_id: u64, index: usize, generation: u64) {
+        assert_eq!(
+            runtime_id, self.id,
+            "SignalId belongs to a different Runtime instance"
+        );
+        assert!(
+            self.signal_is_live(index, generation),
+            "SignalId refers to a disposed signal"
+        );
+    }
+
+    /// Panics unless `id` names a live effect of this runtime.
+    fn assert_effect_handle(&self, id: EffectId) {
+        assert_eq!(
+            id.runtime_id, self.id,
+            "EffectId belongs to a different Runtime instance"
+        );
+        assert!(
+            self.effect_is_live(id.index, id.generation),
+            "EffectId refers to a disposed effect"
+        );
+    }
+
+    /// `true` if signal slot `index` is still occupied by the node of `generation`.
+    fn signal_is_live(&self, index: usize, generation: u64) -> bool {
+        self.signals
+            .get(index)
+            .is_some_and(|slot| slot.alive && slot.generation == generation)
+    }
+
+    /// `true` if effect slot `index` is still occupied by the node of `generation`.
+    fn effect_is_live(&self, index: usize, generation: u64) -> bool {
+        self.effects
+            .get(index)
+            .is_some_and(|slot| slot.alive && slot.generation == generation)
+    }
+
     /// Create a new writable reactive signal with an initial value.
+    ///
+    /// The signal is owned by the current scope (see [`Runtime::run_in_scope`]).
     pub fn create_signal<T: 'static>(&mut self, initial: T) -> SignalId<T> {
         if self.poisoned {
             drop_silencing_panics(initial);
             panic!("Runtime is poisoned after a panic inside a reactive callback");
         }
-        let index = self.signals.len();
-        self.signals.push(SignalSlot {
-            value: Box::new(initial),
-            version: 0,
-            effect_subscribers: BTreeSet::new(),
-            memo_subscribers: BTreeSet::new(),
-            memo: None,
-        });
+        let (index, generation) = self.alloc_signal_slot(Box::new(initial), None);
         SignalId {
             runtime_id: self.id,
             index,
+            generation,
             _marker: PhantomData,
         }
     }
@@ -508,7 +662,8 @@ impl Runtime {
     /// Memos are read via [`Runtime::get`] using the returned [`SignalId`].
     ///
     /// Memo computations must be pure with respect to reactive state and must not call
-    /// [`Runtime::set`].
+    /// [`Runtime::set`]. Every recomputation increments the memo's version; use
+    /// [`Runtime::create_memo_eq`] to skip downstream work when the value did not change.
     pub fn create_memo<T, F>(&mut self, compute: F) -> SignalId<T>
     where
         T: 'static,
@@ -521,10 +676,54 @@ impl Runtime {
     /// dependencies (`static_deps`). Both initial evaluation and subsequent dirty pulls
     /// iteratively clean all static upstream memos on an explicit heap work stack in dependency
     /// order before running `compute`, regardless of operand evaluation order inside the closure.
+    ///
+    /// Panics with `SignalId refers to a disposed signal` if a static dependency was disposed.
     pub fn create_memo_with_deps<T, F>(
         &mut self,
         static_deps: &[UntypedSignalId],
+        compute: F,
+    ) -> SignalId<T>
+    where
+        T: 'static,
+        F: FnMut(&mut Runtime) -> T + 'static,
+    {
+        self.create_memo_inner(static_deps, compute, None)
+    }
+
+    /// Create a derived memo that keeps its cached value and version when a recomputation
+    /// produces a value equal (by `PartialEq`) to the cached one.
+    ///
+    /// The first evaluation always stores its value. On an equal recomputation the new dependency
+    /// edges are committed as usual, the new value is dropped, and no dependency version changes,
+    /// so downstream memos and effects that were only marked for checking validate without running.
+    /// A direct subscriber of a written signal is still marked dirty and recomputes.
+    pub fn create_memo_eq<T, F>(&mut self, compute: F) -> SignalId<T>
+    where
+        T: PartialEq + 'static,
+        F: FnMut(&mut Runtime) -> T + 'static,
+    {
+        self.create_memo_inner(&[], compute, Some(memo_values_equal::<T>))
+    }
+
+    /// Like [`Runtime::create_memo_with_deps`] with the equality cutoff of
+    /// [`Runtime::create_memo_eq`].
+    pub fn create_memo_with_deps_eq<T, F>(
+        &mut self,
+        static_deps: &[UntypedSignalId],
+        compute: F,
+    ) -> SignalId<T>
+    where
+        T: PartialEq + 'static,
+        F: FnMut(&mut Runtime) -> T + 'static,
+    {
+        self.create_memo_inner(static_deps, compute, Some(memo_values_equal::<T>))
+    }
+
+    fn create_memo_inner<T, F>(
+        &mut self,
+        static_deps: &[UntypedSignalId],
         mut compute: F,
+        eq: Option<MemoEqFn>,
     ) -> SignalId<T>
     where
         T: 'static,
@@ -535,36 +734,37 @@ impl Runtime {
             panic!("Runtime is poisoned after a panic inside a reactive callback");
         }
         let mut static_indices = OrderedIndexSet::with_capacity(static_deps.len());
+        let mut static_records: Vec<StaticDep> = Vec::with_capacity(static_deps.len());
         for dep in static_deps {
             if dep.runtime_id != self.id {
-                if let Err(drop_payload) = catch_unwind(AssertUnwindSafe(move || drop(compute))) {
-                    self.poison_and_reset();
-                    drop_silencing_panics(drop_payload);
-                }
-                panic!("UntypedSignalId belongs to a different Runtime instance");
+                self.reject_dropping(
+                    compute,
+                    "UntypedSignalId belongs to a different Runtime instance",
+                );
+            }
+            if !self.signal_is_live(dep.index, dep.generation) {
+                self.reject_dropping(compute, "SignalId refers to a disposed signal");
             }
             #[cfg(test)]
             {
                 self.test_dep_record_ops += 1;
             }
-            static_indices.insert(dep.index);
+            if static_indices.insert(dep.index) {
+                static_records.push((dep.index, dep.generation));
+            }
         }
-        let index = self.signals.len();
-        self.signals.push(SignalSlot {
-            value: Box::new(()),
-            version: 0,
-            effect_subscribers: BTreeSet::new(),
-            memo_subscribers: BTreeSet::new(),
-            memo: Some(MemoInfo {
-                compute: Some(Box::new(move |rt| Box::new(compute(rt)))),
-                dependencies: Vec::new(),
-                static_deps: static_indices.into_vec(),
-                state: NodeState::Dirty,
-                disposed: false,
-                in_computing: false,
-                in_checking: false,
-            }),
-        });
+        let info = MemoInfo {
+            compute: Some(Box::new(move |rt| Box::new(compute(rt)))),
+            dependencies: Vec::new(),
+            static_deps: static_records,
+            eq,
+            has_value: false,
+            state: NodeState::Dirty,
+            disposed: false,
+            in_computing: false,
+            in_checking: false,
+        };
+        let (index, generation) = self.alloc_signal_slot(Box::new(()), Some(info));
         // Route initial computation through `ensure_memo_clean` so declared dirty `static_deps`
         // are iteratively precleaned on the heap work stack before entering `compute`, while
         // preserving eager initial evaluation semantics.
@@ -572,18 +772,18 @@ impl Runtime {
         SignalId {
             runtime_id: self.id,
             index,
+            generation,
             _marker: PhantomData,
         }
     }
 
     /// Returns `true` if `id` refers to a live (non-disposed) derived memo whose cached value
     /// currently needs validation or recomputation (`Dirty` or `Check`).
+    ///
+    /// Panics if `id` belongs to a different [`Runtime`] or refers to a disposed signal.
     pub fn is_memo_dirty<T: 'static>(&self, id: SignalId<T>) -> bool {
         self.assert_not_poisoned();
-        assert_eq!(
-            id.runtime_id, self.id,
-            "SignalId belongs to a different Runtime instance"
-        );
+        self.assert_signal_handle(id.runtime_id, id.index, id.generation);
         self.signals[id.index]
             .memo
             .as_ref()
@@ -592,12 +792,12 @@ impl Runtime {
 
     /// Read a signal or memo's current value, pulling any dirty/check upstream memos first,
     /// and subscribing the currently running (non-disposed) memo or effect.
+    ///
+    /// Panics if `id` belongs to a different [`Runtime`] or refers to a disposed signal. Inside a
+    /// memo or effect that panic poisons the runtime like any other callback unwind.
     pub fn get<T: 'static>(&mut self, id: SignalId<T>) -> &T {
         self.assert_not_poisoned();
-        assert_eq!(
-            id.runtime_id, self.id,
-            "SignalId belongs to a different Runtime instance"
-        );
+        self.assert_signal_handle(id.runtime_id, id.index, id.generation);
 
         if self.signals[id.index].memo.is_some() {
             self.ensure_memo_clean(id.index);
@@ -618,7 +818,7 @@ impl Runtime {
                             {
                                 self.test_dep_record_ops += 1;
                             }
-                            deps.record(id.index, sig_version);
+                            deps.record(id.index, id.generation, sig_version);
                         }
                     }
                 }
@@ -629,9 +829,11 @@ impl Runtime {
                         {
                             self.test_dep_record_ops += 1;
                         }
-                        self.effects[effect_idx]
-                            .dependencies
-                            .record(id.index, sig_version);
+                        self.effects[effect_idx].dependencies.record(
+                            id.index,
+                            id.generation,
+                            sig_version,
+                        );
                     }
                 }
             }
@@ -645,13 +847,15 @@ impl Runtime {
 
     /// Update a writable signal's value and notify downstream memos and effects.
     ///
-    /// Panics if the runtime is poisoned, if `id` belongs to a different [`Runtime`],
-    /// refers to a derived memo, or is called while computing a derived memo.
+    /// Panics if the runtime is poisoned, if `id` belongs to a different [`Runtime`], refers to
+    /// a disposed signal, refers to a derived memo, or is called while computing a derived memo.
     pub fn set<T: 'static>(&mut self, id: SignalId<T>, value: T) {
         let rejection: Option<&'static str> = if self.poisoned {
             Some("Runtime is poisoned after a panic inside a reactive callback")
         } else if id.runtime_id != self.id {
             Some("SignalId belongs to a different Runtime instance")
+        } else if !self.signal_is_live(id.index, id.generation) {
+            Some("SignalId refers to a disposed signal")
         } else if self.signals[id.index].memo.is_some() {
             Some("cannot call `set` on a derived memo signal")
         } else if self
@@ -732,16 +936,7 @@ impl Runtime {
             drop_silencing_panics(f);
             panic!("Runtime is poisoned after a panic inside a reactive callback");
         }
-        let index = self.effects.len();
-        self.effects.push(EffectSlot {
-            func: Some(Box::new(f)),
-            dependencies: IndexedDeps::default(),
-            pending_sources: None,
-            pending: false,
-            causal_gen: 0,
-            state: NodeState::Dirty,
-            disposed: false,
-        });
+        let (index, generation) = self.alloc_effect_slot(Box::new(f));
         let parent_source = self
             .active_causal_stack
             .last()
@@ -753,16 +948,18 @@ impl Runtime {
         EffectId {
             runtime_id: self.id,
             index,
+            generation,
         }
     }
 
     /// Detach an effect from all upstream signals so it will no longer run.
+    ///
+    /// The effect's slot is reclaimed when its owner scope is disposed; an effect owned by the
+    /// root scope is never reclaimed. Panics if `id` belongs to a different [`Runtime`] or its
+    /// owner scope has already been disposed.
     pub fn dispose_effect(&mut self, id: EffectId) {
         self.assert_not_poisoned();
-        assert_eq!(
-            id.runtime_id, self.id,
-            "EffectId belongs to a different Runtime instance"
-        );
+        self.assert_effect_handle(id);
         self.clear_effect_dependencies_releasing_storage(id.index);
         self.effects[id.index].pending_sources = None;
         self.effects[id.index].disposed = true;
@@ -772,12 +969,13 @@ impl Runtime {
     }
 
     /// Detach a derived memo from all upstream signals so it will no longer recompute.
+    ///
+    /// A disposed memo stays readable with its cached value. Its slot is reclaimed when its owner
+    /// scope is disposed; a memo owned by the root scope is never reclaimed. Panics if `id`
+    /// belongs to a different [`Runtime`] or its owner scope has already been disposed.
     pub fn dispose_memo<T: 'static>(&mut self, id: SignalId<T>) {
         self.assert_not_poisoned();
-        assert_eq!(
-            id.runtime_id, self.id,
-            "SignalId belongs to a different Runtime instance"
-        );
+        self.assert_signal_handle(id.runtime_id, id.index, id.generation);
         self.clear_memo_dependencies(id.index);
         let old_compute = if let Some(memo) = self.signals[id.index].memo.as_mut() {
             memo.disposed = true;
@@ -1205,8 +1403,10 @@ impl Runtime {
                         self.recompute_memo(memo_idx);
                         continue;
                     }
-                    let sig_idx = static_deps[dep_pos];
-                    if self.signals[sig_idx].memo.is_some() {
+                    let (sig_idx, sig_generation) = static_deps[dep_pos];
+                    if self.signal_is_live(sig_idx, sig_generation)
+                        && self.signals[sig_idx].memo.is_some()
+                    {
                         if self.is_computing_memo(sig_idx) || self.is_checking_memo(sig_idx) {
                             self.pop_checking_memo(memo_idx);
                             self.recompute_memo(memo_idx);
@@ -1261,8 +1461,15 @@ impl Runtime {
                         continue;
                     }
 
-                    let (sig_idx, recorded_ver) = deps[dep_pos];
-                    if self.signals[sig_idx].memo.is_some() {
+                    let DepRecord {
+                        index: sig_idx,
+                        generation: sig_generation,
+                        version: recorded_ver,
+                    } = deps[dep_pos];
+                    // A source freed since it was read (possibly with its slot reused) can never
+                    // validate: it counts as changed, so the dependent recomputes.
+                    let dep_live = self.signal_is_live(sig_idx, sig_generation);
+                    if dep_live && self.signals[sig_idx].memo.is_some() {
                         if self.is_computing_memo(sig_idx) || self.is_checking_memo(sig_idx) {
                             // Upstream memo is mid-computation or mid-check; cannot validate
                             // against its old version, so recompute along the current branch.
@@ -1286,7 +1493,7 @@ impl Runtime {
                         }
                     }
 
-                    if self.signals[sig_idx].version != recorded_ver {
+                    if !dep_live || self.signals[sig_idx].version != recorded_ver {
                         // If this memo declared static upstream deps, iteratively preclean any
                         // remaining dirty static upstreams before computing; otherwise stop
                         // immediately so discarded dynamic branches are never forced.
@@ -1345,6 +1552,10 @@ impl Runtime {
         }
         self.active_stack.push(ActiveConsumer::Memo(memo_idx));
         self.active_memo_deps.push(IndexedDeps::default());
+        // Nodes created by the closure belong to the memo's owner scope, whichever scope was
+        // current when the pull started.
+        let owner = self.signals[memo_idx].owner;
+        let scope_mark = self.enter_scope_frame(owner, ScopeFrameKind::Memo);
 
         let result = catch_unwind(AssertUnwindSafe(|| compute(self)));
 
@@ -1355,6 +1566,7 @@ impl Runtime {
             .unwrap_or_default();
         self.active_stack.pop();
         self.computing_memos.pop();
+        self.leave_scope_frames(scope_mark);
         if let Some(memo) = self.signals[memo_idx].memo.as_mut() {
             memo.in_computing = false;
         }
@@ -1388,8 +1600,41 @@ impl Runtime {
                     }
                     return;
                 }
-                for &(sig_idx, _) in &new_deps {
-                    self.signals[sig_idx].memo_subscribers.insert(memo_idx);
+                for dep in &new_deps {
+                    if self.signal_is_live(dep.index, dep.generation) {
+                        self.signals[dep.index].memo_subscribers.insert(memo_idx);
+                    }
+                }
+                // Equality memos keep the cached value and version when the new value is equal,
+                // so dependents that only needed validation see no changed version. The first
+                // evaluation always stores its value.
+                let cutoff = self.signals[memo_idx]
+                    .memo
+                    .as_ref()
+                    .filter(|memo| memo.has_value)
+                    .and_then(|memo| memo.eq);
+                if let Some(eq) = cutoff {
+                    let compared = catch_unwind(AssertUnwindSafe(|| {
+                        eq(&*self.signals[memo_idx].value, &*next_value)
+                    }));
+                    match compared {
+                        Ok(true) => {
+                            if let Some(memo) = self.signals[memo_idx].memo.as_mut() {
+                                memo.dependencies = new_deps;
+                                memo.state = NodeState::Clean;
+                                memo.compute = Some(compute);
+                            }
+                            self.drop_guarded(next_value);
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(payload) => {
+                            self.poison_and_reset();
+                            drop_silencing_panics(next_value);
+                            drop_silencing_panics(compute);
+                            resume_unwind(payload);
+                        }
+                    }
                 }
                 let old_value = std::mem::replace(&mut self.signals[memo_idx].value, next_value);
                 self.signals[memo_idx].version = self.signals[memo_idx].version.wrapping_add(1);
@@ -1397,6 +1642,7 @@ impl Runtime {
                     memo.dependencies = new_deps;
                     memo.state = NodeState::Clean;
                     memo.compute = Some(compute);
+                    memo.has_value = true;
                 }
                 self.drop_guarded(old_value);
             }
@@ -1434,6 +1680,9 @@ impl Runtime {
             self.poison_and_reset();
             resume_unwind(payload);
         }
+        // The flush queue and causal graph are empty again: slots freed during the flush may now
+        // be reused.
+        self.reclaim_deferred_slots();
     }
 
     fn flush_loop(&mut self) {
@@ -1483,11 +1732,16 @@ impl Runtime {
             if self.effects[effect_idx].state == NodeState::Check {
                 let deps = self.effects[effect_idx].dependencies.clone_list();
                 let mut dep_changed = false;
-                for (sig_idx, recorded_ver) in deps {
-                    if self.signals[sig_idx].memo.is_some() {
-                        self.ensure_memo_clean(sig_idx);
+                for dep in deps {
+                    // A source freed since it was read counts as changed.
+                    if !self.signal_is_live(dep.index, dep.generation) {
+                        dep_changed = true;
+                        break;
                     }
-                    if self.signals[sig_idx].version != recorded_ver {
+                    if self.signals[dep.index].memo.is_some() {
+                        self.ensure_memo_clean(dep.index);
+                    }
+                    if self.signals[dep.index].version != dep.version {
                         dep_changed = true;
                         break;
                     }
@@ -1511,8 +1765,11 @@ impl Runtime {
             .as_mut()
             .map(|m| std::mem::take(&mut m.dependencies))
             .unwrap_or_default();
-        for (sig_idx, _) in old_deps {
-            self.signals[sig_idx].memo_subscribers.remove(&memo_idx);
+        for dep in old_deps {
+            // Never touch the subscriber sets of a slot's next occupant.
+            if self.signal_is_live(dep.index, dep.generation) {
+                self.signals[dep.index].memo_subscribers.remove(&memo_idx);
+            }
         }
     }
 
@@ -1523,16 +1780,24 @@ impl Runtime {
             self.test_dep_clear_bucket_work += clear_work;
         }
         let _ = clear_work;
-        for (sig_idx, _) in old_deps {
-            self.signals[sig_idx].effect_subscribers.remove(&effect_idx);
+        self.unsubscribe_effect(effect_idx, old_deps);
+    }
+
+    /// Remove `effect_idx` from the subscriber sets of the sources it read, skipping every source
+    /// that was freed since (its slot may belong to a new occupant).
+    fn unsubscribe_effect(&mut self, effect_idx: usize, old_deps: Vec<DepRecord>) {
+        for dep in old_deps {
+            if self.signal_is_live(dep.index, dep.generation) {
+                self.signals[dep.index]
+                    .effect_subscribers
+                    .remove(&effect_idx);
+            }
         }
     }
 
     fn clear_effect_dependencies_releasing_storage(&mut self, effect_idx: usize) {
         let old_deps = self.effects[effect_idx].dependencies.release_storage();
-        for (sig_idx, _) in old_deps {
-            self.signals[sig_idx].effect_subscribers.remove(&effect_idx);
-        }
+        self.unsubscribe_effect(effect_idx, old_deps);
     }
 
     fn run_effect(&mut self, effect_idx: usize, mut incoming_sources: OrderedIndexSet) {
@@ -1556,11 +1821,16 @@ impl Runtime {
 
         self.active_stack.push(ActiveConsumer::Effect(effect_idx));
         self.active_causal_stack.push(step_causal_id);
+        // Nodes created by the effect belong to the effect's owner scope, whichever scope was
+        // current when the flush started.
+        let owner = self.effects[effect_idx].owner;
+        let scope_mark = self.enter_scope_frame(owner, ScopeFrameKind::Effect);
 
         let result = catch_unwind(AssertUnwindSafe(|| effect(self)));
 
         self.active_causal_stack.pop();
         self.active_stack.pop();
+        self.leave_scope_frames(scope_mark);
 
         match result {
             Ok(()) => {
@@ -1588,7 +1858,7 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{OnceCell, RefCell};
+    use std::cell::{Cell, OnceCell, RefCell};
     use std::rc::Rc;
 
     #[test]
@@ -3363,5 +3633,1596 @@ mod tests {
             output.status,
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // RFC 0005: scopes, slot reclamation, stale handles and equality cutoff
+    // ---------------------------------------------------------------------------------------
+
+    /// Run `f`, require it to panic, and return the panic message.
+    fn panic_message<R>(f: impl FnOnce() -> R) -> String {
+        let payload = match catch_unwind(AssertUnwindSafe(f)) {
+            Ok(_) => panic!("expected the closure to panic"),
+            Err(payload) => payload,
+        };
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .expect("panic payload is a string")
+    }
+
+    const STALE_SIGNAL: &str = "SignalId refers to a disposed signal";
+    const STALE_EFFECT: &str = "EffectId refers to a disposed effect";
+    const STALE_SCOPE: &str = "ScopeId refers to a disposed scope";
+
+    /// Pushes its name to a shared log when dropped.
+    struct Logged {
+        name: &'static str,
+        log: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Drop for Logged {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push(self.name);
+        }
+    }
+
+    /// Counts its drops and optionally panics when dropped outside an unwind.
+    struct Counted {
+        drops: Rc<Cell<u32>>,
+        panic: Option<&'static str>,
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+            if let Some(message) = self.panic {
+                if !std::thread::panicking() {
+                    panic!("{message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_created_in_a_scope_belong_to_it_and_are_freed_with_it() {
+        let mut rt = Runtime::new();
+        let root_signal = rt.create_signal(1_i64);
+        let scope = rt.create_scope(None);
+        let (signal, memo, effect) = rt.run_in_scope(scope, |rt| {
+            let signal = rt.create_signal(2_i64);
+            let memo = rt.create_memo(move |rt| *rt.get(signal) + 1);
+            let effect = rt.create_effect(move |rt| {
+                let _ = *rt.get(signal);
+            });
+            (signal, memo, effect)
+        });
+        assert!(rt.is_scope_alive(scope));
+        assert_eq!(*rt.get(memo), 3);
+
+        rt.dispose_scope(scope);
+
+        assert!(!rt.is_scope_alive(scope));
+        assert_eq!(*rt.get(root_signal), 1);
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(signal);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(memo);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(panic_message(|| rt.dispose_effect(effect)), STALE_EFFECT);
+    }
+
+    #[test]
+    fn create_scope_without_parent_nests_under_the_current_scope() {
+        let mut rt = Runtime::new();
+        let outer = rt.create_scope(None);
+        let inner = rt.run_in_scope(outer, |rt| rt.create_scope(None));
+        let sibling = rt.create_scope(None);
+        let explicit = rt.run_in_scope(sibling, |rt| rt.create_scope(Some(outer)));
+
+        rt.dispose_scope(outer);
+
+        assert!(!rt.is_scope_alive(inner));
+        assert!(!rt.is_scope_alive(explicit));
+        assert!(rt.is_scope_alive(sibling));
+        rt.dispose_scope(sibling);
+        assert!(!rt.is_scope_alive(sibling));
+    }
+
+    #[test]
+    fn run_in_scope_restores_the_previous_scope_on_return_and_on_unwind() {
+        let mut rt = Runtime::new();
+        let a = rt.create_scope(None);
+        let b = rt.create_scope(None);
+        let (in_a, in_b, after_inner) = rt.run_in_scope(a, |rt| {
+            let in_a = rt.create_signal(1_i64);
+            let in_b = rt.run_in_scope(b, |rt| rt.create_signal(2_i64));
+            let after_inner = rt.create_signal(3_i64);
+            (in_a, in_b, after_inner)
+        });
+        let message = panic_message(|| {
+            rt.run_in_scope(a, |_| {
+                panic!("callback failure");
+            });
+        });
+        assert_eq!(message, "callback failure");
+        assert!(!rt.is_poisoned());
+        assert_eq!(rt.current_scope(), scope::ROOT_SCOPE);
+        let in_root = rt.create_signal(4_i64);
+
+        rt.dispose_scope(a);
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(in_a);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(after_inner);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(*rt.get(in_b), 2);
+        assert_eq!(*rt.get(in_root), 4);
+        rt.dispose_scope(b);
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(in_b);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(*rt.get(in_root), 4);
+    }
+
+    #[test]
+    fn effect_created_nodes_join_the_effect_owner_not_the_scope_that_started_the_flush() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let flush_scope = rt.create_scope(None);
+        let owner_scope = rt.create_scope(None);
+        let created: Rc<RefCell<Vec<SignalId<i64>>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&created);
+        rt.run_in_scope(owner_scope, |rt| {
+            rt.create_effect(move |rt| {
+                let value = *rt.get(trigger);
+                if value > 0 {
+                    let child = rt.create_scope(None);
+                    sink.borrow_mut().push(rt.create_signal(value));
+                    sink.borrow_mut()
+                        .push(rt.run_in_scope(child, |rt| rt.create_signal(-value)));
+                }
+            });
+        });
+
+        rt.run_in_scope(flush_scope, |rt| rt.set(trigger, 7));
+        let (plain, nested) = (created.borrow()[0], created.borrow()[1]);
+
+        rt.dispose_scope(flush_scope);
+        assert_eq!(*rt.get(plain), 7);
+        assert_eq!(*rt.get(nested), -7);
+        rt.dispose_scope(owner_scope);
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(plain);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(nested);
+            }),
+            STALE_SIGNAL
+        );
+    }
+
+    #[test]
+    fn memo_created_nodes_join_the_memo_owner_not_the_scope_that_pulled_it() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let pull_scope = rt.create_scope(None);
+        let owner_scope = rt.create_scope(None);
+        let created: Rc<RefCell<Vec<SignalId<i64>>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&created);
+        let memo = rt.run_in_scope(owner_scope, |rt| {
+            rt.create_memo(move |rt| {
+                let value = *rt.get(trigger);
+                sink.borrow_mut().push(rt.create_signal(value));
+                value
+            })
+        });
+        rt.set(trigger, 5);
+
+        assert_eq!(rt.run_in_scope(pull_scope, |rt| *rt.get(memo)), 5);
+        assert_eq!(created.borrow().len(), 2);
+        rt.dispose_scope(pull_scope);
+        let latest = created.borrow()[1];
+        assert_eq!(*rt.get(latest), 5);
+        rt.dispose_scope(owner_scope);
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(latest);
+            }),
+            STALE_SIGNAL
+        );
+    }
+
+    #[test]
+    fn disposal_runs_descendants_first_then_effects_memos_signals_then_the_scope() {
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let parent = rt.create_scope(None);
+        let child = rt.create_scope(Some(parent));
+        for (scope, names) in [
+            (parent, ["p.effect", "p.memo", "p.signal"]),
+            (child, ["c.effect", "c.memo", "c.signal"]),
+        ] {
+            // Create in the reverse of the disposal order to prove the order is by kind.
+            rt.run_in_scope(scope, |rt| {
+                let signal_log = Logged {
+                    name: names[2],
+                    log: Rc::clone(&log),
+                };
+                rt.create_signal(signal_log);
+                let memo_log = Logged {
+                    name: names[1],
+                    log: Rc::clone(&log),
+                };
+                rt.create_memo(move |rt| {
+                    let _ = &memo_log;
+                    *rt.get(trigger)
+                });
+                let effect_log = Logged {
+                    name: names[0],
+                    log: Rc::clone(&log),
+                };
+                rt.create_effect(move |rt| {
+                    let _ = &effect_log;
+                    let _ = *rt.get(trigger);
+                });
+            });
+        }
+        assert!(log.borrow().is_empty());
+
+        rt.dispose_scope(parent);
+
+        assert_eq!(
+            *log.borrow(),
+            ["c.effect", "c.memo", "c.signal", "p.effect", "p.memo", "p.signal"]
+        );
+        assert!(!rt.is_scope_alive(parent) && !rt.is_scope_alive(child));
+    }
+
+    #[test]
+    fn disposing_a_scope_chain_of_100000_scopes_needs_no_recursion() {
+        const DEPTH: usize = 100_000;
+        let mut rt = Runtime::new();
+        let first = rt.create_scope(None);
+        let mut last = first;
+        for _ in 1..DEPTH {
+            last = rt.create_scope(Some(last));
+        }
+        rt.run_in_scope(last, |rt| {
+            let signal = rt.create_signal(1_i64);
+            rt.create_memo(move |rt| *rt.get(signal));
+        });
+        assert_eq!(rt.test_arena_lens().2, DEPTH + 1);
+
+        rt.dispose_scope(first);
+
+        assert!(!rt.is_scope_alive(first) && !rt.is_scope_alive(last));
+        assert_eq!(rt.test_free_lens().2, DEPTH);
+        // Dropping the runtime releases the free arena without recursion as well.
+        let again = rt.create_scope(None);
+        let mut tail = again;
+        for _ in 1..DEPTH {
+            tail = rt.create_scope(Some(tail));
+        }
+        assert_eq!(rt.test_arena_lens().2, DEPTH + 1);
+        drop(rt);
+    }
+
+    #[test]
+    fn disposing_one_child_scope_keeps_its_siblings_and_parent_intact() {
+        let mut rt = Runtime::new();
+        let parent = rt.create_scope(None);
+        let children: Vec<ScopeId> = (0..5).map(|_| rt.create_scope(Some(parent))).collect();
+
+        rt.dispose_scope(children[1]);
+        rt.dispose_scope(children[4]);
+        assert!(rt.is_scope_alive(parent));
+        for (i, child) in children.iter().enumerate() {
+            assert_eq!(rt.is_scope_alive(*child), i != 1 && i != 4);
+        }
+        let late = rt.create_scope(Some(parent));
+        rt.dispose_scope(parent);
+        assert!(children.iter().all(|c| !rt.is_scope_alive(*c)));
+        assert!(!rt.is_scope_alive(late));
+    }
+
+    #[test]
+    fn create_dispose_cycles_keep_arena_and_free_list_lengths_constant() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let mut after_first = None;
+        for i in 0..1_000_i64 {
+            let scope = rt.create_scope(None);
+            rt.run_in_scope(scope, |rt| {
+                let signal = rt.create_signal(i);
+                let memo = rt.create_memo(move |rt| *rt.get(signal) + 1);
+                rt.create_effect(move |rt| {
+                    let _ = *rt.get(memo);
+                    let _ = *rt.get(trigger);
+                });
+            });
+            rt.set(trigger, i + 1);
+            rt.dispose_scope(scope);
+            let lens = (
+                rt.test_arena_lens(),
+                rt.test_free_lens(),
+                rt.test_deferred_lens(),
+            );
+            match after_first {
+                None => after_first = Some(lens),
+                Some(expected) => assert_eq!(lens, expected, "cycle {i}"),
+            }
+        }
+        assert_eq!(after_first.unwrap().0, (3, 1, 2));
+        assert_eq!(after_first.unwrap().1, (2, 1, 1));
+        assert_eq!(after_first.unwrap().2, (0, 0, 0));
+    }
+
+    #[test]
+    fn freed_slots_are_reused_last_freed_first_used() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        let freed: Vec<usize> = rt.run_in_scope(scope, |rt| {
+            (0..3).map(|i| rt.create_signal(i as i64).index).collect()
+        });
+        let effects: Vec<usize> = rt.run_in_scope(scope, |rt| {
+            (0..2).map(|_| rt.create_effect(|_| {}).index).collect()
+        });
+        let scope_index = scope.index;
+        rt.dispose_scope(scope);
+
+        let reused: Vec<usize> = (0..3).map(|i| rt.create_signal(i as i64).index).collect();
+        assert_eq!(reused, [freed[2], freed[1], freed[0]]);
+        let reused_effects: Vec<usize> = (0..2).map(|_| rt.create_effect(|_| {}).index).collect();
+        assert_eq!(reused_effects, [effects[1], effects[0]]);
+        let next_scope = rt.create_scope(None);
+        assert_eq!(next_scope.index, scope_index);
+        assert_ne!(next_scope.generation, scope.generation);
+        // The free lists are drained before the arenas grow.
+        let before = rt.test_arena_lens();
+        rt.create_signal(0_i64);
+        assert_eq!(rt.test_arena_lens().0, before.0 + 1);
+    }
+
+    #[test]
+    fn slots_freed_in_a_batch_or_a_flush_are_reused_only_after_it_ends() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        let freed = rt.run_in_scope(scope, |rt| rt.create_signal(1_i64).index);
+        rt.batch(|rt| {
+            rt.dispose_scope(scope);
+            assert_eq!(rt.test_deferred_lens().0, 1);
+            assert_eq!(rt.test_free_lens().0, 0);
+            let during = rt.create_signal(2_i64);
+            assert_ne!(
+                during.index, freed,
+                "slot must not be reused inside the batch"
+            );
+        });
+        assert_eq!(rt.test_deferred_lens(), (0, 0, 0));
+        assert_eq!(rt.create_signal(3_i64).index, freed);
+
+        // The same inside a flush started by `set`.
+        let trigger = rt.create_signal(0_i64);
+        let scope = rt.create_scope(None);
+        let freed = rt.run_in_scope(scope, |rt| rt.create_signal(1_i64).index);
+        let observed = Rc::new(Cell::new(usize::MAX));
+        let seen = Rc::clone(&observed);
+        rt.create_effect(move |rt| {
+            if *rt.get(trigger) == 1 {
+                rt.dispose_scope(scope);
+                assert_eq!(rt.test_free_lens().0, 0);
+                seen.set(rt.create_signal(9_i64).index);
+            }
+        });
+        rt.set(trigger, 1);
+        assert_ne!(observed.get(), usize::MAX);
+        assert_ne!(
+            observed.get(),
+            freed,
+            "slot must not be reused inside the flush"
+        );
+        assert_eq!(rt.test_deferred_lens(), (0, 0, 0));
+        assert_eq!(rt.create_signal(4_i64).index, freed);
+    }
+
+    #[test]
+    fn queued_effect_of_a_disposed_scope_never_runs_and_its_slot_waits_for_the_batch_end() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let scope = rt.create_scope(None);
+        let doomed_runs = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&doomed_runs);
+        let doomed = rt.run_in_scope(scope, |rt| {
+            rt.create_effect(move |rt| {
+                let _ = *rt.get(trigger);
+                counter.set(counter.get() + 1);
+            })
+        });
+        assert_eq!(doomed_runs.get(), 1);
+
+        let fresh_runs = Rc::new(Cell::new(0_u32));
+        let fresh_counter = Rc::clone(&fresh_runs);
+        let fresh_index = rt.batch(|rt| {
+            rt.set(trigger, 1);
+            assert!(rt.pending_effects.contains(&doomed.index));
+            rt.dispose_scope(scope);
+            assert_eq!(rt.test_deferred_lens().1, 1);
+            let fresh = rt.create_effect(move |_| fresh_counter.set(fresh_counter.get() + 1));
+            fresh.index
+        });
+        assert_ne!(fresh_index, doomed.index);
+        assert_eq!(
+            doomed_runs.get(),
+            1,
+            "a queued effect of a disposed scope must not run"
+        );
+        assert_eq!(fresh_runs.get(), 1);
+        assert_eq!(rt.test_deferred_lens(), (0, 0, 0));
+
+        // The slot is reused afterwards and only the new occupant reacts to later writes.
+        let third_runs = Rc::new(Cell::new(0_u32));
+        let third_counter = Rc::clone(&third_runs);
+        let third = rt.create_effect(move |rt| {
+            let _ = *rt.get(trigger);
+            third_counter.set(third_counter.get() + 1);
+        });
+        assert_eq!(third.index, doomed.index);
+        rt.set(trigger, 2);
+        assert_eq!(doomed_runs.get(), 1);
+        assert_eq!(third_runs.get(), 2);
+    }
+
+    #[test]
+    fn stale_signal_and_memo_handles_panic_in_every_handle_taking_function() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        let (signal, memo) = rt.run_in_scope(scope, |rt| {
+            let signal = rt.create_signal(1_i64);
+            let memo = rt.create_memo(move |rt| *rt.get(signal));
+            (signal, memo)
+        });
+        rt.dispose_scope(scope);
+        let reused = rt.create_signal(5_i64);
+        let reused_memo_slot = rt.create_signal(6_i64);
+        assert_eq!(
+            reused.index, signal.index,
+            "the last freed slot is reused first"
+        );
+        assert_eq!(reused_memo_slot.index, memo.index);
+
+        for _ in 0..2 {
+            assert_eq!(
+                panic_message(|| {
+                    let _ = rt.get(signal);
+                }),
+                STALE_SIGNAL
+            );
+            assert_eq!(
+                panic_message(|| {
+                    let _ = rt.get(memo);
+                }),
+                STALE_SIGNAL
+            );
+            assert_eq!(panic_message(|| rt.set(signal, 2)), STALE_SIGNAL);
+            assert_eq!(panic_message(|| rt.is_memo_dirty(memo)), STALE_SIGNAL);
+            assert_eq!(panic_message(|| rt.dispose_memo(memo)), STALE_SIGNAL);
+            assert_eq!(panic_message(|| rt.dispose_memo(signal)), STALE_SIGNAL);
+            assert_eq!(
+                panic_message(|| rt.create_memo_with_deps(&[signal.untyped()], |_| 0_i64)),
+                STALE_SIGNAL
+            );
+            assert_eq!(
+                panic_message(|| rt.create_memo_with_deps_eq(&[memo.untyped()], |_| 0_i64)),
+                STALE_SIGNAL
+            );
+            assert!(!rt.is_poisoned(), "API errors never poison the runtime");
+            // The slot's new occupant is untouched.
+            assert_eq!(*rt.get(reused), 5);
+            assert_eq!(*rt.get(reused_memo_slot), 6);
+        }
+        assert_eq!(rt.test_arena_lens().0, 2);
+    }
+
+    #[test]
+    fn stale_handle_set_releases_the_rejected_value() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        let signal = rt.run_in_scope(scope, |rt| {
+            rt.create_signal(Counted {
+                drops: Rc::new(Cell::new(0)),
+                panic: None,
+            })
+        });
+        rt.dispose_scope(scope);
+        let drops = Rc::new(Cell::new(0));
+        let rejected = Counted {
+            drops: Rc::clone(&drops),
+            panic: None,
+        };
+        assert_eq!(panic_message(|| rt.set(signal, rejected)), STALE_SIGNAL);
+        assert_eq!(drops.get(), 1);
+        assert!(!rt.is_poisoned());
+
+        // A panicking destructor of the rejected value poisons but does not mask the API error.
+        let drops = Rc::new(Cell::new(0));
+        let rejected = Counted {
+            drops: Rc::clone(&drops),
+            panic: Some("rejected value drop"),
+        };
+        assert_eq!(panic_message(|| rt.set(signal, rejected)), STALE_SIGNAL);
+        assert_eq!(drops.get(), 1);
+        assert!(rt.is_poisoned());
+    }
+
+    #[test]
+    fn stale_static_dependency_rejects_the_memo_and_drops_its_closure() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        let signal = rt.run_in_scope(scope, |rt| rt.create_signal(1_i64));
+        rt.dispose_scope(scope);
+        let drops = Rc::new(Cell::new(0));
+        let capture = Counted {
+            drops: Rc::clone(&drops),
+            panic: None,
+        };
+        let before = rt.test_arena_lens();
+
+        let message = panic_message(|| {
+            rt.create_memo_with_deps(&[signal.untyped()], move |_| {
+                let _ = &capture;
+                0_i64
+            })
+        });
+
+        assert_eq!(message, STALE_SIGNAL);
+        assert_eq!(drops.get(), 1);
+        assert_eq!(rt.test_arena_lens(), before);
+        assert!(!rt.is_poisoned());
+    }
+
+    #[test]
+    fn stale_effect_and_scope_handles_panic_in_every_handle_taking_function() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        let effect = rt.run_in_scope(scope, |rt| rt.create_effect(|_| {}));
+        rt.dispose_scope(scope);
+        let reused = rt.create_effect(|_| {});
+        assert_eq!(reused.index, effect.index);
+
+        assert_eq!(panic_message(|| rt.dispose_effect(effect)), STALE_EFFECT);
+        rt.dispose_effect(reused);
+
+        let drops = Rc::new(Cell::new(0));
+        let capture = Counted {
+            drops: Rc::clone(&drops),
+            panic: None,
+        };
+        let ran = Rc::new(Cell::new(false));
+        let ran_flag = Rc::clone(&ran);
+        let message = panic_message(|| {
+            rt.run_in_scope(scope, move |_| {
+                let _ = &capture;
+                ran_flag.set(true);
+            })
+        });
+        assert_eq!(message, STALE_SCOPE);
+        assert!(!ran.get(), "the callback must not run for a stale scope");
+        assert_eq!(drops.get(), 1, "the rejected callback is dropped");
+        assert_eq!(panic_message(|| rt.create_scope(Some(scope))), STALE_SCOPE);
+        assert_eq!(panic_message(|| rt.dispose_scope(scope)), STALE_SCOPE);
+
+        // The slot of the disposed scope is reused; the old id still reports dead.
+        let next = rt.create_scope(None);
+        assert_eq!(next.index, scope.index);
+        assert!(!rt.is_scope_alive(scope));
+        assert!(rt.is_scope_alive(next));
+        assert_eq!(panic_message(|| rt.dispose_scope(scope)), STALE_SCOPE);
+        assert!(rt.is_scope_alive(next));
+        assert!(!rt.is_poisoned());
+    }
+
+    #[test]
+    fn scope_functions_reject_ids_from_another_runtime() {
+        let mut rt1 = Runtime::new();
+        let mut rt2 = Runtime::new();
+        let scope = rt1.create_scope(None);
+        let effect = rt1.create_effect(|_| {});
+        assert!(panic_message(|| rt2.is_scope_alive(scope)).contains("different Runtime"));
+        assert!(panic_message(|| rt2.dispose_scope(scope)).contains("different Runtime"));
+        assert!(panic_message(|| rt2.create_scope(Some(scope))).contains("different Runtime"));
+        assert!(panic_message(|| rt2.run_in_scope(scope, |_| ())).contains("different Runtime"));
+        assert!(panic_message(|| rt2.dispose_effect(effect)).contains("different Runtime"));
+        assert!(!rt2.is_poisoned());
+        assert!(rt1.is_scope_alive(scope));
+    }
+
+    #[test]
+    fn reused_slot_never_validates_old_records_or_loses_new_subscribers() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let scope = rt.create_scope(None);
+        let old = rt.run_in_scope(scope, |rt| rt.create_signal(10_i64));
+        // `parity` recomputes equal when `trigger` changes by an even amount.
+        let parity = rt.create_memo_eq(move |rt| *rt.get(trigger) % 2);
+        let reads_old = Rc::new(Cell::new(true));
+        let runs = Rc::new(Cell::new(0_u32));
+        let (flag, counter) = (Rc::clone(&reads_old), Rc::clone(&runs));
+        let dependent = rt.create_memo(move |rt| {
+            counter.set(counter.get() + 1);
+            let base = *rt.get(parity);
+            if flag.get() {
+                base + *rt.get(old)
+            } else {
+                base
+            }
+        });
+        assert_eq!(*rt.get(dependent), 10);
+        assert_eq!(runs.get(), 1);
+
+        rt.dispose_scope(scope);
+        let new = rt.create_signal(10_i64);
+        assert_eq!(new.index, old.index, "the slot is reused");
+        assert_ne!(new.generation, old.generation);
+        assert_eq!(
+            rt.signals[new.index].version, 0,
+            "the new occupant reports the version the old record saw"
+        );
+        let new_seen = Rc::new(Cell::new(0_i64));
+        let seen = Rc::clone(&new_seen);
+        rt.create_effect(move |rt| seen.set(*rt.get(new)));
+        let new_memo = rt.create_memo(move |rt| *rt.get(new) * 2);
+        assert_eq!(*rt.get(new_memo), 20);
+
+        // 1. The old handle is stale even though its slot is occupied again.
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(old);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(panic_message(|| rt.set(old, 1)), STALE_SIGNAL);
+        // 2. The dependent keeps its cache and is not notified by the disposal.
+        assert!(!rt.is_memo_dirty(dependent));
+        assert_eq!(*rt.get(dependent), 10);
+        assert_eq!(runs.get(), 1);
+        // 3. When it is validated, the old source counts as changed although `parity` is equal
+        //    and the new occupant has the recorded version.
+        reads_old.set(false);
+        rt.set(trigger, 2);
+        assert_eq!(*rt.get(parity), 0);
+        assert!(rt.is_memo_dirty(dependent));
+        assert_eq!(*rt.get(dependent), 0);
+        assert_eq!(
+            runs.get(),
+            2,
+            "the dependent recomputed instead of validating"
+        );
+        // 4. The cleanup of the old dependent record left the new occupant's subscribers alone.
+        assert!(rt.signals[new.index]
+            .memo_subscribers
+            .contains(&new_memo.index));
+        assert_eq!(rt.signals[new.index].effect_subscribers.len(), 1);
+        rt.dispose_memo(dependent);
+        assert!(rt.signals[new.index]
+            .memo_subscribers
+            .contains(&new_memo.index));
+        rt.set(new, 11);
+        assert_eq!(new_seen.get(), 11);
+        assert_eq!(*rt.get(new_memo), 22);
+    }
+
+    #[test]
+    fn effect_outside_the_scope_runs_instead_of_validating_against_a_freed_source() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let scope = rt.create_scope(None);
+        let old = rt.run_in_scope(scope, |rt| rt.create_signal(1_i64));
+        let parity = rt.create_memo_eq(move |rt| *rt.get(trigger) % 2);
+        let reads_old = Rc::new(Cell::new(true));
+        let runs = Rc::new(Cell::new(0_u32));
+        let (flag, counter) = (Rc::clone(&reads_old), Rc::clone(&runs));
+        rt.create_effect(move |rt| {
+            counter.set(counter.get() + 1);
+            let _ = *rt.get(parity);
+            if flag.get() {
+                let _ = *rt.get(old);
+            }
+        });
+        assert_eq!(runs.get(), 1);
+
+        rt.dispose_scope(scope);
+        let _new = rt.create_signal(1_i64);
+        assert_eq!(runs.get(), 1, "the disposal does not notify the effect");
+        reads_old.set(false);
+        rt.set(trigger, 2);
+        assert_eq!(runs.get(), 2, "the freed source counts as changed");
+        rt.set(trigger, 4);
+        assert_eq!(
+            runs.get(),
+            2,
+            "the refreshed effect validates normally again"
+        );
+    }
+
+    #[test]
+    fn dependent_that_reads_a_stale_handle_panics_and_poisons_only_when_it_recomputes() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let scope = rt.create_scope(None);
+        let old = rt.run_in_scope(scope, |rt| rt.create_signal(1_i64));
+        let dependent = rt.create_memo(move |rt| *rt.get(trigger) + *rt.get(old));
+        assert_eq!(*rt.get(dependent), 1);
+
+        rt.dispose_scope(scope);
+        assert_eq!(*rt.get(dependent), 1, "cached value stays readable");
+        assert!(!rt.is_poisoned());
+        rt.set(trigger, 1);
+        let message = panic_message(|| {
+            let _ = rt.get(dependent);
+        });
+        assert_eq!(message, STALE_SIGNAL);
+        assert!(rt.is_poisoned());
+    }
+
+    #[test]
+    fn stale_get_inside_an_effect_poisons_the_runtime() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let scope = rt.create_scope(None);
+        let old = rt.run_in_scope(scope, |rt| rt.create_signal(1_i64));
+        rt.create_effect(move |rt| {
+            if *rt.get(trigger) > 0 {
+                let _ = *rt.get(old);
+            }
+        });
+        rt.dispose_scope(scope);
+
+        assert_eq!(panic_message(|| rt.set(trigger, 1)), STALE_SIGNAL);
+        assert!(rt.is_poisoned());
+    }
+
+    #[test]
+    fn dispose_scope_refuses_unsafe_states_without_changing_anything() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let target = rt.create_scope(None);
+        let child = rt.create_scope(Some(target));
+        let signal = rt.run_in_scope(target, |rt| rt.create_signal(3_i64));
+        let snapshot = |rt: &Runtime| {
+            (
+                rt.test_arena_lens(),
+                rt.test_free_lens(),
+                rt.test_deferred_lens(),
+                rt.is_scope_alive(target),
+                rt.is_scope_alive(child),
+            )
+        };
+        let before = snapshot(&rt);
+
+        // The scope is current.
+        let message = rt.run_in_scope(target, |rt| panic_message(|| rt.dispose_scope(target)));
+        assert!(
+            message.contains("current through `run_in_scope`"),
+            "{message}"
+        );
+        // A descendant is current.
+        let message = rt.run_in_scope(child, |rt| panic_message(|| rt.dispose_scope(target)));
+        assert!(
+            message.contains("current through `run_in_scope`"),
+            "{message}"
+        );
+        // An unrelated scope entered from inside the target does not make the target
+        // disposable: the target is still on the scope stack.
+        let message = rt.run_in_scope(target, |rt| {
+            let other = rt.create_scope(Some(target));
+            rt.run_in_scope(other, |rt| panic_message(|| rt.dispose_scope(target)))
+        });
+        assert!(
+            message.contains("current through `run_in_scope`"),
+            "{message}"
+        );
+        let (now, then) = (snapshot(&rt).0, before.0);
+        assert_eq!((now.0, now.1), (then.0, then.1));
+
+        // A memo is computing.
+        let memo = rt.create_memo(move |rt| {
+            let message = panic_message(|| rt.dispose_scope(target));
+            assert!(message.contains("computing a derived memo"), "{message}");
+            *rt.get(trigger)
+        });
+        assert_eq!(*rt.get(memo), 0);
+        assert!(!rt.is_poisoned());
+
+        // An effect owned by the scope, or by one of its descendants, is running.
+        let seen: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        for owner in [target, child] {
+            let sink = Rc::clone(&seen);
+            rt.run_in_scope(owner, |rt| {
+                rt.create_effect(move |rt| {
+                    if *rt.get(trigger) > 0 {
+                        sink.borrow_mut()
+                            .push(panic_message(|| rt.dispose_scope(target)));
+                    }
+                });
+            });
+        }
+        rt.set(trigger, 1);
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 2);
+        assert!(seen
+            .iter()
+            .all(|message| message.contains("owns a running effect")));
+
+        assert!(!rt.is_poisoned());
+        assert!(rt.is_scope_alive(target) && rt.is_scope_alive(child));
+        assert_eq!(*rt.get(signal), 3);
+        assert!(rt.scope_stack.is_empty());
+        // Nothing was freed by any refusal.
+        assert_eq!(rt.test_free_lens(), before.1);
+        assert_eq!(rt.test_deferred_lens(), before.2);
+        rt.dispose_scope(target);
+        assert!(!rt.is_scope_alive(target) && !rt.is_scope_alive(child));
+    }
+
+    #[test]
+    fn effect_may_dispose_an_unrelated_scope_while_it_runs() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let victim = rt.create_scope(None);
+        let victim_signal = rt.run_in_scope(victim, |rt| rt.create_signal(1_i64));
+        rt.create_effect(move |rt| {
+            if *rt.get(trigger) == 1 {
+                rt.dispose_scope(victim);
+            }
+        });
+        rt.set(trigger, 1);
+        assert!(!rt.is_scope_alive(victim));
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(victim_signal);
+            }),
+            STALE_SIGNAL
+        );
+        assert!(!rt.is_poisoned());
+    }
+
+    #[test]
+    fn explicit_disposal_keeps_the_slot_until_the_owner_scope_is_disposed() {
+        let mut rt = Runtime::new();
+        let source = rt.create_signal(1_i64);
+        let root_memo = rt.create_memo(move |rt| *rt.get(source) + 1);
+        let root_effect = rt.create_effect(move |rt| {
+            let _ = *rt.get(source);
+        });
+        let scope = rt.create_scope(None);
+        let (memo, effect) = rt.run_in_scope(scope, |rt| {
+            (
+                rt.create_memo(move |rt| *rt.get(source) * 10),
+                rt.create_effect(move |rt| {
+                    let _ = *rt.get(source);
+                }),
+            )
+        });
+        let lens = rt.test_arena_lens();
+
+        rt.dispose_memo(memo);
+        rt.dispose_effect(effect);
+        rt.dispose_memo(root_memo);
+        rt.dispose_effect(root_effect);
+        // A disposed memo stays readable with its cached value.
+        rt.set(source, 5);
+        assert_eq!(*rt.get(memo), 10);
+        assert_eq!(*rt.get(root_memo), 2);
+        assert_eq!(rt.test_arena_lens(), lens);
+        assert_eq!(rt.test_free_lens(), (0, 0, 0));
+
+        rt.dispose_scope(scope);
+        assert_eq!(rt.test_free_lens(), (1, 1, 1));
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(memo);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(panic_message(|| rt.dispose_effect(effect)), STALE_EFFECT);
+        // The root scope's nodes are never reclaimed.
+        assert_eq!(*rt.get(root_memo), 2);
+        rt.dispose_effect(root_effect);
+    }
+
+    #[test]
+    fn slot_at_the_maximum_generation_is_retired_and_never_reused() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        let mut signal = rt.run_in_scope(scope, |rt| rt.create_signal(1_i64));
+        rt.signals[signal.index].generation = u64::MAX;
+        signal.generation = u64::MAX;
+        let retired_index = signal.index;
+
+        rt.dispose_scope(scope);
+
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(signal);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(rt.test_free_lens().0, 0);
+        let next = rt.create_signal(2_i64);
+        assert_ne!(next.index, retired_index);
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(signal);
+            }),
+            STALE_SIGNAL
+        );
+        assert_eq!(*rt.get(next), 2);
+    }
+
+    #[test]
+    fn panicking_drop_in_dispose_scope_poisons_resumes_the_first_panic_and_keeps_the_rest() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        let first = Rc::new(Cell::new(0));
+        let second = Rc::new(Cell::new(0));
+        let third = Rc::new(Cell::new(0));
+        rt.run_in_scope(scope, |rt| {
+            for (drops, panic) in [
+                (&first, Some("first drop")),
+                (&second, Some("second drop")),
+                (&third, None),
+            ] {
+                rt.create_signal(Counted {
+                    drops: Rc::clone(drops),
+                    panic,
+                });
+            }
+        });
+
+        assert_eq!(panic_message(|| rt.dispose_scope(scope)), "first drop");
+
+        assert!(rt.is_poisoned());
+        assert_eq!((first.get(), second.get(), third.get()), (1, 0, 0));
+        assert!(rt.active_stack.is_empty() && rt.scope_stack.is_empty());
+        assert!(panic_message(|| rt.create_scope(None)).contains("poisoned"));
+        assert!(panic_message(|| rt.dispose_scope(scope)).contains("poisoned"));
+        // Unreleased resources are released when the runtime is dropped, and the drop panic of
+        // the remaining resource resumes there.
+        let message = panic_message(|| drop(rt));
+        assert_eq!(message, "second drop");
+        assert_eq!((first.get(), second.get(), third.get()), (1, 1, 1));
+    }
+
+    #[test]
+    fn panicking_closure_and_value_drops_of_one_memo_are_both_released_first_panic_wins() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        let closure_drops = Rc::new(Cell::new(0));
+        let value_drops = Rc::new(Cell::new(0));
+        let (capture, value_counter) = (
+            Counted {
+                drops: Rc::clone(&closure_drops),
+                panic: Some("closure drop"),
+            },
+            Rc::clone(&value_drops),
+        );
+        rt.run_in_scope(scope, |rt| {
+            rt.create_memo(move |_| {
+                let _ = &capture;
+                Counted {
+                    drops: Rc::clone(&value_counter),
+                    panic: Some("value drop"),
+                }
+            });
+        });
+
+        assert_eq!(panic_message(|| rt.dispose_scope(scope)), "closure drop");
+
+        assert!(rt.is_poisoned());
+        assert_eq!((closure_drops.get(), value_drops.get()), (1, 1));
+        // Nothing is left for the runtime drop to release or to panic about.
+        drop(rt);
+        assert_eq!((closure_drops.get(), value_drops.get()), (1, 1));
+    }
+
+    #[test]
+    fn equal_recomputation_keeps_the_version_and_skips_downstream_memo_and_effect() {
+        let mut rt = Runtime::new();
+        let source = rt.create_signal(1_i64);
+        let eq_runs = Rc::new(Cell::new(0_u32));
+        let down_runs = Rc::new(Cell::new(0_u32));
+        let effect_runs = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&eq_runs);
+        let bucket = rt.create_memo_eq(move |rt| {
+            counter.set(counter.get() + 1);
+            *rt.get(source) / 10
+        });
+        let counter = Rc::clone(&down_runs);
+        let downstream = rt.create_memo(move |rt| {
+            counter.set(counter.get() + 1);
+            *rt.get(bucket) + 100
+        });
+        let counter = Rc::clone(&effect_runs);
+        let observed = Rc::new(Cell::new(0_i64));
+        let seen = Rc::clone(&observed);
+        rt.create_effect(move |rt| {
+            counter.set(counter.get() + 1);
+            seen.set(*rt.get(downstream));
+        });
+        assert_eq!(
+            (eq_runs.get(), down_runs.get(), effect_runs.get()),
+            (1, 1, 1)
+        );
+        let version = rt.signals[bucket.index].version;
+
+        // Equal: the equality memo recomputes, nothing downstream runs.
+        rt.set(source, 2);
+        assert_eq!(
+            (eq_runs.get(), down_runs.get(), effect_runs.get()),
+            (2, 1, 1)
+        );
+        assert_eq!(rt.signals[bucket.index].version, version);
+        assert!(!rt.is_memo_dirty(downstream));
+        assert_eq!(*rt.get(downstream), 100);
+        assert_eq!(
+            (eq_runs.get(), down_runs.get(), effect_runs.get()),
+            (2, 1, 1)
+        );
+
+        // Unequal: the change propagates.
+        rt.set(source, 25);
+        assert_eq!(
+            (eq_runs.get(), down_runs.get(), effect_runs.get()),
+            (3, 2, 2)
+        );
+        assert_eq!(rt.signals[bucket.index].version, version + 1);
+        assert_eq!(observed.get(), 102);
+    }
+
+    #[test]
+    fn plain_memos_still_increment_the_version_on_equal_recomputation() {
+        let mut rt = Runtime::new();
+        let source = rt.create_signal(1_i64);
+        let down_runs = Rc::new(Cell::new(0_u32));
+        let bucket = rt.create_memo(move |rt| *rt.get(source) / 10);
+        let counter = Rc::clone(&down_runs);
+        let downstream = rt.create_memo(move |rt| {
+            counter.set(counter.get() + 1);
+            *rt.get(bucket)
+        });
+        assert_eq!(*rt.get(downstream), 0);
+        let version = rt.signals[bucket.index].version;
+
+        rt.set(source, 2);
+        assert_eq!(*rt.get(downstream), 0);
+
+        assert_eq!(rt.signals[bucket.index].version, version + 1);
+        assert_eq!(down_runs.get(), 2);
+    }
+
+    #[test]
+    fn equality_memo_with_static_deps_applies_the_same_cutoff() {
+        let mut rt = Runtime::new();
+        let source = rt.create_signal(1_i64);
+        let bucket =
+            rt.create_memo_with_deps_eq(&[source.untyped()], move |rt| *rt.get(source) / 10);
+        let down_runs = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&down_runs);
+        let downstream = rt.create_memo_with_deps(&[bucket.untyped()], move |rt| {
+            counter.set(counter.get() + 1);
+            *rt.get(bucket)
+        });
+        assert_eq!(*rt.get(downstream), 0);
+        let version = rt.signals[bucket.index].version;
+
+        rt.set(source, 5);
+        assert_eq!(*rt.get(downstream), 0);
+        assert_eq!(rt.signals[bucket.index].version, version);
+        assert_eq!(down_runs.get(), 1);
+
+        rt.set(source, 30);
+        assert_eq!(*rt.get(downstream), 3);
+        assert_eq!(down_runs.get(), 2);
+    }
+
+    #[test]
+    fn equality_memo_first_evaluation_always_stores_its_value() {
+        #[derive(Debug)]
+        struct AlwaysEqual(u32);
+        impl PartialEq for AlwaysEqual {
+            fn eq(&self, _: &Self) -> bool {
+                true
+            }
+        }
+        let mut rt = Runtime::new();
+        let unit = rt.create_memo_eq(|_| ());
+        assert_eq!(rt.signals[unit.index].version, 1);
+        let source = rt.create_signal(7_u32);
+        let memo = rt.create_memo_eq(move |rt| AlwaysEqual(*rt.get(source)));
+        assert_eq!(rt.get(memo).0, 7);
+        assert_eq!(rt.signals[memo.index].version, 1);
+        // Later recomputations are all "equal": the first stored value is kept.
+        rt.set(source, 8);
+        assert_eq!(rt.get(memo).0, 7);
+        assert_eq!(rt.signals[memo.index].version, 1);
+    }
+
+    #[test]
+    fn equal_recomputation_commits_the_new_dependency_edges() {
+        let mut rt = Runtime::new();
+        let flip = rt.create_signal(false);
+        let a = rt.create_signal(5_i64);
+        let b = rt.create_signal(5_i64);
+        let memo = rt.create_memo_eq(move |rt| {
+            if *rt.get(flip) {
+                *rt.get(b)
+            } else {
+                *rt.get(a)
+            }
+        });
+        assert_eq!(*rt.get(memo), 5);
+        assert!(rt.signals[a.index].memo_subscribers.contains(&memo.index));
+
+        rt.set(flip, true);
+        assert_eq!(*rt.get(memo), 5);
+
+        assert!(!rt.signals[a.index].memo_subscribers.contains(&memo.index));
+        assert!(rt.signals[b.index].memo_subscribers.contains(&memo.index));
+        assert_eq!(rt.signals[memo.index].version, 1);
+        rt.set(b, 6);
+        assert_eq!(*rt.get(memo), 6);
+        assert_eq!(rt.signals[memo.index].version, 2);
+        rt.set(a, 100);
+        assert!(!rt.is_memo_dirty(memo));
+    }
+
+    #[test]
+    fn panicking_drop_of_a_discarded_equal_value_poisons_and_resumes_its_panic() {
+        struct Tracked {
+            id: i64,
+            panic: bool,
+            drops: Rc<Cell<u32>>,
+        }
+        impl PartialEq for Tracked {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+                if self.panic && !std::thread::panicking() {
+                    panic!("discarded value drop");
+                }
+            }
+        }
+        let mut rt = Runtime::new();
+        let source = rt.create_signal(0_i64);
+        let drops = Rc::new(Cell::new(0));
+        let counter = Rc::clone(&drops);
+        let memo = rt.create_memo_eq(move |rt| {
+            let value = *rt.get(source);
+            Tracked {
+                id: value / 10,
+                // Only the recomputed value panics when it is discarded as equal.
+                panic: value > 0,
+                drops: Rc::clone(&counter),
+            }
+        });
+        assert_eq!(rt.get(memo).id, 0);
+
+        rt.set(source, 1);
+        let message = panic_message(|| {
+            let _ = rt.get(memo);
+        });
+
+        assert_eq!(message, "discarded value drop");
+        assert!(rt.is_poisoned());
+        assert_eq!(
+            drops.get(),
+            1,
+            "the equal replacement was dropped, the cache was kept"
+        );
+        assert!(rt.computing_memos.is_empty() && rt.checking_memos.is_empty());
+        drop(rt);
+        assert_eq!(drops.get(), 2);
+    }
+
+    #[test]
+    fn panicking_equality_comparison_poisons_and_resumes_its_panic() {
+        struct Fragile(i64);
+        impl PartialEq for Fragile {
+            fn eq(&self, _: &Self) -> bool {
+                panic!("comparison failed");
+            }
+        }
+        let mut rt = Runtime::new();
+        let source = rt.create_signal(0_i64);
+        let memo = rt.create_memo_eq(move |rt| Fragile(*rt.get(source)));
+        assert_eq!(rt.get(memo).0, 0);
+
+        rt.set(source, 1);
+        assert_eq!(
+            panic_message(|| {
+                let _ = rt.get(memo);
+            }),
+            "comparison failed"
+        );
+        assert!(rt.is_poisoned());
+        assert!(rt.active_stack.is_empty() && rt.computing_memos.is_empty());
+    }
+
+    #[test]
+    fn dirty_memo_in_a_reused_slot_is_not_run_when_a_static_dependency_edge_is_validated() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let scope = rt.create_scope(None);
+        let old = rt.run_in_scope(scope, |rt| rt.create_memo(move |rt| *rt.get(trigger)));
+        let dependent_runs = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&dependent_runs);
+        // The dependent never reads the stale handle; only the declared edge refers to it.
+        let dependent = rt.create_memo_with_deps(&[old.untyped()], move |rt| {
+            counter.set(counter.get() + 1);
+            *rt.get(trigger) + 1000
+        });
+        rt.dispose_scope(scope);
+        let replacement_runs = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&replacement_runs);
+        let replacement = rt.create_memo(move |rt| {
+            counter.set(counter.get() + 1);
+            *rt.get(trigger) + 1
+        });
+        assert_eq!(
+            replacement.index, old.index,
+            "the memo reuses the freed slot"
+        );
+        assert_eq!((dependent_runs.get(), replacement_runs.get()), (1, 1));
+
+        rt.set(trigger, 5);
+        assert!(rt.is_memo_dirty(dependent) && rt.is_memo_dirty(replacement));
+        assert_eq!(*rt.get(dependent), 1005);
+
+        assert_eq!(dependent_runs.get(), 2);
+        assert_eq!(
+            replacement_runs.get(),
+            1,
+            "validating the old edge must not pull the occupant"
+        );
+        assert!(rt.is_memo_dirty(replacement));
+        assert_eq!(*rt.get(replacement), 6);
+        assert_eq!(replacement_runs.get(), 2);
+    }
+
+    #[test]
+    fn dirty_memo_in_a_reused_slot_is_not_run_when_a_check_validation_meets_the_old_edge() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        let parity = rt.create_memo_eq(move |rt| *rt.get(trigger) % 2);
+        let scope = rt.create_scope(None);
+        let old = rt.run_in_scope(scope, |rt| rt.create_memo(move |rt| *rt.get(trigger)));
+        let reads_old = Rc::new(Cell::new(true));
+        let dependent_runs = Rc::new(Cell::new(0_u32));
+        let (flag, counter) = (Rc::clone(&reads_old), Rc::clone(&dependent_runs));
+        // The stale edge is recorded first, so validation meets it before any other edge.
+        let dependent = rt.create_memo(move |rt| {
+            counter.set(counter.get() + 1);
+            let base = if flag.get() { *rt.get(old) } else { 0 };
+            base + *rt.get(parity)
+        });
+        rt.dispose_scope(scope);
+        let replacement_runs = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&replacement_runs);
+        let replacement = rt.create_memo(move |rt| {
+            counter.set(counter.get() + 1);
+            *rt.get(trigger) + 1
+        });
+        assert_eq!(replacement.index, old.index);
+        reads_old.set(false);
+
+        rt.set(trigger, 2);
+        assert!(rt.is_memo_dirty(replacement));
+        assert_eq!(*rt.get(dependent), 0);
+
+        assert_eq!(
+            dependent_runs.get(),
+            2,
+            "the stale edge forced the dependent to recompute"
+        );
+        assert_eq!(
+            replacement_runs.get(),
+            1,
+            "validating the old edge must not pull the occupant"
+        );
+        assert_eq!(*rt.get(replacement), 3);
+        assert_eq!(replacement_runs.get(), 2);
+    }
+
+    #[test]
+    fn repeated_child_scope_cycles_keep_the_parent_child_list_bounded() {
+        let mut rt = Runtime::new();
+        let parent = rt.create_scope(None);
+        let keeper = rt.create_scope(Some(parent));
+        for _ in 0..1_000 {
+            let child = rt.create_scope(Some(parent));
+            rt.run_in_scope(child, |rt| {
+                rt.create_signal(1_i64);
+            });
+            assert_eq!(rt.test_scope_child_count(parent), 2);
+            rt.dispose_scope(child);
+            assert_eq!(rt.test_scope_child_count(parent), 1);
+        }
+        assert_eq!(
+            rt.test_arena_lens().2,
+            4,
+            "root, parent, keeper and one reused child slot"
+        );
+        assert!(rt.is_scope_alive(keeper));
+    }
+
+    #[test]
+    fn reused_child_scope_slot_under_another_parent_survives_disposal_of_the_first_parent() {
+        let mut rt = Runtime::new();
+        let parent_a = rt.create_scope(None);
+        let parent_b = rt.create_scope(None);
+        let first_child = rt.create_scope(Some(parent_a));
+        rt.dispose_scope(first_child);
+        assert_eq!(rt.test_scope_child_count(parent_a), 0);
+
+        let child_b = rt.create_scope(Some(parent_b));
+        assert_eq!(
+            child_b.index, first_child.index,
+            "the freed child slot is reused"
+        );
+        let signal = rt.run_in_scope(child_b, |rt| rt.create_signal(7_i64));
+        let memo = rt.run_in_scope(child_b, |rt| rt.create_memo(move |rt| *rt.get(signal) + 1));
+
+        rt.dispose_scope(parent_a);
+
+        assert!(rt.is_scope_alive(parent_b) && rt.is_scope_alive(child_b));
+        assert_eq!(*rt.get(memo), 8);
+        rt.set(signal, 9);
+        assert_eq!(*rt.get(memo), 10);
+        rt.dispose_scope(parent_b);
+        assert!(!rt.is_scope_alive(child_b));
+        assert_eq!(panic_message(|| rt.dispose_scope(child_b)), STALE_SCOPE);
+    }
+
+    #[test]
+    fn two_equality_memos_changed_in_one_batch_run_their_shared_consumers_once() {
+        for equal_first in [true, false] {
+            let mut rt = Runtime::new();
+            let (a, b) = (rt.create_signal(1_i64), rt.create_signal(1_i64));
+            let bucket_a = rt.create_memo_eq(move |rt| *rt.get(a) / 10);
+            let bucket_b = rt.create_memo_eq(move |rt| *rt.get(b) / 10);
+            let consumer_runs = Rc::new(Cell::new(0_u32));
+            let counter = Rc::clone(&consumer_runs);
+            let consumer = rt.create_memo(move |rt| {
+                counter.set(counter.get() + 1);
+                *rt.get(bucket_a) + *rt.get(bucket_b)
+            });
+            let effect_runs = Rc::new(Cell::new(0_u32));
+            let observed = Rc::new(Cell::new(-1_i64));
+            let (counter, seen) = (Rc::clone(&effect_runs), Rc::clone(&observed));
+            rt.create_effect(move |rt| {
+                counter.set(counter.get() + 1);
+                seen.set(*rt.get(consumer));
+            });
+            assert_eq!(
+                (consumer_runs.get(), effect_runs.get(), observed.get()),
+                (1, 1, 0)
+            );
+
+            rt.batch(|rt| {
+                if equal_first {
+                    rt.set(a, 2);
+                    rt.set(b, 25);
+                } else {
+                    rt.set(b, 25);
+                    rt.set(a, 2);
+                }
+            });
+
+            assert_eq!(consumer_runs.get(), 2, "equal_first={equal_first}");
+            assert_eq!(effect_runs.get(), 2, "equal_first={equal_first}");
+            assert_eq!(observed.get(), 2);
+        }
+    }
+
+    #[test]
+    fn panicking_comparison_with_a_panicking_discarded_value_resumes_the_comparison_panic() {
+        struct Fragile {
+            id: i64,
+            drops: Rc<Cell<u32>>,
+        }
+        impl PartialEq for Fragile {
+            fn eq(&self, _: &Self) -> bool {
+                panic!("comparison failed");
+            }
+        }
+        impl Drop for Fragile {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+                // Only the replacement value (id > 0) panics when it is discarded.
+                if self.id > 0 && !std::thread::panicking() {
+                    panic!("discarded value drop");
+                }
+            }
+        }
+        let mut rt = Runtime::new();
+        let source = rt.create_signal(0_i64);
+        let drops = Rc::new(Cell::new(0));
+        let counter = Rc::clone(&drops);
+        let memo = rt.create_memo_eq(move |rt| Fragile {
+            id: *rt.get(source),
+            drops: Rc::clone(&counter),
+        });
+        assert_eq!(rt.get(memo).id, 0);
+
+        rt.set(source, 1);
+        let message = panic_message(|| {
+            let _ = rt.get(memo);
+        });
+
+        assert_eq!(message, "comparison failed");
+        assert!(rt.is_poisoned());
+        assert_eq!(
+            drops.get(),
+            1,
+            "the discarded value was dropped with its panic silenced"
+        );
+        assert!(rt.active_stack.is_empty() && rt.computing_memos.is_empty());
+        drop(rt);
+        assert_eq!(
+            drops.get(),
+            2,
+            "the cached value is released with the runtime"
+        );
+    }
+
+    #[test]
+    fn stale_scope_in_run_in_scope_drops_the_callback_and_poisons_only_if_its_drop_panics() {
+        let mut rt = Runtime::new();
+        let scope = rt.create_scope(None);
+        rt.dispose_scope(scope);
+
+        // A callback whose destructor panics: the stale-scope error surfaces and the drop
+        // panic is absorbed into a poisoned runtime.
+        let drops = Rc::new(Cell::new(0));
+        let capture = Counted {
+            drops: Rc::clone(&drops),
+            panic: Some("callback drop"),
+        };
+        let ran = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&ran);
+        let message = panic_message(|| {
+            rt.run_in_scope(scope, move |_| {
+                let _ = &capture;
+                flag.set(true);
+            })
+        });
+        assert_eq!(message, STALE_SCOPE);
+        assert_eq!(drops.get(), 1);
+        assert!(!ran.get());
+        assert!(rt.is_poisoned());
+
+        // The same call with a callback that drops quietly does not poison.
+        let mut healthy = Runtime::new();
+        let scope = healthy.create_scope(None);
+        healthy.dispose_scope(scope);
+        let drops = Rc::new(Cell::new(0));
+        let capture = Counted {
+            drops: Rc::clone(&drops),
+            panic: None,
+        };
+        let message = panic_message(|| {
+            healthy.run_in_scope(scope, move |_| {
+                let _ = &capture;
+            })
+        });
+        assert_eq!(message, STALE_SCOPE);
+        assert_eq!(drops.get(), 1);
+        assert!(!healthy.is_poisoned());
+    }
+
+    #[test]
+    fn check_effect_reruns_without_pulling_a_dirty_memo_that_reuses_a_freed_source_slot() {
+        let mut rt = Runtime::new();
+        let trigger = rt.create_signal(0_i64);
+        // The effect reaches `trigger` only through this memo, so a write leaves it in `Check`.
+        let doubled = rt.create_memo(move |rt| *rt.get(trigger) * 2);
+        let source = rt.create_signal(1_i64);
+        let scope = rt.create_scope(None);
+        let old = rt.run_in_scope(scope, |rt| rt.create_signal(7_i64));
+        let reads_old = Rc::new(Cell::new(true));
+        let effect_runs = Rc::new(Cell::new(0_u32));
+        let observed = Rc::new(Cell::new(-1_i64));
+        let (flag, counter, seen) = (
+            Rc::clone(&reads_old),
+            Rc::clone(&effect_runs),
+            Rc::clone(&observed),
+        );
+        // The stale edge is recorded first, so validation meets it before the edge to `doubled`.
+        rt.create_effect(move |rt| {
+            counter.set(counter.get() + 1);
+            let base = if flag.get() { *rt.get(old) } else { 0 };
+            seen.set(base + *rt.get(doubled));
+        });
+        assert_eq!((effect_runs.get(), observed.get()), (1, 7));
+
+        rt.dispose_scope(scope);
+        let replacement_runs = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&replacement_runs);
+        let replacement = rt.create_memo(move |rt| {
+            counter.set(counter.get() + 1);
+            *rt.get(source) * 10
+        });
+        assert_eq!(
+            replacement.index, old.index,
+            "the memo reuses the freed slot"
+        );
+        rt.set(source, 2);
+        assert!(rt.is_memo_dirty(replacement));
+        reads_old.set(false);
+
+        rt.set(trigger, 1);
+        assert_eq!(effect_runs.get(), 2, "the stale edge counts as changed");
+        assert_eq!(observed.get(), 2);
+        assert_eq!(
+            replacement_runs.get(),
+            1,
+            "validating the old edge must not pull the occupant"
+        );
+        assert_eq!(*rt.get(replacement), 20);
+        assert_eq!(replacement_runs.get(), 2);
+    }
+
+    #[test]
+    fn check_effect_reading_an_equal_and_an_unequal_equality_memo_runs_once_with_the_new_value() {
+        let mut rt = Runtime::new();
+        let (a, b) = (rt.create_signal(1_i64), rt.create_signal(1_i64));
+        let bucket_a = rt.create_memo_eq(move |rt| *rt.get(a) / 10);
+        let bucket_b = rt.create_memo_eq(move |rt| *rt.get(b) / 10);
+        let effect_runs = Rc::new(Cell::new(0_u32));
+        let observed = Rc::new(Cell::new(-1_i64));
+        let (counter, seen) = (Rc::clone(&effect_runs), Rc::clone(&observed));
+        // The effect reads both memos directly, the one that recomputes equal first.
+        rt.create_effect(move |rt| {
+            counter.set(counter.get() + 1);
+            let first = *rt.get(bucket_a);
+            seen.set(first + *rt.get(bucket_b));
+        });
+        assert_eq!((effect_runs.get(), observed.get()), (1, 0));
+
+        rt.batch(|rt| {
+            rt.set(a, 2);
+            rt.set(b, 25);
+        });
+
+        assert_eq!(effect_runs.get(), 2, "the effect runs exactly once more");
+        assert_eq!(observed.get(), 2, "it sees the unequal memo's new value");
     }
 }

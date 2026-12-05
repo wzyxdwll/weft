@@ -101,6 +101,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completions_cover_fields_of_list_record_and_callback_types() {
+        let memory = weft_compiler::MemoryResolver {
+            files: [
+                (
+                    "app.wf".into(),
+                    "import \"model.wf\" { Todo }\n\
+                     component App {\n\
+                     prop on_pick: action(int)\n\
+                     state todos: list<Todo> = [Todo(id: 1)]\n\
+                     state first = Todo(id: 1).with(done: true)\n\
+                     derived count = todos.append(first).len()\n\
+                     view { Text(first.title) }\n}"
+                        .to_string(),
+                ),
+                (
+                    "model.wf".into(),
+                    "pub record Todo { id: int, title: string = \"\", done: bool = false }"
+                        .to_string(),
+                ),
+            ]
+            .into(),
+        };
+        let out = AnalysisHost::new()
+            .analyze_entry(&memory, Path::new("app.wf"))
+            .unwrap();
+        assert!(out.diagnostics.is_empty());
+        // A compound type is labelled by its kind.
+        for (field, kind) in [
+            ("on_pick", "action"),
+            ("todos", "list"),
+            ("first", "record"),
+            ("count", "int"),
+        ] {
+            let item = out
+                .completions
+                .iter()
+                .find(|item| item.label == field)
+                .unwrap_or_else(|| panic!("missing completion for `{field}`"));
+            assert!(item.detail.ends_with(&format!(": {kind}")), "{field}");
+            assert_eq!(item.component_name.as_deref(), Some("App"));
+        }
+
+        // Diagnostics of the new forms reach the host unchanged.
+        let broken = AnalysisHost::new().analyze("component C { state xs = [] view { Text(xs) } }");
+        let codes: Vec<&str> = broken.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, ["type.inference"]);
+    }
+
+    #[test]
     fn module_completions_and_diagnostics_share_the_compiler_scope() {
         let long = "style_name".repeat(1024);
         let mut entry = format!("import \"palette.wf\" {{ {long} }} style local {{}} ");

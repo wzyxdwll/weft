@@ -1,7 +1,10 @@
 use crate::{
-    AssignStmt, BinOp, ComponentDecl, Diagnostic, Document, ElementNode, Expr, ExprKind, FieldDecl,
-    FieldKind, ImportDecl, Lexer, NamedArg, Span, StyleDecl, StyleEntry, StyleValue, Token,
-    TokenKind, ViewBlockState,
+    ActionBlock, ActionParam, ActionStmt, AssignStmt, BinOp, CallArg, CallExpr, CallStmt,
+    CompareOp, ComponentDecl, ContextDecl, Diagnostic, Document, ElementNode, Expr, ExprKind,
+    FieldDecl, FieldKind, ForNode, HookDecl, HookKind, IfBranch, IfNode, ImportDecl, Lexer,
+    LogicOp, MethodCallExpr, NamedArg, Node, ProvideDecl, RecordDecl, RecordFieldDecl, SlotNode,
+    SlotNodeKind, Span, StyleDecl, StyleEntry, StyleValue, Token, TokenKind, TypeExpr,
+    TypeExprKind, UnaryOp, ViewBlockState,
 };
 
 /// Default maximum syntactic nesting depth and AST expression height allowed by the parser.
@@ -32,6 +35,7 @@ pub fn parse_with_max_depth(src: &str, max_depth: usize) -> ParseOutput {
         parse_diagnostics: Vec::new(),
         depth: 0,
         max_depth: max_depth.clamp(1, HARD_MAX_NESTING_DEPTH),
+        allow_brace_expr: true,
     };
     let document = parser.parse_document();
     let mut diagnostics = parser.lex_diagnostics;
@@ -42,6 +46,64 @@ pub fn parse_with_max_depth(src: &str, max_depth: usize) -> ParseOutput {
     }
 }
 
+const PREC_OR: u8 = 1;
+const PREC_AND: u8 = 2;
+const PREC_COMPARE: u8 = 3;
+const PREC_ADD: u8 = 4;
+const PREC_MUL: u8 = 5;
+
+#[derive(Clone, Copy)]
+enum BinaryKind {
+    Arith(BinOp),
+    Compare(CompareOp),
+    Logic(LogicOp),
+}
+
+#[inline(never)]
+fn binary_expr_kind(kind: BinaryKind, lhs: Expr, rhs: Expr) -> ExprKind {
+    let (lhs, rhs) = (Box::new(lhs), Box::new(rhs));
+    match kind {
+        BinaryKind::Arith(op) => ExprKind::Binary { op, lhs, rhs },
+        BinaryKind::Compare(op) => ExprKind::Compare { op, lhs, rhs },
+        BinaryKind::Logic(op) => ExprKind::Logical { op, lhs, rhs },
+    }
+}
+
+/// Nest the stored prefix operators around `expr`, innermost (last written) first.
+#[inline(never)]
+fn wrap_prefixes(
+    mut expr: Expr,
+    mut outer: Span,
+    mut prefixes: Vec<(UnaryOp, Span)>,
+) -> (Expr, Span) {
+    while let Some((op, op_span)) = prefixes.pop() {
+        let span = op_span.merge(outer);
+        expr = Expr::new(
+            ExprKind::Unary {
+                op,
+                operand: Box::new(expr),
+            },
+            span,
+        );
+        outer = span;
+    }
+    (expr, outer)
+}
+
+/// One `.name` or `.name(args)` step of a postfix chain, before the nodes are built.
+struct PostfixStep {
+    name: String,
+    name_span: Span,
+    args: Option<Vec<CallArg>>,
+    end: Span,
+}
+
+/// Running height of a postfix chain and the first step that exceeds the height limit.
+struct PostfixState {
+    height: usize,
+    offender: Option<Span>,
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -49,6 +111,7 @@ struct Parser {
     parse_diagnostics: Vec<Diagnostic>,
     depth: usize,
     max_depth: usize,
+    allow_brace_expr: bool,
 }
 
 impl Parser {
@@ -58,10 +121,14 @@ impl Parser {
 
     // Contextual keywords preserve existing identifiers such as a field named `style`.
     fn at_new_declaration(&self) -> bool {
-        let style_offset = usize::from(self.keyword(0, "pub"));
-        (self.keyword(style_offset, "style")
-            && matches!(self.peek(style_offset + 1).kind, TokenKind::Ident(_))
-            && self.peek(style_offset + 2).kind == TokenKind::LBrace)
+        let offset = usize::from(self.keyword(0, "pub"));
+        ((self.keyword(offset, "style") || self.keyword(offset, "record"))
+            && matches!(self.peek(offset + 1).kind, TokenKind::Ident(_))
+            && self.peek(offset + 2).kind == TokenKind::LBrace)
+            || (self.keyword(offset, "context")
+                && matches!(self.peek(offset + 1).kind, TokenKind::Ident(_))
+                && self.peek(offset + 2).kind == TokenKind::Colon)
+            || (self.keyword(0, "pub") && self.peek(1).kind == TokenKind::Component)
             || (self.keyword(0, "import")
                 && matches!(
                     self.peek(1).kind,
@@ -188,7 +255,11 @@ impl Parser {
                     stack.push(TokenKind::RBrace);
                     self.bump();
                 }
-                TokenKind::RParen | TokenKind::RBrace => {
+                TokenKind::LBracket => {
+                    stack.push(TokenKind::RBracket);
+                    self.bump();
+                }
+                TokenKind::RParen | TokenKind::RBrace | TokenKind::RBracket => {
                     if stack.last() == Some(&self.current().kind) {
                         stack.pop();
                         self.bump();
@@ -199,6 +270,69 @@ impl Parser {
                     } else {
                         break;
                     }
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// Iteratively skip an over-deep view node (element, slot, `if`/`else` chain or `for`)
+    /// without stealing outer delimiters (`}` or a following `component`).
+    fn skip_overdeep_node(&mut self) {
+        match self.current().kind {
+            TokenKind::If => self.skip_overdeep_if(),
+            TokenKind::For => {
+                self.bump();
+                self.skip_until_block_or_boundary();
+                if self.current().kind == TokenKind::LBrace {
+                    self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                }
+            }
+            TokenKind::Else => {
+                self.bump();
+                if self.current().kind == TokenKind::If {
+                    self.skip_overdeep_if();
+                } else if self.current().kind == TokenKind::LBrace {
+                    self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                }
+            }
+            _ => self.skip_overdeep_element(),
+        }
+    }
+
+    fn skip_overdeep_if(&mut self) {
+        loop {
+            self.bump(); // `if`
+            self.skip_until_block_or_boundary();
+            if self.current().kind == TokenKind::LBrace {
+                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            }
+            if self.current().kind != TokenKind::Else {
+                break;
+            }
+            self.bump(); // `else`
+            if self.current().kind == TokenKind::If {
+                continue;
+            }
+            if self.current().kind == TokenKind::LBrace {
+                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            }
+            break;
+        }
+    }
+
+    fn skip_until_block_or_boundary(&mut self) {
+        while !matches!(
+            self.current().kind,
+            TokenKind::LBrace | TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+        ) && !self.at_new_declaration()
+        {
+            match self.current().kind {
+                TokenKind::LParen => self.skip_balanced(TokenKind::LParen, TokenKind::RParen),
+                TokenKind::LBracket => {
+                    self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
                 }
                 _ => {
                     self.bump();
@@ -235,15 +369,38 @@ impl Parser {
     fn skip_flat_expr_tail(&mut self) {
         while matches!(
             self.current().kind,
-            TokenKind::Plus | TokenKind::Minus | TokenKind::Star | TokenKind::Slash
+            TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::EqEq
+                | TokenKind::BangEq
+                | TokenKind::Lt
+                | TokenKind::Le
+                | TokenKind::Gt
+                | TokenKind::Ge
+                | TokenKind::AndAnd
+                | TokenKind::OrOr
         ) {
             self.bump();
+            while matches!(self.current().kind, TokenKind::Minus | TokenKind::Bang) {
+                self.bump();
+            }
             if self.at_new_declaration() {
                 break;
             }
             match self.current().kind {
                 TokenKind::LParen => self.skip_balanced(TokenKind::LParen, TokenKind::RParen),
-                TokenKind::LBrace => self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace),
+                TokenKind::LBrace if self.allow_brace_expr => {
+                    self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                }
+                TokenKind::OrOr if self.peek(1).kind == TokenKind::LBrace => {
+                    self.skip_overdeep_action();
+                }
+                TokenKind::Pipe => self.skip_overdeep_action(),
+                TokenKind::LBracket => {
+                    self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
+                }
                 TokenKind::Ident(_)
                 | TokenKind::StringLit(_)
                 | TokenKind::IntLit(_)
@@ -251,8 +408,19 @@ impl Parser {
                 | TokenKind::BoolLit(_)
                 | TokenKind::InvalidNumber => {
                     self.bump();
+                    // A call such as `Name(...)` is one operand.
+                    self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
                 }
                 _ => break,
+            }
+            // Postfix steps `.name` and `.name(...)` belong to the operand.
+            while self.current().kind == TokenKind::Dot && !self.at_new_declaration() {
+                self.bump();
+                if matches!(self.current().kind, TokenKind::Ident(_)) && !self.at_new_declaration()
+                {
+                    self.bump();
+                }
+                self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
             }
         }
     }
@@ -260,13 +428,27 @@ impl Parser {
     fn parse_document(&mut self) -> Document {
         let mut document = Document::default();
         while !matches!(self.current().kind, TokenKind::Eof) {
-            if matches!(self.current().kind, TokenKind::Component) {
+            if matches!(self.current().kind, TokenKind::Component)
+                || (self.keyword(0, "pub") && self.peek(1).kind == TokenKind::Component)
+            {
                 if let Some(comp) = self.parse_component() {
                     document.components.push(comp);
                 }
             } else if self.keyword(0, "import") {
                 if let Some(import) = self.parse_import() {
                     document.imports.push(import);
+                }
+            } else if self.keyword(0, "record")
+                || (self.keyword(0, "pub") && self.keyword(1, "record"))
+            {
+                if let Some(record) = self.parse_record() {
+                    document.records.push(record);
+                }
+            } else if self.keyword(0, "context")
+                || (self.keyword(0, "pub") && self.keyword(1, "context"))
+            {
+                if let Some(context) = self.parse_context() {
+                    document.contexts.push(context);
                 }
             } else if self.keyword(0, "style") || self.keyword(0, "pub") {
                 if let Some(style) = self.parse_style() {
@@ -275,7 +457,7 @@ impl Parser {
             } else {
                 let tok = self.bump();
                 self.parse_diagnostics.push(Diagnostic::new(
-                    "expected component, style or import declaration at top level",
+                    "expected component, record, context, style or import declaration at top level",
                     tok.span,
                 ));
             }
@@ -334,7 +516,7 @@ impl Parser {
         if public {
             if !self.keyword(0, "style") {
                 self.parse_diagnostics.push(Diagnostic::new(
-                    "expected `style` after `pub`",
+                    "expected `style`, `record`, `context` or `component` after `pub`",
                     self.current().span,
                 ));
                 return None;
@@ -376,6 +558,269 @@ impl Parser {
             entries,
             span: start.merge(end),
         })
+    }
+
+    fn parse_record(&mut self) -> Option<RecordDecl> {
+        let public = self.keyword(0, "pub");
+        let start = self.bump().span;
+        if public {
+            self.bump(); // `record`
+        }
+        let (name, name_span) = self.expect_ident("record name")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        while !matches!(
+            self.current().kind,
+            TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+        ) && !self.at_new_declaration()
+        {
+            let Some((field_name, field_span)) = self.expect_ident("record field name") else {
+                self.bump();
+                continue;
+            };
+            if self.expect(&TokenKind::Colon, "':'").is_none() {
+                continue;
+            }
+            let ty = self.parse_type();
+            let mut end = ty.span;
+            let default = if self.current().kind == TokenKind::Eq {
+                self.bump();
+                let expr = self.parse_expr().map(|(expr, _, _)| expr);
+                end = self.prev_span();
+                expr
+            } else {
+                None
+            };
+            fields.push(RecordFieldDecl {
+                name: field_name,
+                name_span: field_span,
+                ty,
+                default,
+                span: field_span.merge(end),
+            });
+            if self.current().kind == TokenKind::Comma {
+                self.bump();
+            }
+        }
+        let end = self
+            .expect(&TokenKind::RBrace, "'}'")
+            .unwrap_or(self.prev_span());
+        Some(RecordDecl {
+            name,
+            name_span,
+            public,
+            fields,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_context(&mut self) -> Option<ContextDecl> {
+        let public = self.keyword(0, "pub");
+        let start = self.bump().span; // `pub` or `context`
+        if public {
+            self.bump(); // `context`
+        }
+        let Some((name, name_span)) = self.expect_ident("context name") else {
+            if self.current().kind == TokenKind::Colon {
+                self.bump();
+                let _ = self.parse_type();
+                if self.current().kind == TokenKind::Eq {
+                    self.bump();
+                    let _ = self.parse_expr();
+                }
+            }
+            return None;
+        };
+        if self.expect(&TokenKind::Colon, "':'").is_none() {
+            if self.current().kind == TokenKind::Eq {
+                self.bump();
+                let _ = self.parse_expr();
+            }
+            return None;
+        }
+        let ty = self.parse_type();
+        let mut end = ty.span;
+        let default = if self.current().kind == TokenKind::Eq {
+            self.bump();
+            let expr = self.parse_expr().map(|(e, _, _)| e);
+            end = self.prev_span();
+            expr
+        } else {
+            None
+        };
+        Some(ContextDecl {
+            name,
+            name_span,
+            public,
+            ty,
+            default,
+            span: start.merge(end),
+        })
+    }
+
+    /// `type = "action" [ "(" [ type { "," type } [ "," ] ] ")" ] | name [ "<" type ">" ]`.
+    /// Each `<` and `(` counts toward the nesting limit like a parenthesis. A type with a syntax
+    /// error anywhere inside it is returned as [`TypeExprKind::Error`], after its diagnostic.
+    fn parse_type(&mut self) -> TypeExpr {
+        let Some((name, name_span)) = self.expect_ident("type name") else {
+            let at = self.prev_span().end;
+            return TypeExpr {
+                kind: TypeExprKind::Error,
+                span: Span::new(at, at),
+            };
+        };
+        let mut valid = true;
+        if name == "action" {
+            let mut end = name_span;
+            let mut params = Vec::new();
+            if self.current().kind == TokenKind::LParen {
+                if !self.enter_type_arguments() {
+                    return self.type_error(name_span);
+                }
+                while !matches!(
+                    self.current().kind,
+                    TokenKind::RParen
+                        | TokenKind::RBrace
+                        | TokenKind::Component
+                        | TokenKind::Eof
+                        | TokenKind::Eq
+                ) && !self.at_new_declaration()
+                {
+                    let param = self.parse_type();
+                    valid &= param.kind != TypeExprKind::Error;
+                    params.push(param);
+                    if self.current().kind == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                let close = self.expect(&TokenKind::RParen, "')'");
+                valid &= close.is_some();
+                end = close.unwrap_or_else(|| self.prev_span());
+                self.depth -= 1;
+            }
+            if !valid {
+                return self.type_error(name_span);
+            }
+            return TypeExpr {
+                kind: TypeExprKind::Action(params),
+                span: name_span.merge(end),
+            };
+        }
+        if self.current().kind != TokenKind::Lt {
+            return TypeExpr {
+                kind: TypeExprKind::Name(name),
+                span: name_span,
+            };
+        }
+        if !self.enter_type_arguments() {
+            return self.type_error(name_span);
+        }
+        let mut args = Vec::new();
+        loop {
+            let arg = self.parse_type();
+            valid &= arg.kind != TypeExprKind::Error;
+            args.push(arg);
+            if self.current().kind == TokenKind::Comma {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let close = self.expect_type_close();
+        self.depth -= 1;
+        match close {
+            Some(end) if valid => TypeExpr {
+                kind: TypeExprKind::Generic { name, args },
+                span: name_span.merge(end),
+            },
+            _ => self.type_error(name_span),
+        }
+    }
+
+    /// The malformed type that starts at `start` and ends at the last consumed token.
+    fn type_error(&self, start: Span) -> TypeExpr {
+        TypeExpr {
+            kind: TypeExprKind::Error,
+            span: start.merge(self.prev_span()),
+        }
+    }
+
+    /// Enter the argument list of a type with the cursor on its `<` or `(`. The limit is checked
+    /// before the parser descends: at the limit the list is reported and skipped and `false` is
+    /// returned, so `parse_type` never recurses past the limit.
+    fn enter_type_arguments(&mut self) -> bool {
+        if self.depth >= self.max_depth {
+            let span = self.current().span;
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
+                format!("maximum nesting depth ({}) exceeded", self.max_depth),
+                span,
+            ));
+            self.skip_type_arguments();
+            return false;
+        }
+        self.depth += 1;
+        self.bump();
+        true
+    }
+
+    /// Consume the `>` that closes a type argument list. When it is the first character of a
+    /// `>=` token, as in `list<int>= []`, split the token and leave the `=` in place.
+    fn expect_type_close(&mut self) -> Option<Span> {
+        let idx = self.next_significant(self.pos);
+        match self.tokens.get(idx).map(|t| t.kind.clone()) {
+            Some(TokenKind::Gt) => Some(self.bump().span),
+            Some(TokenKind::Ge) => Some(self.split_greater_equal(idx)),
+            _ => {
+                let span = self.current().span;
+                self.parse_diagnostics
+                    .push(Diagnostic::new("expected '>'", span));
+                None
+            }
+        }
+    }
+
+    /// Turn the `>=` token at `idx` into the `=` that follows its `>`, and return the span of
+    /// the `>`.
+    fn split_greater_equal(&mut self, idx: usize) -> Span {
+        let span = self.tokens[idx].span;
+        self.tokens[idx] = Token {
+            kind: TokenKind::Eq,
+            span: Span::new(span.start + 1, span.end),
+        };
+        Span::new(span.start, span.start + 1)
+    }
+
+    /// Iteratively skip an over-deep type argument list, with the cursor on its `<` or `(`, up
+    /// to and including its closing token. An unclosed list ends before the first token that
+    /// cannot belong to a type, such as `=` or the next declaration, so the tokens after the
+    /// annotation are kept.
+    fn skip_type_arguments(&mut self) {
+        let mut nesting = 0usize;
+        loop {
+            match self.current().kind {
+                TokenKind::Lt | TokenKind::LParen => nesting += 1,
+                TokenKind::Gt | TokenKind::RParen => {
+                    nesting = nesting.saturating_sub(1);
+                    if nesting == 0 {
+                        self.bump();
+                        return;
+                    }
+                }
+                TokenKind::Ge => {
+                    // The `>` closes a list and the `=` ends the annotation.
+                    let idx = self.next_significant(self.pos);
+                    self.split_greater_equal(idx);
+                    return;
+                }
+                TokenKind::Ident(_) if !self.at_new_declaration() => {}
+                TokenKind::Comma => {}
+                _ => return,
+            }
+            self.bump();
+        }
     }
 
     fn style_atom(&mut self) -> Option<StyleValue> {
@@ -442,11 +887,17 @@ impl Parser {
     }
 
     fn parse_component(&mut self) -> Option<ComponentDecl> {
-        let start = self.bump().span; // `component`
-        let (name, _) = self.expect_ident("component name")?;
+        let public = self.keyword(0, "pub");
+        let start = self.bump().span; // `pub` or `component`
+        if public {
+            self.bump(); // `component`
+        }
+        let (name, name_span) = self.expect_ident("component name")?;
         self.expect(&TokenKind::LBrace, "'{'")?;
 
         let mut fields = Vec::new();
+        let mut provides = Vec::new();
+        let mut hooks = Vec::new();
         let mut view_state = ViewBlockState::Missing;
         let mut view = Vec::new();
 
@@ -482,6 +933,26 @@ impl Parser {
                         view_state = ViewBlockState::Malformed;
                     }
                 }
+                _ if self.keyword(0, "provide") => {
+                    if let Some(provide) = self.parse_provide() {
+                        provides.push(provide);
+                    }
+                }
+                _ if self.keyword(0, "inject") => {
+                    if let Some(f) = self.parse_inject() {
+                        fields.push(f);
+                    }
+                }
+                _ if self.keyword(0, "on_mount") => {
+                    if let Some(hook) = self.parse_hook(HookKind::Mount) {
+                        hooks.push(hook);
+                    }
+                }
+                _ if self.keyword(0, "on_unmount") => {
+                    if let Some(hook) = self.parse_hook(HookKind::Unmount) {
+                        hooks.push(hook);
+                    }
+                }
                 _ => {
                     let tok = self.bump();
                     self.parse_diagnostics.push(Diagnostic::new(
@@ -498,10 +969,72 @@ impl Parser {
 
         Some(ComponentDecl {
             name,
+            name_span,
+            public,
             fields,
+            provides,
+            hooks,
             view_state,
             view,
             span: start.merge(end),
+        })
+    }
+
+    fn parse_hook(&mut self, kind: HookKind) -> Option<HookDecl> {
+        let keyword_span = self.bump().span; // `on_mount` or `on_unmount`
+        if !matches!(
+            self.current().kind,
+            TokenKind::LBrace | TokenKind::Pipe | TokenKind::OrOr
+        ) {
+            self.parse_diagnostics.push(Diagnostic::new(
+                "expected '{' or action parameter list after lifecycle hook",
+                self.current().span,
+            ));
+            return None;
+        }
+        let (expr, _, block_span) = self.parse_action_block()?;
+        match expr.kind {
+            ExprKind::ActionBlock(block) => Some(HookDecl {
+                kind,
+                keyword_span,
+                block: *block,
+                block_span,
+                span: keyword_span.merge(block_span),
+            }),
+            _ => None,
+        }
+    }
+
+    fn parse_provide(&mut self) -> Option<ProvideDecl> {
+        let start = self.bump().span; // `provide`
+        let Some((name, name_span)) = self.expect_ident("context name") else {
+            if self.current().kind == TokenKind::Eq {
+                self.bump();
+                let _ = self.parse_expr();
+            }
+            return None;
+        };
+        self.expect(&TokenKind::Eq, "'='")?;
+        let (value, _, _) = self.parse_expr()?;
+        let end = self.prev_span();
+        Some(ProvideDecl {
+            name,
+            name_span,
+            value,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_inject(&mut self) -> Option<FieldDecl> {
+        let start = self.bump().span; // `inject`
+        let (name, name_span) = self.expect_ident("context name")?;
+        Some(FieldDecl {
+            kind: FieldKind::Inject,
+            name,
+            name_span,
+            ty: None,
+            init: None,
+            span: start.merge(name_span),
         })
     }
 
@@ -512,12 +1045,9 @@ impl Parser {
 
         let ty = if matches!(self.current().kind, TokenKind::Colon) {
             self.bump();
-            if let Some((ty_name, ty_span)) = self.expect_ident("type name") {
-                end = ty_span;
-                Some(ty_name)
-            } else {
-                None
-            }
+            let ty = self.parse_type();
+            end = ty.span;
+            Some(ty)
         } else {
             None
         };
@@ -534,13 +1064,14 @@ impl Parser {
         Some(FieldDecl {
             kind,
             name,
+            name_span,
             ty,
             init,
             span: start.merge(end),
         })
     }
 
-    fn parse_view_block(&mut self) -> (Vec<ElementNode>, bool) {
+    fn parse_view_block(&mut self) -> (Vec<Node>, bool) {
         let view_kw_span = self.bump().span; // `view`
         let parse_diag_before = self.parse_diagnostics.len();
         if self.expect(&TokenKind::LBrace, "'{'").is_none() {
@@ -553,8 +1084,8 @@ impl Parser {
         ) && !self.at_new_declaration()
         {
             let before = self.pos;
-            if let Some(el) = self.parse_element() {
-                nodes.push(el);
+            if let Some(node) = self.parse_node() {
+                nodes.push(node);
             } else if self.pos == before
                 && !self.at_new_declaration()
                 && !matches!(
@@ -581,7 +1112,7 @@ impl Parser {
         (nodes, !had_parse_diag && !had_lex_diag_in_block)
     }
 
-    fn parse_element(&mut self) -> Option<ElementNode> {
+    fn parse_node(&mut self) -> Option<Node> {
         if self.depth >= self.max_depth {
             let span = self.current().span;
             self.parse_diagnostics.push(Diagnostic::coded(
@@ -589,10 +1120,364 @@ impl Parser {
                 format!("maximum nesting depth ({}) exceeded", self.max_depth),
                 span,
             ));
-            self.skip_overdeep_element();
+            self.skip_overdeep_node();
             return None;
         }
+        match self.current().kind {
+            TokenKind::If => self.parse_if_node().map(Node::If),
+            TokenKind::For => self.parse_for_node().map(Node::For),
+            TokenKind::Else => {
+                self.recover_dangling_else();
+                None
+            }
+            _ if self.keyword(0, "slot") && !self.at_new_declaration() => {
+                self.parse_slot_node().map(Node::Slot)
+            }
+            _ => self.parse_element().map(Node::Element),
+        }
+    }
 
+    /// Parse `{ { node } }` with the cursor on `{`; the caller owns the nesting depth increment.
+    fn parse_node_block(&mut self) -> (Vec<Node>, Option<Span>) {
+        self.bump(); // '{'
+        let mut children = Vec::new();
+        while !matches!(
+            self.current().kind,
+            TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+        ) && !self.at_new_declaration()
+        {
+            let before_pos = self.pos;
+            if let Some(child) = self.parse_node() {
+                children.push(child);
+            } else if self.pos == before_pos
+                && !self.at_new_declaration()
+                && !matches!(
+                    self.current().kind,
+                    TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+                )
+            {
+                self.bump();
+            }
+        }
+        let rbrace = self.expect(&TokenKind::RBrace, "'}'");
+        (children, rbrace)
+    }
+
+    /// Parse an expression in a control-flow header (`if` condition, `for` list or `for` key),
+    /// where a top-level `{` begins the body block rather than an action block.
+    fn parse_header_expr(&mut self) -> Option<Expr> {
+        let prev = self.allow_brace_expr;
+        self.allow_brace_expr = false;
+        let expr = self.parse_expr().map(|(e, _, _)| e);
+        self.allow_brace_expr = prev;
+        expr
+    }
+
+    fn parse_if_node(&mut self) -> Option<IfNode> {
+        let start = self.bump().span; // `if`
+        self.depth += 1;
+        let (condition, mut end, children) = self.parse_if_branch_tail();
+        let mut branches = vec![IfBranch {
+            condition,
+            children,
+            span: start.merge(end),
+        }];
+        let mut else_children = None;
+        let mut else_span = None;
+
+        while self.current().kind == TokenKind::Else {
+            let else_kw = self.bump().span; // `else`
+            match self.current().kind {
+                TokenKind::If => {
+                    let branch_start = self.bump().span; // `if`
+                    let (condition, branch_end, children) = self.parse_if_branch_tail();
+                    end = branch_end;
+                    branches.push(IfBranch {
+                        condition,
+                        children,
+                        span: branch_start.merge(branch_end),
+                    });
+                }
+                TokenKind::LBrace => {
+                    let (children, rbrace) = self.parse_node_block();
+                    let branch_end = rbrace.unwrap_or_else(|| self.prev_span());
+                    end = branch_end;
+                    else_children = Some(children);
+                    else_span = Some(else_kw.merge(branch_end));
+                    break;
+                }
+                _ => {
+                    self.parse_diagnostics.push(Diagnostic::new(
+                        "expected `if` or '{' after `else`",
+                        self.current().span,
+                    ));
+                    end = else_kw;
+                    break;
+                }
+            }
+        }
+
+        self.depth -= 1;
+        Some(IfNode {
+            branches,
+            else_children,
+            else_span,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_if_branch_tail(&mut self) -> (Expr, Span, Vec<Node>) {
+        let parsed_cond = self.parse_header_expr();
+        let has_cond = parsed_cond.is_some();
+        let condition = parsed_cond.unwrap_or_else(|| {
+            let at = self.current().span.start;
+            Expr::new(ExprKind::Error, Span::new(at, at))
+        });
+        let (children, end) = if self.current().kind == TokenKind::LBrace {
+            let (children, rbrace) = self.parse_node_block();
+            (children, rbrace.unwrap_or_else(|| self.prev_span()))
+        } else {
+            if has_cond {
+                self.expect(&TokenKind::LBrace, "'{'");
+            }
+            (Vec::new(), self.prev_span())
+        };
+        (condition, end, children)
+    }
+
+    fn recover_dangling_else(&mut self) {
+        let else_span = self.bump().span;
+        self.parse_diagnostics.push(Diagnostic::new(
+            "unexpected `else` without matching `if`",
+            else_span,
+        ));
+        match self.current().kind {
+            TokenKind::If => {
+                let _ = self.parse_if_node();
+            }
+            TokenKind::LBrace => {
+                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_for_node(&mut self) -> Option<ForNode> {
+        let start = self.bump().span; // `for`
+        self.depth += 1;
+
+        let item = if matches!(
+            self.current().kind,
+            TokenKind::In | TokenKind::Comma | TokenKind::LBrace
+        ) {
+            let span = self.current().span;
+            self.parse_diagnostics
+                .push(Diagnostic::new("expected loop item name", span));
+            None
+        } else {
+            let parsed = self.expect_ident("loop item name");
+            if parsed.is_none()
+                && !self.at_new_declaration()
+                && !matches!(
+                    self.current().kind,
+                    TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+                )
+                && matches!(self.peek(1).kind, TokenKind::In | TokenKind::Comma)
+            {
+                self.bump();
+            }
+            parsed
+        };
+
+        let mut index = None;
+        let mut saw_comma = false;
+        if self.current().kind == TokenKind::Comma {
+            saw_comma = true;
+            self.bump(); // ','
+            if matches!(self.current().kind, TokenKind::In | TokenKind::LBrace) {
+                let span = self.current().span;
+                self.parse_diagnostics
+                    .push(Diagnostic::new("expected loop index name", span));
+            } else {
+                index = self.expect_ident("loop index name");
+                if index.is_none()
+                    && !self.at_new_declaration()
+                    && !matches!(
+                        self.current().kind,
+                        TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+                    )
+                    && self.peek(1).kind == TokenKind::In
+                {
+                    self.bump();
+                }
+            }
+        }
+
+        let has_in = if self.current().kind == TokenKind::In {
+            self.bump();
+            true
+        } else if item.is_some() && !(saw_comma && index.is_none()) {
+            self.expect(&TokenKind::In, "'in'");
+            false
+        } else {
+            false
+        };
+
+        let parsed_list = if self.current().kind == TokenKind::LBrace
+            || matches!(
+                self.current().kind,
+                TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+            )
+            || self.at_new_declaration()
+        {
+            if has_in {
+                let span = self.current().span;
+                self.parse_diagnostics
+                    .push(Diagnostic::new("expected expression", span));
+            }
+            None
+        } else {
+            self.parse_header_expr()
+        };
+        let has_list = parsed_list.is_some();
+        let list = parsed_list.unwrap_or_else(|| {
+            let at = self.current().span.start;
+            Expr::new(ExprKind::Error, Span::new(at, at))
+        });
+
+        let mut key = None;
+        let mut key_missing_expr = false;
+        if self.keyword(0, "key") && !self.at_new_declaration() {
+            self.bump(); // `key`
+            match self.parse_header_expr() {
+                Some(expr) => key = Some(expr),
+                None => {
+                    key_missing_expr = true;
+                    let at = self.current().span.start;
+                    key = Some(Expr::new(ExprKind::Error, Span::new(at, at)));
+                }
+            }
+        }
+
+        let (children, end) = if self.current().kind == TokenKind::LBrace {
+            let (children, rbrace) = self.parse_node_block();
+            (children, rbrace.unwrap_or_else(|| self.prev_span()))
+        } else {
+            if has_list && !key_missing_expr {
+                self.expect(&TokenKind::LBrace, "'{'");
+            }
+            (Vec::new(), self.prev_span())
+        };
+
+        self.depth -= 1;
+
+        let (item, item_span) = item?;
+        Some(ForNode {
+            item,
+            item_span,
+            index,
+            list,
+            key,
+            children,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_slot_node(&mut self) -> Option<SlotNode> {
+        let start = self.bump().span; // `slot`
+        self.depth += 1;
+        let result = match self.current().kind {
+            TokenKind::LBrace => {
+                let lbrace_span = self.current().span;
+                self.parse_diagnostics.push(Diagnostic::new(
+                    "expected '(' before '{' in slot node; default content needs no `slot` wrapper",
+                    lbrace_span,
+                ));
+                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                None
+            }
+            TokenKind::LParen => {
+                self.bump(); // '('
+                let name = self.expect_ident("slot name");
+                let rparen = if name.is_some() {
+                    self.expect(&TokenKind::RParen, "')'")
+                } else {
+                    None
+                };
+                match (name, rparen) {
+                    (Some((name, name_span)), Some(mut end)) => {
+                        if self.current().kind == TokenKind::LBrace {
+                            self.bump(); // '{'
+                            let mut children = Vec::new();
+                            while !matches!(
+                                self.current().kind,
+                                TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+                            ) && !self.at_new_declaration()
+                            {
+                                let before_pos = self.pos;
+                                if let Some(child) = self.parse_node() {
+                                    children.push(child);
+                                } else if self.pos == before_pos
+                                    && !self.at_new_declaration()
+                                    && !matches!(
+                                        self.current().kind,
+                                        TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+                                    )
+                                {
+                                    self.bump();
+                                }
+                            }
+                            if let Some(rbrace) = self.expect(&TokenKind::RBrace, "'}'") {
+                                end = rbrace;
+                            }
+                            Some(SlotNode {
+                                kind: SlotNodeKind::Provider {
+                                    name,
+                                    name_span,
+                                    children,
+                                },
+                                span: start.merge(end),
+                            })
+                        } else {
+                            Some(SlotNode {
+                                kind: SlotNodeKind::Outlet {
+                                    name: Some((name, name_span)),
+                                },
+                                span: start.merge(end),
+                            })
+                        }
+                    }
+                    _ => {
+                        while !matches!(
+                            self.current().kind,
+                            TokenKind::RParen
+                                | TokenKind::RBrace
+                                | TokenKind::Component
+                                | TokenKind::Eof
+                        ) && !self.at_new_declaration()
+                        {
+                            self.bump();
+                        }
+                        if self.current().kind == TokenKind::RParen {
+                            self.bump();
+                        }
+                        if self.current().kind == TokenKind::LBrace {
+                            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+                        }
+                        None
+                    }
+                }
+            }
+            _ => Some(SlotNode {
+                kind: SlotNodeKind::Outlet { name: None },
+                span: start,
+            }),
+        };
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_element(&mut self) -> Option<ElementNode> {
         let (tag, start) = self.expect_ident("element name")?;
         self.depth += 1;
         let mut end = start;
@@ -656,9 +1541,10 @@ impl Parser {
             ) && !self.at_new_declaration()
             {
                 let before_pos = self.pos;
-                if let Some(child) = self.parse_element() {
+                if let Some(child) = self.parse_node() {
                     children.push(child);
                 } else if self.pos == before_pos
+                    && !self.at_new_declaration()
                     && !matches!(
                         self.current().kind,
                         TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
@@ -676,6 +1562,7 @@ impl Parser {
 
         Some(ElementNode {
             tag,
+            tag_span: start,
             positional_args,
             named_args,
             modifiers,
@@ -695,25 +1582,21 @@ impl Parser {
             | TokenKind::FloatLit(_)
             | TokenKind::BoolLit(_)
             | TokenKind::InvalidNumber
-            | TokenKind::LParen => true,
+            | TokenKind::LParen
+            | TokenKind::LBracket => true,
             _ => false,
         }
     }
 
     fn parse_expr(&mut self) -> Option<(Expr, usize, Span)> {
-        let (mut expr, mut height, mut outer_span) = self.parse_additive()?;
+        let (mut expr, mut height, mut outer_span) = self.parse_binary(PREC_OR)?;
         if self.raw_current().kind == TokenKind::InvalidChar {
             let start = outer_span;
             let mut end = start;
             while self.raw_current().kind == TokenKind::InvalidChar {
-                while matches!(
-                    self.raw_current().kind,
-                    TokenKind::InvalidChar | TokenKind::Eq
-                ) {
-                    end = self.bump_raw().span;
-                }
+                end = self.skip_recovery_noise();
                 if self.can_start_recovery_operand() {
-                    if let Some((_, _, rhs_outer)) = self.parse_additive() {
+                    if let Some((_, _, rhs_outer)) = self.parse_binary(PREC_OR) {
                         end = rhs_outer;
                     }
                 }
@@ -726,122 +1609,220 @@ impl Parser {
         Some((expr, height, outer_span))
     }
 
-    fn parse_additive(&mut self) -> Option<(Expr, usize, Span)> {
-        let (mut lhs, mut lhs_h, mut lhs_outer) = self.parse_multiplicative()?;
-        loop {
-            let op = match self.raw_current().kind {
-                TokenKind::Plus => BinOp::Add,
-                TokenKind::Minus => BinOp::Sub,
-                _ => break,
-            };
+    /// Consume the invalid characters, `=` and prefix operators that error recovery treats as a
+    /// single invalid operator, and return the span of the last token consumed. The prefix
+    /// operators are skipped here, iteratively, so that recovery never recurses on them.
+    fn skip_recovery_noise(&mut self) -> Span {
+        let mut end = self.raw_current().span;
+        while matches!(
+            self.raw_current().kind,
+            TokenKind::InvalidChar | TokenKind::Eq | TokenKind::Minus | TokenKind::Bang
+        ) {
+            end = self.bump_raw().span;
+        }
+        end
+    }
+
+    /// Report an expression that grew taller than the limit and skip the rest of its flat tail.
+    fn report_expr_too_tall(&mut self, op_span: Span) {
+        self.parse_diagnostics.push(Diagnostic::coded(
+            "syntax.depth",
+            format!("expression depth exceeds maximum ({})", self.max_depth),
+            op_span,
+        ));
+        self.skip_flat_expr_tail();
+    }
+
+    fn compare_op(&self) -> Option<CompareOp> {
+        match self.raw_current().kind {
+            TokenKind::EqEq => Some(CompareOp::Eq),
+            TokenKind::BangEq => Some(CompareOp::Ne),
+            TokenKind::Lt => Some(CompareOp::Lt),
+            TokenKind::Le => Some(CompareOp::Le),
+            TokenKind::Gt => Some(CompareOp::Gt),
+            TokenKind::Ge => Some(CompareOp::Ge),
+            _ => None,
+        }
+    }
+
+    /// Binary operator at the cursor with its precedence (higher binds tighter).
+    fn binary_op(&self) -> Option<(u8, BinaryKind)> {
+        Some(match self.raw_current().kind {
+            TokenKind::OrOr => (PREC_OR, BinaryKind::Logic(LogicOp::Or)),
+            TokenKind::AndAnd => (PREC_AND, BinaryKind::Logic(LogicOp::And)),
+            TokenKind::Plus => (PREC_ADD, BinaryKind::Arith(BinOp::Add)),
+            TokenKind::Minus => (PREC_ADD, BinaryKind::Arith(BinOp::Sub)),
+            TokenKind::Star => (PREC_MUL, BinaryKind::Arith(BinOp::Mul)),
+            TokenKind::Slash => (PREC_MUL, BinaryKind::Arith(BinOp::Div)),
+            _ => (PREC_COMPARE, BinaryKind::Compare(self.compare_op()?)),
+        })
+    }
+
+    /// Report the second comparison operator of a chain, consume the rest of the chain and
+    /// return its full span; the caller turns the chain into one error node so that no type
+    /// diagnostic follows. Kept out of `parse_binary` to keep that recursive frame small.
+    #[inline(never)]
+    fn consume_comparison_chain(&mut self, mut span: Span) -> Span {
+        self.parse_diagnostics.push(Diagnostic::new(
+            "comparison operators cannot be chained; add parentheses",
+            self.raw_current().span,
+        ));
+        while self.compare_op().is_some() {
+            self.bump_raw();
+            match self.parse_binary(PREC_COMPARE + 1) {
+                Some((_, _, tail_outer)) => span = span.merge(tail_outer),
+                None => break,
+            }
+        }
+        span
+    }
+
+    /// Precedence climbing over every binary level in one function, so a nested group costs the
+    /// same few native stack frames as before the operator levels were added. Operators of equal
+    /// precedence are left-associative; comparisons do not chain.
+    fn parse_binary(&mut self, min_prec: u8) -> Option<(Expr, usize, Span)> {
+        let (mut lhs, mut lhs_h, mut lhs_outer) = self.parse_unary()?;
+        while let Some((prec, kind)) = self.binary_op() {
+            if prec < min_prec {
+                break;
+            }
             let op_span = self.raw_current().span;
             if lhs_h >= self.max_depth {
-                self.parse_diagnostics.push(Diagnostic::coded(
-                    "syntax.depth",
-                    format!("expression depth exceeds maximum ({})", self.max_depth),
-                    op_span,
-                ));
-                self.skip_flat_expr_tail();
+                self.report_expr_too_tall(op_span);
                 break;
             }
             self.bump_raw();
-            let (rhs, rhs_h, rhs_outer) = self.parse_multiplicative()?;
+            let (rhs, rhs_h, rhs_outer) = self.parse_binary(prec + 1)?;
             let next_h = lhs_h.max(rhs_h) + 1;
             if next_h > self.max_depth {
-                self.parse_diagnostics.push(Diagnostic::coded(
-                    "syntax.depth",
-                    format!("expression depth exceeds maximum ({})", self.max_depth),
-                    op_span,
-                ));
-                self.skip_flat_expr_tail();
+                self.report_expr_too_tall(op_span);
                 break;
             }
             let span = lhs_outer.merge(rhs_outer);
-            lhs = Expr::new(
-                ExprKind::Binary {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            );
+            if matches!(kind, BinaryKind::Compare(_)) && self.compare_op().is_some() {
+                let span = self.consume_comparison_chain(span);
+                lhs = Expr::new(ExprKind::Error, span);
+                lhs_outer = span;
+                lhs_h = 1;
+                continue;
+            }
+            let kind = binary_expr_kind(kind, lhs, rhs);
+            lhs = Expr::new(kind, span);
             lhs_outer = span;
             lhs_h = next_h;
         }
         Some((lhs, lhs_h, lhs_outer))
     }
 
-    fn parse_multiplicative(&mut self) -> Option<(Expr, usize, Span)> {
-        let (mut lhs, mut lhs_h, mut lhs_outer) = self.parse_primary()?;
-        loop {
-            let op = match self.raw_current().kind {
-                TokenKind::Star => BinOp::Mul,
-                TokenKind::Slash => BinOp::Div,
-                _ => break,
-            };
-            let op_span = self.raw_current().span;
-            if lhs_h >= self.max_depth {
-                self.parse_diagnostics.push(Diagnostic::coded(
-                    "syntax.depth",
-                    format!("expression depth exceeds maximum ({})", self.max_depth),
-                    op_span,
-                ));
-                self.skip_flat_expr_tail();
-                break;
-            }
-            self.bump_raw();
-            let (rhs, rhs_h, rhs_outer) = self.parse_primary()?;
-            let next_h = lhs_h.max(rhs_h) + 1;
-            if next_h > self.max_depth {
-                self.parse_diagnostics.push(Diagnostic::coded(
-                    "syntax.depth",
-                    format!("expression depth exceeds maximum ({})", self.max_depth),
-                    op_span,
-                ));
-                self.skip_flat_expr_tail();
-                break;
-            }
-            let span = lhs_outer.merge(rhs_outer);
-            lhs = Expr::new(
-                ExprKind::Binary {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                span,
-            );
-            lhs_outer = span;
-            lhs_h = next_h;
+    /// Parse a run of prefix operators and their operand. The run is read iteratively and the
+    /// nested nodes are built only when the chain fits the height limit, so neither parsing nor
+    /// dropping a long prefix chain recurses beyond the clamped limit. Everything that does not
+    /// need to stay live across the recursive operand parse lives in helpers, so a nested group
+    /// costs few native stack bytes.
+    fn parse_unary(&mut self) -> Option<(Expr, usize, Span)> {
+        let prefixes = self.read_prefixes();
+        let mut operand = self.parse_primary()?;
+        if self.raw_current().kind == TokenKind::Dot {
+            operand = self.parse_postfix(operand);
         }
-        Some((lhs, lhs_h, lhs_outer))
+        Some(self.finish_unary(prefixes, operand))
     }
 
-    fn parse_primary(&mut self) -> Option<(Expr, usize, Span)> {
-        if self.raw_current().kind == TokenKind::InvalidChar {
-            let start = self.bump_raw().span;
-            let mut end = start;
-            while matches!(
-                self.raw_current().kind,
-                TokenKind::InvalidChar | TokenKind::Eq
-            ) {
-                end = self.bump_raw().span;
-            }
-            if self.can_start_recovery_operand() {
-                if let Some((_, _, rhs_outer)) = self.parse_primary() {
-                    end = rhs_outer;
-                }
-            }
-            let span = start.merge(end);
-            return Some((Expr::new(ExprKind::Error, span), 1, span));
+    #[inline(never)]
+    fn read_prefixes(&mut self) -> Vec<(UnaryOp, Span)> {
+        let mut prefixes: Vec<(UnaryOp, Span)> = Vec::new();
+        loop {
+            let op = match self.raw_current().kind {
+                TokenKind::Minus => UnaryOp::Neg,
+                TokenKind::Bang => UnaryOp::Not,
+                _ => break,
+            };
+            prefixes.push((op, self.bump_raw().span));
         }
+        prefixes
+    }
+
+    /// Apply the postfix steps and then the prefix operators to a parsed primary.
+    #[inline(never)]
+    fn finish_unary(
+        &mut self,
+        prefixes: Vec<(UnaryOp, Span)>,
+        operand: (Expr, usize, Span),
+    ) -> (Expr, usize, Span) {
+        let (expr, operand_h, outer) = operand;
+        if prefixes.is_empty() {
+            return (expr, operand_h, outer);
+        }
+        // Applying prefixes from the innermost out, the first one that pushes the height past
+        // the limit is the one reported.
+        let fits = self.max_depth.saturating_sub(operand_h);
+        if prefixes.len() > fits {
+            let offender = prefixes[prefixes.len() - fits - 1].1;
+            let first = prefixes[0].1;
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
+                format!("expression depth exceeds maximum ({})", self.max_depth),
+                offender,
+            ));
+            let span = first.merge(outer);
+            return (Expr::new(ExprKind::Error, span), 1, span);
+        }
+        let height = operand_h + prefixes.len();
+        let (expr, outer) = wrap_prefixes(expr, outer, prefixes);
+        (expr, height, outer)
+    }
+
+    /// Error recovery for an invalid character at the start of an operand. Kept out of
+    /// `parse_primary` so the recursive path through nested groups keeps a small native frame.
+    #[inline(never)]
+    fn parse_recovery_operand(&mut self) -> Option<(Expr, usize, Span)> {
+        let start = self.raw_current().span;
+        let mut end = self.skip_recovery_noise();
+        if self.can_start_recovery_operand() {
+            if let Some((_, _, rhs_outer)) = self.parse_primary() {
+                end = rhs_outer;
+            }
+        }
+        let span = start.merge(end);
+        Some((Expr::new(ExprKind::Error, span), 1, span))
+    }
+
+    /// A parenthesized expression; the only operand form that nests besides action blocks.
+    #[inline(never)]
+    fn parse_paren_expr(&mut self) -> Option<(Expr, usize, Span)> {
+        let open_span = self.current().span;
+        if self.depth >= self.max_depth {
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
+                format!("maximum nesting depth ({}) exceeded", self.max_depth),
+                open_span,
+            ));
+            self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+            return None;
+        }
+        self.depth += 1;
+        let prev_allow_brace = self.allow_brace_expr;
+        self.allow_brace_expr = true;
+        self.bump();
+        let inner = self.parse_expr();
+        let close_span = self
+            .expect(&TokenKind::RParen, "')'")
+            .unwrap_or_else(|| self.prev_span());
+        self.allow_brace_expr = prev_allow_brace;
+        self.depth -= 1;
+        inner.map(|(expr, h, _)| (expr, h, open_span.merge(close_span)))
+    }
+
+    /// Operands that cannot nest: names, literals and the "expected expression" error.
+    #[inline(never)]
+    fn parse_atom(&mut self) -> Option<(Expr, usize, Span)> {
         match &self.current().kind {
             TokenKind::Ident(_) if !self.at_new_declaration() => {
                 let tok = self.bump();
-                if let TokenKind::Ident(s) = tok.kind {
-                    Some((Expr::new(ExprKind::Ident(s), tok.span), 1, tok.span))
-                } else {
+                let TokenKind::Ident(s) = tok.kind else {
                     unreachable!()
-                }
+                };
+                Some((Expr::new(ExprKind::Ident(s), tok.span), 1, tok.span))
             }
             TokenKind::StringLit(_) => {
                 let tok = self.bump();
@@ -879,27 +1860,6 @@ impl Parser {
                 let span = self.bump().span;
                 Some((Expr::new(ExprKind::Error, span), 1, span))
             }
-            TokenKind::LParen => {
-                let open_span = self.current().span;
-                if self.depth >= self.max_depth {
-                    self.parse_diagnostics.push(Diagnostic::coded(
-                        "syntax.depth",
-                        format!("maximum nesting depth ({}) exceeded", self.max_depth),
-                        open_span,
-                    ));
-                    self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
-                    return None;
-                }
-                self.depth += 1;
-                self.bump();
-                let inner = self.parse_expr();
-                let close_span = self
-                    .expect(&TokenKind::RParen, "')'")
-                    .unwrap_or_else(|| self.prev_span());
-                self.depth -= 1;
-                inner.map(|(expr, h, _)| (expr, h, open_span.merge(close_span)))
-            }
-            TokenKind::LBrace => self.parse_action_block(),
             _ => {
                 let span = self.current().span;
                 self.parse_diagnostics
@@ -909,18 +1869,443 @@ impl Parser {
         }
     }
 
-    fn parse_action_block(&mut self) -> Option<(Expr, usize, Span)> {
+    fn parse_primary(&mut self) -> Option<(Expr, usize, Span)> {
+        if self.raw_current().kind == TokenKind::InvalidChar {
+            return self.parse_recovery_operand();
+        }
+        match &self.current().kind {
+            TokenKind::LParen => self.parse_paren_expr(),
+            TokenKind::LBrace if self.allow_brace_expr => self.parse_action_block(),
+            TokenKind::Pipe | TokenKind::OrOr => self.parse_action_block(),
+            TokenKind::LBracket => self.parse_list_literal(),
+            TokenKind::Ident(_)
+                if !self.at_new_declaration() && self.peek(1).kind == TokenKind::LParen =>
+            {
+                self.parse_named_call()
+            }
+            _ => self.parse_atom(),
+        }
+    }
+
+    /// `name call_args`, a record construction. Kept small because it sits on the recursive path
+    /// through nested argument lists.
+    #[inline(never)]
+    fn parse_named_call(&mut self) -> Option<(Expr, usize, Span)> {
+        let tok = self.bump();
+        let parsed = self.parse_call_args();
+        Some(self.finish_call(tok, parsed))
+    }
+
+    #[inline(never)]
+    fn finish_call(
+        &mut self,
+        tok: Token,
+        parsed: Option<(Vec<CallArg>, usize, Span)>,
+    ) -> (Expr, usize, Span) {
+        let TokenKind::Ident(name) = tok.kind else {
+            unreachable!("caller checked for an identifier")
+        };
+        let Some((args, height, close)) = parsed else {
+            let span = tok.span.merge(self.prev_span());
+            return (Expr::new(ExprKind::Error, span), 1, span);
+        };
+        let span = tok.span.merge(close);
+        if height + 1 > self.max_depth {
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
+                format!("expression depth exceeds maximum ({})", self.max_depth),
+                span,
+            ));
+            return (Expr::new(ExprKind::Error, span), 1, span);
+        }
+        let call = Box::new(CallExpr {
+            name,
+            name_span: tok.span,
+            args,
+        });
+        (Expr::new(ExprKind::Call(call), span), height + 1, span)
+    }
+
+    /// `list = "[" [ expression { "," expression } [ "," ] ] "]"`. Elements are read in a loop,
+    /// so a long literal costs no native stack; only its nesting is limited.
+    #[inline(never)]
+    fn parse_list_literal(&mut self) -> Option<(Expr, usize, Span)> {
         let open_span = self.current().span;
+        if self.depth >= self.max_depth {
+            self.skip_overdeep_group(open_span, TokenKind::LBracket, TokenKind::RBracket);
+            return None;
+        }
+        self.depth += 1;
+        let prev_allow_brace = self.allow_brace_expr;
+        self.allow_brace_expr = true;
+        self.bump(); // '['
+        let mut items = Vec::new();
+        let mut max_child_h = 0usize;
+        while !self.at_list_end() {
+            let before_pos = self.pos;
+            if let Some((item, height, _)) = self.parse_expr() {
+                max_child_h = max_child_h.max(height);
+                items.push(item);
+            }
+            if self.current().kind == TokenKind::Comma {
+                self.bump();
+            } else if self.at_list_end() || self.pos != before_pos {
+                break;
+            } else {
+                self.bump();
+            }
+        }
+        self.allow_brace_expr = prev_allow_brace;
+        self.finish_list(open_span, items, max_child_h)
+    }
+
+    /// Whether the cursor is at a token that ends a list literal's element loop.
+    fn at_list_end(&self) -> bool {
+        matches!(
+            self.current().kind,
+            TokenKind::RBracket
+                | TokenKind::RBrace
+                | TokenKind::RParen
+                | TokenKind::Component
+                | TokenKind::Eof
+        ) || self.at_new_declaration()
+    }
+
+    #[inline(never)]
+    fn finish_list(
+        &mut self,
+        open_span: Span,
+        items: Vec<Expr>,
+        max_child_h: usize,
+    ) -> Option<(Expr, usize, Span)> {
+        let close_span = self
+            .expect(&TokenKind::RBracket, "']'")
+            .unwrap_or_else(|| self.prev_span());
+        self.depth -= 1;
+        let span = open_span.merge(close_span);
+        if max_child_h + 1 > self.max_depth {
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
+                format!("expression depth exceeds maximum ({})", self.max_depth),
+                span,
+            ));
+            return Some((Expr::new(ExprKind::Error, span), 1, span));
+        }
+        Some((
+            Expr::new(ExprKind::List(items), span),
+            max_child_h + 1,
+            span,
+        ))
+    }
+
+    /// Report an over-deep group and skip it iteratively without stealing outer delimiters.
+    #[inline(never)]
+    fn skip_overdeep_group(&mut self, open_span: Span, open: TokenKind, close: TokenKind) {
+        self.parse_diagnostics.push(Diagnostic::coded(
+            "syntax.depth",
+            format!("maximum nesting depth ({}) exceeded", self.max_depth),
+            open_span,
+        ));
+        self.skip_balanced(open, close);
+    }
+
+    /// `call_args = "(" [ call_arg { "," call_arg } [ "," ] ] ")"` with the cursor on `(`.
+    /// Returns the arguments, the greatest argument height and the closing span, or `None` when
+    /// the nesting limit skipped the whole list.
+    #[inline(never)]
+    fn parse_call_args(&mut self) -> Option<(Vec<CallArg>, usize, Span)> {
+        let open_span = self.current().span;
+        if self.depth >= self.max_depth {
+            self.skip_overdeep_group(open_span, TokenKind::LParen, TokenKind::RParen);
+            return None;
+        }
+        self.depth += 1;
+        let prev_allow_brace = self.allow_brace_expr;
+        self.allow_brace_expr = true;
+        self.bump(); // '('
+        let mut args = Vec::new();
+        let mut max_arg_h = 0usize;
+        while !self.at_args_end() {
+            let before_pos = self.pos;
+            if let Some(arg) = self.parse_call_arg(&mut max_arg_h) {
+                args.push(arg);
+            }
+            if self.current().kind == TokenKind::Comma {
+                self.bump();
+            } else if self.at_args_end() {
+                break;
+            } else if self.pos == before_pos {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.allow_brace_expr = prev_allow_brace;
+        let close = self.close_args();
+        Some((args, max_arg_h, close))
+    }
+
+    /// Whether the cursor is at a token that ends an argument list's loop.
+    fn at_args_end(&self) -> bool {
+        matches!(
+            self.current().kind,
+            TokenKind::RParen | TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+        ) || self.at_new_declaration()
+    }
+
+    #[inline(never)]
+    fn close_args(&mut self) -> Span {
+        let close = self
+            .expect(&TokenKind::RParen, "')'")
+            .unwrap_or_else(|| self.prev_span());
+        self.depth -= 1;
+        close
+    }
+
+    /// `call_arg = [ name ":" ] expression`, raising `max_height` to the value's height.
+    #[inline(never)]
+    fn parse_call_arg(&mut self, max_height: &mut usize) -> Option<CallArg> {
+        let name = self.parse_arg_label();
+        let (value, height, _) = self.parse_expr()?;
+        *max_height = (*max_height).max(height);
+        Some(Self::make_call_arg(name, value))
+    }
+
+    #[inline(never)]
+    fn parse_arg_label(&mut self) -> Option<(String, Span)> {
+        let named = matches!(self.peek(0).kind, TokenKind::Ident(_))
+            && matches!(self.peek(1).kind, TokenKind::Colon);
+        if !named {
+            return None;
+        }
+        let label = self.expect_ident("argument name")?;
+        self.bump(); // ':'
+        Some(label)
+    }
+
+    #[inline(never)]
+    fn make_call_arg(name: Option<(String, Span)>, value: Expr) -> CallArg {
+        let span = name
+            .as_ref()
+            .map_or(value.span, |(_, s)| *s)
+            .merge(value.span);
+        CallArg { name, value, span }
+    }
+
+    /// `postfix = primary { "." name [ call_args ] }`. Each step adds one level to the height.
+    /// The steps are read iteratively and the nested nodes are built only when the chain fits
+    /// the height limit, so neither parsing nor dropping a long chain recurses past the limit.
+    #[inline(never)]
+    fn parse_postfix(&mut self, operand: (Expr, usize, Span)) -> (Expr, usize, Span) {
+        let (expr, height, outer) = operand;
+        let mut steps: Vec<PostfixStep> = Vec::new();
+        let mut state = PostfixState {
+            height,
+            offender: None,
+        };
+        while self.raw_current().kind == TokenKind::Dot {
+            if !self.parse_postfix_step(&mut steps, &mut state) {
+                break;
+            }
+        }
+        self.build_postfix(expr, outer, steps, state)
+    }
+
+    /// Read one `.name` or `.name(...)` step. Returns `false` when the name is missing.
+    #[inline(never)]
+    fn parse_postfix_step(
+        &mut self,
+        steps: &mut Vec<PostfixStep>,
+        state: &mut PostfixState,
+    ) -> bool {
+        self.bump_raw(); // '.'
+        let Some((name, name_span)) = self.expect_ident("field or method name") else {
+            return false;
+        };
+        let mut step = PostfixStep {
+            name,
+            name_span,
+            args: None,
+            end: name_span,
+        };
+        let mut arg_h = 0;
+        if self.raw_current().kind == TokenKind::LParen {
+            match self.parse_call_args() {
+                Some((args, args_h, close)) => {
+                    step.args = Some(args);
+                    arg_h = args_h;
+                    step.end = close;
+                }
+                None => {
+                    step.args = Some(Vec::new());
+                    step.end = name_span.merge(self.prev_span());
+                }
+            }
+        }
+        state.height = state.height.max(arg_h) + 1;
+        if state.height > self.max_depth && state.offender.is_none() {
+            state.offender = Some(name_span);
+        }
+        steps.push(step);
+        true
+    }
+
+    #[inline(never)]
+    fn build_postfix(
+        &mut self,
+        expr: Expr,
+        outer: Span,
+        steps: Vec<PostfixStep>,
+        state: PostfixState,
+    ) -> (Expr, usize, Span) {
+        if let Some(offender) = state.offender {
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
+                format!("expression depth exceeds maximum ({})", self.max_depth),
+                offender,
+            ));
+            let end = steps.last().map_or(outer, |s| s.end);
+            let span = outer.merge(end);
+            return (Expr::new(ExprKind::Error, span), 1, span);
+        }
+        let mut expr = expr;
+        let mut span = outer;
+        for step in steps {
+            span = span.merge(step.end);
+            expr = match step.args {
+                Some(args) => Expr::new(
+                    ExprKind::MethodCall(Box::new(MethodCallExpr {
+                        target: expr,
+                        name: step.name,
+                        name_span: step.name_span,
+                        args,
+                    })),
+                    span,
+                ),
+                None => Expr::new(
+                    ExprKind::Field {
+                        target: Box::new(expr),
+                        name: step.name,
+                        name_span: step.name_span,
+                    },
+                    span,
+                ),
+            };
+        }
+        (expr, state.height, span)
+    }
+
+    /// Whether the cursor is at a token that ends an action parameter list loop.
+    fn at_param_list_end(&self) -> bool {
+        matches!(
+            self.current().kind,
+            TokenKind::Pipe
+                | TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::Prop
+                | TokenKind::State
+                | TokenKind::Derived
+                | TokenKind::View
+                | TokenKind::Component
+                | TokenKind::Eof
+        ) || self.at_new_declaration()
+    }
+
+    /// Iteratively skip an over-deep action block (including any leading `|...|` or `||` header)
+    /// without stealing outer delimiters.
+    #[inline(never)]
+    fn skip_overdeep_action(&mut self) {
+        match self.current().kind {
+            TokenKind::OrOr => {
+                self.bump();
+            }
+            TokenKind::Pipe => {
+                self.bump();
+                while !self.at_param_list_end() {
+                    self.bump();
+                }
+                if self.current().kind == TokenKind::Pipe {
+                    self.bump();
+                }
+            }
+            _ => {}
+        }
+        if self.current().kind == TokenKind::LBrace {
+            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+        }
+    }
+
+    /// Parse `"|" [ name { "," name } [ "," ] ] "|"` with the cursor on the opening `|`.
+    /// Returns the parsed parameters, the span of the list, and whether a closing `|` was found.
+    #[inline(never)]
+    fn parse_action_params(&mut self) -> (Vec<ActionParam>, Option<Span>, bool) {
+        let open_span = self.bump().span; // '|'
+        let mut params = Vec::new();
+        while !self.at_param_list_end() {
+            if let Some((name, span)) = self.expect_ident("parameter name") {
+                params.push(ActionParam { name, span });
+                if self.current().kind == TokenKind::Comma {
+                    self.bump();
+                } else if !self.at_param_list_end() {
+                    break;
+                }
+            } else if self.current().kind == TokenKind::Comma {
+                self.bump();
+            } else if !self.at_param_list_end() {
+                self.bump();
+                if self.current().kind == TokenKind::Comma {
+                    self.bump();
+                }
+            }
+        }
+        let close = self.expect(&TokenKind::Pipe, "'|'");
+        if close.is_none() {
+            while !self.at_param_list_end() {
+                self.bump();
+            }
+            if self.current().kind == TokenKind::Pipe {
+                let end = self.bump().span;
+                return (params, Some(open_span.merge(end)), true);
+            }
+        }
+        let end = close.unwrap_or_else(|| self.prev_span());
+        (params, Some(open_span.merge(end)), close.is_some())
+    }
+
+    #[inline(never)]
+    fn parse_action_block(&mut self) -> Option<(Expr, usize, Span)> {
+        let start_span = self.current().span;
         if self.depth >= self.max_depth {
             self.parse_diagnostics.push(Diagnostic::coded(
                 "syntax.depth",
                 format!("maximum nesting depth ({}) exceeded", self.max_depth),
-                open_span,
+                start_span,
             ));
-            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            self.skip_overdeep_action();
             return None;
         }
+        let (params, params_span, had_params_close) = match self.current().kind {
+            TokenKind::OrOr => {
+                let span = self.bump().span;
+                (Vec::new(), Some(span), true)
+            }
+            TokenKind::Pipe => self.parse_action_params(),
+            _ => (Vec::new(), None, true),
+        };
+        if self.current().kind != TokenKind::LBrace {
+            if had_params_close {
+                self.parse_diagnostics
+                    .push(Diagnostic::new("expected '{'", self.current().span));
+            }
+            let end = params_span.unwrap_or(start_span);
+            let span = start_span.merge(end);
+            return Some((Expr::new(ExprKind::Error, span), 1, span));
+        }
         self.depth += 1;
+        let prev_allow_brace = self.allow_brace_expr;
+        self.allow_brace_expr = true;
         self.bump(); // '{'
         let mut stmts = Vec::new();
         let mut max_child_h = 0usize;
@@ -930,7 +2315,7 @@ impl Parser {
         ) && !self.at_new_declaration()
         {
             let before_pos = self.pos;
-            let Some((target, target_span)) = self.expect_ident("assignment target") else {
+            let Some((name, name_span)) = self.expect_ident("statement") else {
                 if matches!(
                     self.current().kind,
                     TokenKind::RBrace | TokenKind::RParen | TokenKind::Component | TokenKind::Eof
@@ -940,45 +2325,76 @@ impl Parser {
                 self.bump();
                 continue;
             };
-            if self.expect(&TokenKind::Eq, "'='").is_none() {
-                if matches!(
-                    self.current().kind,
-                    TokenKind::RBrace | TokenKind::RParen | TokenKind::Component | TokenKind::Eof
-                ) {
-                    break;
-                }
-                if self.pos == before_pos {
+            match self.current().kind {
+                TokenKind::Eq => {
                     self.bump();
+                    if let Some((value, val_h, val_outer)) = self.parse_expr() {
+                        if val_h + 1 > self.max_depth {
+                            self.parse_diagnostics.push(Diagnostic::coded(
+                                "syntax.depth",
+                                format!("expression depth exceeds maximum ({})", self.max_depth),
+                                name_span.merge(val_outer),
+                            ));
+                        } else {
+                            max_child_h = max_child_h.max(val_h);
+                            stmts.push(ActionStmt::Assign(AssignStmt {
+                                target: name,
+                                target_span: name_span,
+                                value,
+                                span: name_span.merge(val_outer),
+                            }));
+                        }
+                    } else if !self.at_new_declaration()
+                        && !matches!(
+                            self.current().kind,
+                            TokenKind::Comma
+                                | TokenKind::RBrace
+                                | TokenKind::RParen
+                                | TokenKind::Component
+                                | TokenKind::Eof
+                        )
+                    {
+                        self.bump();
+                    }
                 }
-                continue;
-            }
-            if let Some((value, val_h, val_outer)) = self.parse_expr() {
-                if val_h + 1 > self.max_depth {
-                    self.parse_diagnostics.push(Diagnostic::coded(
-                        "syntax.depth",
-                        format!("expression depth exceeds maximum ({})", self.max_depth),
-                        target_span.merge(val_outer),
-                    ));
-                } else {
-                    max_child_h = max_child_h.max(val_h);
-                    stmts.push(AssignStmt {
-                        target,
-                        target_span,
-                        value,
-                        span: target_span.merge(val_outer),
-                    });
+                TokenKind::LParen => {
+                    if let Some((args, args_h, close_span)) = self.parse_call_args() {
+                        let stmt_span = name_span.merge(close_span);
+                        if args_h + 1 > self.max_depth {
+                            self.parse_diagnostics.push(Diagnostic::coded(
+                                "syntax.depth",
+                                format!("expression depth exceeds maximum ({})", self.max_depth),
+                                stmt_span,
+                            ));
+                        } else {
+                            max_child_h = max_child_h.max(args_h);
+                            stmts.push(ActionStmt::Call(CallStmt {
+                                callee: name,
+                                callee_span: name_span,
+                                args,
+                                span: stmt_span,
+                            }));
+                        }
+                    }
                 }
-            } else if !self.at_new_declaration()
-                && !matches!(
-                    self.current().kind,
-                    TokenKind::Comma
-                        | TokenKind::RBrace
-                        | TokenKind::RParen
-                        | TokenKind::Component
-                        | TokenKind::Eof
-                )
-            {
-                self.bump();
+                _ => {
+                    self.parse_diagnostics
+                        .push(Diagnostic::new("expected '=' or '('", self.current().span));
+                    if matches!(
+                        self.current().kind,
+                        TokenKind::RBrace
+                            | TokenKind::RParen
+                            | TokenKind::Component
+                            | TokenKind::Eof
+                    ) || self.at_new_declaration()
+                    {
+                        break;
+                    }
+                    if self.current().kind == TokenKind::Comma || self.pos == before_pos {
+                        self.bump();
+                    }
+                    continue;
+                }
             }
             if matches!(self.current().kind, TokenKind::Comma) {
                 self.bump();
@@ -987,10 +2403,18 @@ impl Parser {
         let close_span = self
             .expect(&TokenKind::RBrace, "'}'")
             .unwrap_or_else(|| self.prev_span());
+        self.allow_brace_expr = prev_allow_brace;
         self.depth -= 1;
-        let span = open_span.merge(close_span);
+        let span = start_span.merge(close_span);
         Some((
-            Expr::new(ExprKind::ActionBlock(stmts), span),
+            Expr::new(
+                ExprKind::ActionBlock(Box::new(ActionBlock {
+                    params,
+                    params_span,
+                    stmts,
+                })),
+                span,
+            ),
             max_child_h + 1,
             span,
         ))
@@ -1028,8 +2452,9 @@ mod tests {
         assert_eq!(comp.name, "Counter");
         assert_eq!(comp.fields.len(), 2);
         assert_eq!(comp.view.len(), 1);
-        assert_eq!(comp.view[0].tag, "Column");
-        assert_eq!(comp.view[0].children.len(), 2);
+        let root = comp.view[0].as_element().unwrap();
+        assert_eq!(root.tag, "Column");
+        assert_eq!(root.children.len(), 2);
     }
 
     #[test]
@@ -1044,7 +2469,10 @@ mod tests {
             ViewBlockState::Malformed
         );
         assert_eq!(out.document.components[0].view.len(), 1);
-        assert_eq!(out.document.components[0].view[0].tag, "Text");
+        assert_eq!(
+            out.document.components[0].view[0].as_element().unwrap().tag,
+            "Text"
+        );
     }
 
     #[test]
@@ -1085,7 +2513,10 @@ mod tests {
             ViewBlockState::Malformed
         );
         assert_eq!(v2.document.components[0].view.len(), 1);
-        assert_eq!(v2.document.components[0].view[0].tag, "Text");
+        assert_eq!(
+            v2.document.components[0].view[0].as_element().unwrap().tag,
+            "Text"
+        );
 
         // 3. Independent lex error before or after `view {}` leaves `view` Present
         let before = parse("component C { state x: int = 1 @ view {} }");
@@ -1108,14 +2539,20 @@ mod tests {
             ViewBlockState::Malformed
         );
         assert_eq!(two.document.components[0].view.len(), 1);
-        assert_eq!(two.document.components[0].view[0].tag, "Text");
+        assert_eq!(
+            two.document.components[0].view[0].as_element().unwrap().tag,
+            "Text"
+        );
         assert_eq!(two.document.components[1].name, "B");
         assert_eq!(
             two.document.components[1].view_state,
             ViewBlockState::Present
         );
         assert_eq!(two.document.components[1].view.len(), 1);
-        assert_eq!(two.document.components[1].view[0].tag, "Text");
+        assert_eq!(
+            two.document.components[1].view[0].as_element().unwrap().tag,
+            "Text"
+        );
         assert!(two
             .diagnostics
             .iter()
@@ -1139,7 +2576,13 @@ mod tests {
             .any(|d| d.message.contains("maximum nesting depth")));
         assert_eq!(out_deep.document.components.len(), 2);
         assert_eq!(out_deep.document.components[1].name, "B");
-        assert_eq!(out_deep.document.components[1].view[0].tag, "Text");
+        assert_eq!(
+            out_deep.document.components[1].view[0]
+                .as_element()
+                .unwrap()
+                .tag,
+            "Text"
+        );
 
         // 2. Parenthesized expressions: 4 nested parens OK, 5 exceeds limit
         let ok_paren = "component A { state x: int = ((((1)))) view { Text(\"ok\") } }";
@@ -1192,20 +2635,59 @@ mod tests {
                     | ExprKind::Float(_)
                     | ExprKind::Bool(_)
                     | ExprKind::Error => heights.push(1),
-                    ExprKind::Binary { lhs, rhs, .. } => {
+                    ExprKind::Binary { lhs, rhs, .. }
+                    | ExprKind::Compare { lhs, rhs, .. }
+                    | ExprKind::Logical { lhs, rhs, .. } => {
                         stack.push(Task::Finish(2));
                         stack.push(Task::Enter(rhs));
                         stack.push(Task::Enter(lhs));
                     }
-                    ExprKind::ActionBlock(stmts) => {
-                        if stmts.is_empty() {
-                            heights.push(1);
-                        } else {
-                            stack.push(Task::Finish(stmts.len()));
-                            for stmt in stmts.iter().rev() {
-                                stack.push(Task::Enter(&stmt.value));
+                    ExprKind::Unary { operand, .. } => {
+                        stack.push(Task::Finish(1));
+                        stack.push(Task::Enter(operand));
+                    }
+                    ExprKind::ActionBlock(block) => {
+                        let mut count = 0usize;
+                        for stmt in &block.stmts {
+                            match stmt {
+                                ActionStmt::Assign(_) => count += 1,
+                                ActionStmt::Call(call) => count += call.args.len(),
                             }
                         }
+                        if count == 0 {
+                            heights.push(1);
+                        } else {
+                            stack.push(Task::Finish(count));
+                            for stmt in block.stmts.iter().rev() {
+                                match stmt {
+                                    ActionStmt::Assign(assign) => {
+                                        stack.push(Task::Enter(&assign.value));
+                                    }
+                                    ActionStmt::Call(call) => {
+                                        stack.extend(
+                                            call.args.iter().rev().map(|a| Task::Enter(&a.value)),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ExprKind::List(items) => {
+                        stack.push(Task::Finish(items.len()));
+                        stack.extend(items.iter().rev().map(Task::Enter));
+                    }
+                    ExprKind::Call(call) => {
+                        stack.push(Task::Finish(call.args.len()));
+                        stack.extend(call.args.iter().rev().map(|a| Task::Enter(&a.value)));
+                    }
+                    ExprKind::Field { target, .. } => {
+                        stack.push(Task::Finish(1));
+                        stack.push(Task::Enter(target));
+                    }
+                    ExprKind::MethodCall(call) => {
+                        stack.push(Task::Finish(1 + call.args.len()));
+                        stack.extend(call.args.iter().rev().map(|a| Task::Enter(&a.value)));
+                        stack.push(Task::Enter(&call.target));
                     }
                 },
                 Task::Finish(count) => {
@@ -1255,7 +2737,11 @@ mod tests {
         let ok_act = "component A { state n: int = 0 view { Button(\"x\", on_click: { n = 1 }) } }";
         let out_ok = parse_with_max_depth(ok_act, 2);
         assert!(out_ok.diagnostics.is_empty(), "{:?}", out_ok.diagnostics);
-        let ok_expr = &out_ok.document.components[0].view[0].named_args[0].value;
+        let ok_expr = &out_ok.document.components[0].view[0]
+            .as_element()
+            .unwrap()
+            .named_args[0]
+            .value;
         assert_eq!(iterative_expr_height(ok_expr), 2);
 
         let tall_act =
@@ -1265,7 +2751,11 @@ mod tests {
             .diagnostics
             .iter()
             .any(|d| d.message.contains("expression depth exceeds maximum")));
-        let tall_expr = &out_tall.document.components[0].view[0].named_args[0].value;
+        let tall_expr = &out_tall.document.components[0].view[0]
+            .as_element()
+            .unwrap()
+            .named_args[0]
+            .value;
         assert!(
             iterative_expr_height(tall_expr) <= 2,
             "recovered action block AST height must stay within limit"
@@ -1331,5 +2821,402 @@ mod tests {
             ViewBlockState::Present
         );
         drop(out_over);
+    }
+
+    /// Deterministic fully parenthesized rendering used to check precedence and associativity.
+    fn render(expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::Ident(name) => name.clone(),
+            ExprKind::Int(v) => v.to_string(),
+            ExprKind::Float(v) => format!("{v:?}"),
+            ExprKind::Bool(v) => v.to_string(),
+            ExprKind::String(s) => format!("{:?}", s.as_str()),
+            ExprKind::Error => "<error>".to_string(),
+            ExprKind::ActionBlock(_) => "<action>".to_string(),
+            ExprKind::List(items) => format!(
+                "[{}]",
+                items.iter().map(render).collect::<Vec<_>>().join(", ")
+            ),
+            ExprKind::Call(call) => format!("{}({})", call.name, render_args(&call.args)),
+            ExprKind::Field { target, name, .. } => format!("{}.{name}", render(target)),
+            ExprKind::MethodCall(call) => format!(
+                "{}.{}({})",
+                render(&call.target),
+                call.name,
+                render_args(&call.args)
+            ),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let sym = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                };
+                format!("({} {sym} {})", render(lhs), render(rhs))
+            }
+            ExprKind::Compare { op, lhs, rhs } => {
+                let sym = match op {
+                    CompareOp::Eq => "==",
+                    CompareOp::Ne => "!=",
+                    CompareOp::Lt => "<",
+                    CompareOp::Le => "<=",
+                    CompareOp::Gt => ">",
+                    CompareOp::Ge => ">=",
+                };
+                format!("({} {sym} {})", render(lhs), render(rhs))
+            }
+            ExprKind::Logical { op, lhs, rhs } => {
+                let sym = match op {
+                    LogicOp::And => "&&",
+                    LogicOp::Or => "||",
+                };
+                format!("({} {sym} {})", render(lhs), render(rhs))
+            }
+            ExprKind::Unary { op, operand } => {
+                let sym = match op {
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Not => "!",
+                };
+                format!("({sym}{})", render(operand))
+            }
+        }
+    }
+
+    fn render_args(args: &[CallArg]) -> String {
+        args.iter()
+            .map(|arg| match &arg.name {
+                Some((name, _)) => format!("{name}: {}", render(&arg.value)),
+                None => render(&arg.value),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn parse_field_expr(expr_src: &str, depth: usize) -> (Option<Expr>, Vec<Diagnostic>) {
+        let src = format!("component C {{ state x = {expr_src} view {{ Text(\"ok\") }} }}");
+        let mut out = parse_with_max_depth(&src, depth);
+        let init = out.document.components[0].fields.remove(0).init;
+        (init, out.diagnostics)
+    }
+
+    fn shape(expr_src: &str) -> String {
+        let (init, diagnostics) = parse_field_expr(expr_src, DEFAULT_MAX_NESTING_DEPTH);
+        assert!(diagnostics.is_empty(), "{expr_src}: {diagnostics:?}");
+        render(&init.expect("initializer"))
+    }
+
+    #[test]
+    fn operator_precedence_and_associativity_follow_the_table() {
+        for (source, expected) in [
+            // Prefix binds tighter than `*`, and prefixes nest right to left.
+            ("-a * b", "((-a) * b)"),
+            ("!a && b", "((!a) && b)"),
+            ("- - a", "(-(-a))"),
+            ("!-a", "(!(-a))"),
+            ("-!a", "(-(!a))"),
+            ("a - -b", "(a - (-b))"),
+            ("a*-b", "(a * (-b))"),
+            // `*` and `/` bind tighter than `+` and `-`; both levels are left associative.
+            ("a + b * c", "(a + (b * c))"),
+            ("a - b - c", "((a - b) - c)"),
+            ("a / b * c", "((a / b) * c)"),
+            // Arithmetic binds tighter than comparison.
+            ("a + 1 < b * 2", "((a + 1) < (b * 2))"),
+            ("a == b + 1", "(a == (b + 1))"),
+            // Comparison binds tighter than `&&`, which binds tighter than `||`.
+            ("a < b && c > d", "((a < b) && (c > d))"),
+            ("a || b && c", "(a || (b && c))"),
+            ("a && b || c", "((a && b) || c)"),
+            ("a || b || c", "((a || b) || c)"),
+            ("a && b && c", "((a && b) && c)"),
+            // Parentheses override everything, including the no-chaining rule.
+            ("(a || b) && c", "((a || b) && c)"),
+            ("(a == b) == c", "((a == b) == c)"),
+            ("a == (b == c)", "(a == (b == c))"),
+            ("-(a + b)", "(-(a + b))"),
+            // Every comparison operator.
+            ("a == b", "(a == b)"),
+            ("a != b", "(a != b)"),
+            ("a < b", "(a < b)"),
+            ("a <= b", "(a <= b)"),
+            ("a > b", "(a > b)"),
+            ("a >= b", "(a >= b)"),
+            // Operators work without surrounding whitespace.
+            ("a<=b", "(a <= b)"),
+            ("a>=-b", "(a >= (-b))"),
+            ("a!=!b", "(a != (!b))"),
+        ] {
+            assert_eq!(shape(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn prefix_operator_spans_cover_the_operand() {
+        let src = "component C { state x = - (a + 1) view { Text(\"ok\") } }";
+        let out = parse(src);
+        assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+        let init = out.document.components[0].fields[0].init.as_ref().unwrap();
+        assert_eq!(&src[init.span.start..init.span.end], "- (a + 1)");
+        let ExprKind::Unary { operand, .. } = &init.kind else {
+            panic!("expected unary expression");
+        };
+        assert_eq!(&src[operand.span.start..operand.span.end], "a + 1");
+    }
+
+    #[test]
+    fn chained_comparisons_report_one_expected_diagnostic_at_the_second_operator() {
+        for (source, second) in [
+            ("a < b < c", "<"),
+            ("a == b == c", "=="),
+            ("a < b == c != d", "=="),
+            ("a < b < c < d", "<"),
+        ] {
+            let src = format!("component C {{ state x = {source} view {{ Text(\"ok\") }} }}");
+            let out = parse(&src);
+            assert_eq!(out.diagnostics.len(), 1, "{source}: {:?}", out.diagnostics);
+            let diagnostic = &out.diagnostics[0];
+            assert_eq!(diagnostic.code, "syntax.expected", "{source}");
+            assert_eq!(
+                &src[diagnostic.span.start..diagnostic.span.end],
+                second,
+                "{source}"
+            );
+            let init = out.document.components[0].fields[0].init.as_ref().unwrap();
+            assert_eq!(init.kind, ExprKind::Error, "{source}");
+            assert_eq!(&src[init.span.start..init.span.end], source, "{source}");
+            assert_eq!(out.document.components[0].view.len(), 1, "{source}");
+        }
+        // A chain still ends at `&&`, which stays a normal operator around the error node.
+        assert_eq!(
+            parse("component C { state x = a < b < c && d view { Text(\"ok\") } }")
+                .diagnostics
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn new_operators_recover_from_a_missing_operand_like_plus() {
+        for operator in ["<", "<=", ">", ">=", "==", "!=", "&&", "||"] {
+            for tail in ["", " view { Text(\"ok\") }", " state m = zz view {}"] {
+                let plus = parse(&format!("component C {{ state x = n + {tail} }}"));
+                let new = parse(&format!("component C {{ state x = n {operator} {tail} }}"));
+                let codes = |out: &ParseOutput| -> Vec<&'static str> {
+                    out.diagnostics.iter().map(|d| d.code).collect()
+                };
+                assert_eq!(codes(&plus), codes(&new), "{operator} / {tail}");
+                assert_eq!(
+                    plus.document.components[0].fields.len(),
+                    new.document.components[0].fields.len(),
+                    "{operator} / {tail}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_character_before_a_prefix_operand_reports_only_the_character() {
+        for source in [
+            "component A { view { Text(\"x\" @ -1) } }",
+            "component A { view { Text(\"x\" @ !flag) } }",
+            "component A { view { Text(\"x\" @ - - !n) } }",
+            "component A { view { Text(\"x\" @ -1 < 2 && ok) } }",
+            "component A { state n = 1 + @ -1 view { Text(\"x\") } }",
+        ] {
+            let out = parse(source);
+            let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code).collect();
+            assert_eq!(codes, vec!["syntax.character"], "{source}");
+        }
+    }
+
+    #[test]
+    fn prefix_chains_respect_the_height_limit_without_recursing() {
+        // `-` repeated k times over a name has height k + 1.
+        let limit = 4;
+        let chain = |k: usize, op: &str| format!("{}x", op.repeat(k));
+        let (init, diagnostics) = parse_field_expr(&chain(3, "-"), limit);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(iterative_expr_height(&init.unwrap()), 4);
+
+        for op in ["-", "!", "- ", "! "] {
+            let (init, diagnostics) = parse_field_expr(&chain(4, op), limit);
+            let codes: Vec<&str> = diagnostics.iter().map(|d| d.code).collect();
+            assert_eq!(codes, vec!["syntax.depth"], "{op:?}");
+            assert_eq!(init.expect("error node").kind, ExprKind::Error);
+        }
+
+        // The prefix run counts together with the operand's own height.
+        let (_, diagnostics) = parse_field_expr("-(a + b + c)", limit);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let (_, diagnostics) = parse_field_expr("-(a + b + c + d)", limit);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "syntax.depth");
+        let (_, diagnostics) = parse_field_expr("--(a + b + c)", limit);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "syntax.depth");
+
+        // A huge run reports once and neither parsing nor dropping recurses.
+        let long = chain(200_000, "-");
+        let src =
+            format!("component C {{ state x = {long} state keep = 1 view {{ Text(\"ok\") }} }}");
+        for depth in [DEFAULT_MAX_NESTING_DEPTH, usize::MAX] {
+            let out = parse_with_max_depth(&src, depth);
+            let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code).collect();
+            assert_eq!(codes, vec!["syntax.depth"]);
+            assert_eq!(out.document.components[0].fields.len(), 2);
+            drop(out);
+        }
+
+        // A run exactly at the hard cap builds a deep chain that must still drop safely.
+        let at_cap = chain(HARD_MAX_NESTING_DEPTH - 1, "!");
+        let (init, diagnostics) = parse_field_expr(&at_cap, usize::MAX);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(
+            iterative_expr_height(&init.unwrap()),
+            HARD_MAX_NESTING_DEPTH
+        );
+    }
+
+    #[test]
+    fn long_logical_and_comparison_chains_respect_the_height_limit() {
+        let limit = 4;
+        for joiner in ["&&", "||", "+", "*"] {
+            let join = |n: usize| vec!["a"; n].join(&format!(" {joiner} "));
+            let (_, diagnostics) = parse_field_expr(&join(4), limit);
+            assert!(diagnostics.is_empty(), "{joiner}: {diagnostics:?}");
+            let (_, diagnostics) = parse_field_expr(&join(5), limit);
+            assert_eq!(diagnostics.len(), 1, "{joiner}");
+            assert_eq!(diagnostics[0].code, "syntax.depth", "{joiner}");
+        }
+
+        // Mixed operators: the height of `a && b && c && d && e` is 5, one over the limit.
+        let src = format!(
+            "component A {{ state x = {} view {{ Text(\"ok\") }} }} component B {{ view {{ Text(\"b\") }} }}",
+            "a && b && c && d && e"
+        );
+        let out = parse_with_max_depth(&src, limit);
+        let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["syntax.depth"]);
+        assert_eq!(out.document.components.len(), 2);
+
+        // The skipped tail also covers new operators and prefixes inside it.
+        let src = "component A { state x = a && b && c && d && -e < !f || g view { Text(\"ok\") } } component B { view { Text(\"b\") } }";
+        let out = parse_with_max_depth(src, limit);
+        let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["syntax.depth"]);
+        assert_eq!(out.document.components.len(), 2);
+        assert_eq!(out.document.components[0].view.len(), 1);
+
+        // A long `&&` chain well over the default limit is one depth diagnostic.
+        let long = vec!["a"; 500].join(" && ");
+        let (_, diagnostics) = parse_field_expr(&long, DEFAULT_MAX_NESTING_DEPTH);
+        let codes: Vec<&str> = diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, vec!["syntax.depth"]);
+    }
+
+    #[test]
+    fn long_alternating_invalid_characters_and_prefix_operators_do_not_recurse() {
+        let n = 100_000;
+        for unit in ["@ -", "@ !", "@ - @ !", "- @ ", "! @ "] {
+            let run = unit.repeat(n);
+            for operand in ["1", "x", ""] {
+                let src = format!(
+                    "component C {{ state x = 1 state e = {run} {operand} state keep = 1 view {{ Text(\"ok\") }} }}"
+                );
+                for depth in [DEFAULT_MAX_NESTING_DEPTH, usize::MAX] {
+                    let out = parse_with_max_depth(&src, depth);
+                    // Every invalid character reports once; nothing else is reported for the run.
+                    assert!(
+                        out.diagnostics
+                            .iter()
+                            .all(|d| d.code == "syntax.character" || d.code == "syntax.expected"),
+                        "{unit:?}: {:?}",
+                        out.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>()
+                    );
+                    let count = out
+                        .diagnostics
+                        .iter()
+                        .filter(|d| d.code == "syntax.character")
+                        .count();
+                    assert_eq!(count, unit.matches(['@']).count() * n, "{unit:?}");
+                    let fields = &out.document.components[0].fields;
+                    assert!(
+                        fields.iter().any(|f| f.name == "keep"),
+                        "{unit:?} {operand:?}"
+                    );
+                    assert_eq!(out.document.components[0].view.len(), 1);
+                    drop(out);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_alternating_invalid_characters_and_prefix_parentheses_stay_bounded() {
+        // The run opens `n` parentheses that never close. Over the nesting limit the parser
+        // skips the unbalanced group iteratively, exactly as it does for a plain `(` run; the
+        // skip stops at the next `component`, which is preserved.
+        let n = 100_000;
+        for unit in ["@ -(", "@ !(", "@ (", "- @ (", "("] {
+            let run = unit.repeat(n);
+            let src = format!(
+                "component C {{ state e = {run} 1 state keep = 1 view {{ Text(\"ok\") }} }} component Next {{ state keep = 1 view {{ Text(\"n\") }} }}"
+            );
+            for depth in [DEFAULT_MAX_NESTING_DEPTH, usize::MAX] {
+                let out = parse_with_max_depth(&src, depth);
+                let mut codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code).collect();
+                codes.sort_unstable();
+                codes.dedup();
+                assert!(
+                    codes.iter().all(|c| {
+                        ["syntax.character", "syntax.depth", "syntax.expected"].contains(c)
+                    }),
+                    "{unit:?}: {codes:?}"
+                );
+                assert!(codes.contains(&"syntax.depth"), "{unit:?}: {codes:?}");
+                // Diagnostics are bounded by the number of tokens, not by the nesting.
+                assert!(out.diagnostics.len() <= 4 * n + 8, "{unit:?}");
+                let next = out.document.components.last().expect("components");
+                assert_eq!(next.name, "Next", "{unit:?}: {codes:?}");
+                assert!(next.fields.iter().any(|f| f.name == "keep"), "{unit:?}");
+                assert_eq!(next.view.len(), 1, "{unit:?}");
+                drop(out);
+            }
+        }
+    }
+
+    #[test]
+    fn nested_groups_at_the_hard_cap_parse_on_a_default_test_stack() {
+        // Every shape nests `HARD_MAX_NESTING_DEPTH` groups, each with its own operators, so the
+        // recursive path through all binary levels runs at the clamped limit. Test threads have
+        // 2 MiB stacks, which is smaller than a typical main thread in release builds.
+        for unit in [
+            "(",
+            "1 + (",
+            "a && (b || (",
+            "-(",
+            "!(a < (",
+            "@ -(",
+            "a * -(",
+        ] {
+            let depth = HARD_MAX_NESTING_DEPTH;
+            let src = format!(
+                "component C {{ state e = {}1 view {{ Text(\"ok\") }} }} component Next {{ view {{ Text(\"n\") }} }}",
+                unit.repeat(depth - 1)
+            );
+            let out = parse_with_max_depth(&src, usize::MAX);
+            assert_eq!(out.document.components.len(), 2, "{unit:?}");
+            // One level past the cap is reported and does not recurse further.
+            let over = format!(
+                "component C {{ state e = {}1 view {{ Text(\"ok\") }} }} component Next {{ view {{ Text(\"n\") }} }}",
+                unit.repeat(depth + 40)
+            );
+            let out = parse_with_max_depth(&over, usize::MAX);
+            assert!(
+                out.diagnostics.iter().any(|d| d.code == "syntax.depth"),
+                "{unit:?}"
+            );
+            assert_eq!(out.document.components.last().unwrap().name, "Next");
+        }
     }
 }

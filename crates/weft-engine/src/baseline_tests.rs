@@ -356,6 +356,9 @@ impl ParityValue {
             Value::Float(f) => Self::Float(f),
             Value::String(s) => Self::Str(s.as_str().to_owned()),
             Value::Bool(b) => Self::Bool(b),
+            Value::List(_) | Value::Record(_) => {
+                panic!("the parity table covers scalar values only")
+            }
         }
     }
 }
@@ -421,7 +424,7 @@ struct ParityCase {
     expected: Outcome,
 }
 
-/// Single execution helper for all A2 parity cases so later WPs (IR / engine refactor)
+/// Single execution helper for all A2 parity cases so IR and engine refactors
 /// adapt only this function and never the table expectations.
 fn outcome(src: &str, fields: &[&str], click_button: Option<usize>) -> Outcome {
     let analysis = analyze_source(src);
@@ -497,7 +500,7 @@ fn flat_sum_component(terms: usize) -> String {
 fn evaluation_and_diagnostic_parity_table() {
     let cases = vec![
         // Case 1: Int +, -, *, /, i64::MAX + 1 saturation, i64::MIN - 1 saturation
-        // (MIN written as expression because there is no unary minus), integer division truncation.
+        // (MIN written as expression because the literal `-9223372036854775808` cannot be spelled), integer division truncation.
         ParityCase {
             name: "int_arithmetic_saturation_and_truncation",
             src: Cow::Borrowed(
@@ -759,28 +762,27 @@ fn evaluation_and_diagnostic_parity_table() {
                 labels: vec!["empty {}".into()],
             },
         },
-        // Case 7: Unary minus is not supported in `.wf` today.
-        // UNSUPPORTED: unary minus (planned M3a)
+        // Case 7: Prefix minus. RFC 0004 added it; this case used to expect three
+        // `syntax.expected` diagnostics for `-1`.
         ParityCase {
-            name: "unary_minus_not_supported",
+            name: "unary_minus_negative_initializer",
             src: Cow::Borrowed(
                 r#"component UnaryMinus {
                     state x: int = -1
                     view { Text("{x}") }
                 }"#,
             ),
-            fields: &[],
+            fields: &["x"],
             click_button: None,
-            expected: Outcome::Diagnostics(vec![
-                "syntax.expected",
-                "syntax.expected",
-                "syntax.expected",
-            ]),
+            expected: Outcome::Ok {
+                fields: vec![("x".into(), ParityValue::Int(-1))],
+                labels: vec!["-1".into()],
+            },
         },
-        // Case 8: Comparison operators are not supported in `.wf` today.
-        // UNSUPPORTED: comparison operators (planned M3a)
+        // Case 8: Comparison operators. RFC 0004 added them; this case used to expect a
+        // `syntax.character` diagnostic for `>`.
         ParityCase {
-            name: "comparison_operator_not_supported",
+            name: "comparison_operator_in_derived_field",
             src: Cow::Borrowed(
                 r#"component ComparisonOp {
                     state n: int = 5
@@ -788,9 +790,15 @@ fn evaluation_and_diagnostic_parity_table() {
                     view { Text("{big}") }
                 }"#,
             ),
-            fields: &[],
+            fields: &["n", "big"],
             click_button: None,
-            expected: Outcome::Diagnostics(vec!["syntax.character"]),
+            expected: Outcome::Ok {
+                fields: vec![
+                    ("n".into(), ParityValue::Int(5)),
+                    ("big".into(), ParityValue::Bool(true)),
+                ],
+                labels: vec!["true".into()],
+            },
         },
         // Case 9a: Flat sum with 64 terms fits within the default parser depth limit (64).
         ParityCase {

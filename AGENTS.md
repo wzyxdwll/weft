@@ -11,15 +11,16 @@ Shared engineering guidelines for human and AI contributors working in the **Wef
 
 ## Current Capabilities
 
-- **Status**: Experimental M0–M2.5 prototype with a styled, two-file desktop GPU counter and fine-grained Signals.
+- **Status**: Experimental M0–M3a prototype with styled desktop GPU examples (a two-file counter and a three-file checklist), scoped fine-grained Signals, components with props, callbacks and slots, `if`/`else` and keyed `for`, records and lists, contexts and lifecycle hooks.
 - **Implemented CLI commands**: `weft ast`, `weft check`, `weft ir`, `weft run`, `weft dev` and `weft snapshot` take a `.wf` entry path. `check --format json` emits file-indexed diagnostics. The headless snapshot supports node, viewport and style-source queries. See the [output contract](docs/architecture.md#machine-readable-debug-output).
 - **Implemented `.wf` elements**: `Column`, `Row`, `Text`, `Button` (single source of truth: `weft_compiler::BUILTIN_ELEMENTS`).
 - **Implemented styling and modules**. Three hex color forms, leading style modifiers, local/public styles, ordered `use:` inheritance and explicit cross-file style imports follow [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md).
+- **Implemented language**. Components with reactive `prop`s, callbacks and default/named/forwarded `slot`s, `if`/`else` and keyed `for` control flow, records and lists, reactive `context` (`provide`/`inject`), `on_mount`/`on_unmount` lifecycle hooks, and comparison/logical/unary operators follow [docs/language.md](docs/language.md), [RFC 0004](docs/rfcs/0004-expression-operators.md), [RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) and [RFC 0007](docs/rfcs/0007-components-and-control-flow.md).
 - **Verification**. The M2a implementation (`8fc4bd5`) and M2b implementation (`b35aeb7`) passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. CI exercises headless frame construction. Native GPU validation uses Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
 - **Hot reload**. The dev host watches the bounded import graph and migrates compatible typed states at frame submission. Source and evaluation errors keep the current generation interactive. See [RFC 0003](docs/rfcs/0003-hot-reload-state-identity.md).
 - **Execution**. `run`, `dev` and `snapshot` execute the validated program, which exists only for an error-free module graph. The windowless `weft-engine` crate evaluates it and prepares frames; `weft-cli` hosts the window, fonts, GPU presentation and file watching.
 - **Reference docs**. The implemented language is specified in [docs/language.md](docs/language.md); resource budgets and the threat model are in [docs/threat-model.md](docs/threat-model.md).
-- **Planned capabilities** include `if`/`for`, `TextInput`, `ScrollView`, component composition, theme tokens, CSS Grid exposure, LSP transport, AOT codegen and mobile backends.
+- **Planned capabilities** include `option<T>` values, host events, `TextInput`, `ScrollView`, theme tokens, CSS Grid exposure, LSP transport, AOT codegen and mobile backends.
 
 ## Crate Boundaries
 
@@ -27,7 +28,7 @@ Allowed dependency directions (must remain acyclic):
 
 - `weft-syntax`: Zero external dependencies; lightweight, error-resilient lexer/parser/AST suitable for both compiler and LSP.
 - `weft-compiler`: Depends only on `weft-syntax`. Owns semantic validation, the element registry, bounded module loading, style flattening and IR lowering. Use `analyze_entry()` for the project entry, `analyze_module()` for a selected dependency within that project, and `analyze_source()` for a single buffer.
-- `weft-runtime`: Zero external dependencies; owns Arena-indexed Signals and reactive scheduling. Must not expose `Rc<RefCell<_>>` in public APIs.
+- `weft-runtime`: Zero external dependencies; owns Arena-indexed Signals, ownership scopes with slot reuse, and reactive scheduling. Must not expose `Rc<RefCell<_>>` in public APIs.
 - `weft-layout`: Depends on `taffy`; owns layout geometry and Flexbox/Grid computation.
 - `weft-render`: Depends on `weft-layout`. Backend-agnostic `DisplayList`/`Color`/`PaintCommand` must stay usable with `--no-default-features`; GPU/windowing code stays gated behind the `gpu` feature.
 - `weft-engine`: Depends on `weft-syntax`, `weft-compiler`, `weft-runtime`, `weft-layout` and `weft-render` without its `gpu` feature. Owns windowless runtime semantics: instantiation, evaluation and string budgets, frame preparation, committed input and reload migration. Must not depend on `winit`, `wgpu`, `vello`, `parley` or `pollster`; the host injects text measurement. Its API is workspace-internal and not stable.
@@ -72,7 +73,7 @@ Changes touching GPU rendering, `wgpu` surface handling or `winit` events, inclu
 
 - **No silent semantic acceptance**: `weft check` must diagnose undefined identifiers, unknown types, type mismatches, unknown elements/arguments, invalid enum literals, `derived` dependency cycles, and assignments to non-`state` fields (`prop`/`derived`).
 - **Deterministic numeric evaluation**: Integer literal overflow emits a syntax diagnostic; runtime integer ops use consistent semantics across debug and release; division by zero returns an explicit error instead of silently producing `0`.
-- **Reactive runtime safety**: `SignalId`/`EffectId` must validate owning `Runtime` identity; re-running or self-disposing an effect/memo must leave no stale subscriptions; derived values must use pure `create_memo` (Push-Pull glitch-free on static, unequal-depth, and dynamic diamond graphs, iterative static-chain pulling, explicit dynamic cycle/depth errors); `create_effect` is for leaf side effects with per-path causal cycle pruning so independent acyclic updates coalesced with a capped cycle are still delivered; callback unwinds reset transient state and poison the runtime.
+- **Reactive runtime safety**: `SignalId`/`EffectId`/`ScopeId` must validate the owning `Runtime` identity and the slot generation, so a handle to a node freed by `dispose_scope` panics instead of reaching the slot's next occupant; every recorded dependency edge carries its source's generation and is checked before it is pulled, validated or unsubscribed; freed slots are reused only after the outermost batch, flush or callback ends; `dispose_scope` is iterative and refuses to run while a memo computes or while the scope or a descendant is current or owns a running effect ([RFC 0005](docs/rfcs/0005-reactive-scopes.md)); equality memos (`create_memo_eq`) keep their cached value and version when a recomputation is equal; re-running or self-disposing an effect/memo must leave no stale subscriptions; derived values must use pure `create_memo` (Push-Pull glitch-free on static, unequal-depth, and dynamic diamond graphs, iterative static-chain pulling, explicit dynamic cycle/depth errors); `create_effect` is for leaf side effects with per-path causal cycle pruning so independent acyclic updates coalesced with a capped cycle are still delivered; callback unwinds reset transient state and poison the runtime.
 - **UI error handling**: Window/GPU startup errors propagate cleanly to CLI exit status instead of panicking with `expect`.
 
 ## Change and RFC Policy

@@ -1,0 +1,16 @@
+program file=app.wf runnable=c0
+context x0 pub theme: string file=theme.wf @0..35 = "light":string@28..35
+context x1 depth: int file=theme.wf @36..54 = default
+context x2 scale: float file=app.wf @30..58 = int_to_float((7:int@53..54 / 2:int@57..58):int@53..58):float@53..58
+component c0 App @59..175
+  field f0 state mode: string @77..104 = "dark":string@98..104
+  provide x0 theme = f0:string@123..127 @107..127
+  derived_order []
+  node n0 view[0] Column @141..169 style={}
+    node n1 call c1 Badge site=0 @156..163
+component c1 Badge @176..298
+  field f0 inject theme: string @196..208 from x0
+  field f1 inject scale: float @211..223 from x2
+  field f2 derived label: string @226..267 deps=[f1, f0] = template([f0@252..257, "@", f1@260..265]):string@250..267
+  derived_order [f2]
+  node n0 view[0] Text @281..292 label=f2:string@286..291 style={}

@@ -8,6 +8,10 @@ pub enum TokenKind {
     State,
     Derived,
     View,
+    If,
+    Else,
+    For,
+    In,
     Ident(String),
     StringLit(StringLiteral),
     InvalidImportPath,
@@ -22,9 +26,21 @@ pub enum TokenKind {
     RBrace,
     LParen,
     RParen,
+    LBracket,
+    RBracket,
+    Pipe,
     Colon,
     Comma,
     Eq,
+    EqEq,
+    BangEq,
+    Bang,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AndAnd,
+    OrOr,
     Plus,
     Minus,
     Star,
@@ -89,6 +105,14 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::RParen
                 }
+                '[' => {
+                    self.bump();
+                    TokenKind::LBracket
+                }
+                ']' => {
+                    self.bump();
+                    TokenKind::RBracket
+                }
                 ':' => {
                     self.bump();
                     TokenKind::Colon
@@ -97,9 +121,53 @@ impl<'a> Lexer<'a> {
                     self.bump();
                     TokenKind::Comma
                 }
+                // Two-character operators win over their one-character prefixes.
                 '=' => {
                     self.bump();
-                    TokenKind::Eq
+                    if self.eat('=') {
+                        TokenKind::EqEq
+                    } else {
+                        TokenKind::Eq
+                    }
+                }
+                '!' => {
+                    self.bump();
+                    if self.eat('=') {
+                        TokenKind::BangEq
+                    } else {
+                        TokenKind::Bang
+                    }
+                }
+                '<' => {
+                    self.bump();
+                    if self.eat('=') {
+                        TokenKind::Le
+                    } else {
+                        TokenKind::Lt
+                    }
+                }
+                '>' => {
+                    self.bump();
+                    if self.eat('=') {
+                        TokenKind::Ge
+                    } else {
+                        TokenKind::Gt
+                    }
+                }
+                // A lone `&` falls through to `syntax.character`.
+                '&' if self.src[self.pos..].starts_with("&&") => {
+                    self.bump();
+                    self.bump();
+                    TokenKind::AndAnd
+                }
+                '|' if self.src[self.pos..].starts_with("||") => {
+                    self.bump();
+                    self.bump();
+                    TokenKind::OrOr
+                }
+                '|' => {
+                    self.bump();
+                    TokenKind::Pipe
                 }
                 '+' => {
                     self.bump();
@@ -150,11 +218,11 @@ impl<'a> Lexer<'a> {
                 }
             };
 
-            // A new style or component declaration ends any recovery from the preceding import.
+            // A new style, record or component declaration ends any recovery from the preceding import.
             if broken_path.is_some() && kind == TokenKind::LBrace {
                 if let [.., declaration, name] = tokens.as_slice() {
                     let starts_declaration = declaration.kind == TokenKind::Component
-                        || matches!(&declaration.kind, TokenKind::Ident(word) if word == "style");
+                        || matches!(&declaration.kind, TokenKind::Ident(word) if word == "style" || word == "record");
                     if starts_declaration && matches!(name.kind, TokenKind::Ident(_)) {
                         broken_path = None;
                     }
@@ -176,6 +244,14 @@ impl<'a> Lexer<'a> {
         let ch = self.peek_char()?;
         self.pos += ch.len_utf8();
         Some(ch)
+    }
+
+    fn eat(&mut self, expected: char) -> bool {
+        let matched = self.peek_char() == Some(expected);
+        if matched {
+            self.bump();
+        }
+        matched
     }
 
     fn skip_whitespace_and_comments(&mut self) {
@@ -367,6 +443,10 @@ impl<'a> Lexer<'a> {
             "state" => TokenKind::State,
             "derived" => TokenKind::Derived,
             "view" => TokenKind::View,
+            "if" => TokenKind::If,
+            "else" => TokenKind::Else,
+            "for" => TokenKind::For,
+            "in" => TokenKind::In,
             "true" => TokenKind::BoolLit(true),
             "false" => TokenKind::BoolLit(false),
             ident => TokenKind::Ident(ident.to_string()),

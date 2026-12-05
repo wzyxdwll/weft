@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **Experimental prototype · M0–M2.5**. The desktop GPU counter is a two-file `.wf` program. The compiler validates the module graph, resolves style inheritance and imports, and produces an executable program. A windowless engine evaluates it with Signals and Taffy, and Vello paints the native window.
+> **Experimental prototype · M0–M3a**. Desktop GPU examples include a two-file counter and a three-file checklist. M3a adds components with props, callbacks and slots, `if`/`else` and keyed `for`, records and lists, contexts, lifecycle hooks, and expression operators. The compiler validates the module graph, resolves style inheritance and imports, and produces an executable program; a windowless engine evaluates it with scoped Signals and Taffy, and Vello paints the native window.
 
 **Weft** is an open-source (**MIT OR Apache-2.0**) effort to build a **GPU-first declarative UI framework** and dedicated **`.wf` UI language** in **Rust**, targeting desktop productivity tools, data-intensive software, and cross-platform apps.
 
@@ -10,33 +10,38 @@
 
 ## What Works Today
 
-Run the live native GPU counter prototype ([examples/counter/app.wf](examples/counter/app.wf)):
+Run the native GPU examples ([examples/counter/app.wf](examples/counter/app.wf) and [examples/checklist/app.wf](examples/checklist/app.wf)):
 
 ```bash
 # Run all workspace unit tests
 cargo test --workspace --locked
 
-# Launch the native GPU window (tested interactively on Windows x64)
+# Launch the native GPU window (both examples tested interactively on Windows x64)
 cargo run --locked -p weft-cli -- run examples/counter/app.wf
+cargo run --locked -p weft-cli -- run examples/checklist/app.wf
 
-# Watch the entry and its imported styles in the running window
+# Watch the entry and its imported modules in the running window
 cargo run --locked -p weft-cli -- dev examples/counter/app.wf
+cargo run --locked -p weft-cli -- dev examples/checklist/app.wf
 
 # Run syntax + semantic diagnostics (types, cycles, undefined names, derived mutation)
 cargo run --locked -p weft-cli -- check examples/counter/app.wf
+cargo run --locked -p weft-cli -- check examples/checklist/app.wf
 
-# Inspect the entry AST or the validated executable IR
+# Inspect headless initial-frame snapshots, the entry AST, or the validated executable IR
+cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf
+cargo run --locked -p weft-cli -- snapshot examples/checklist/app.wf
 cargo run --locked -p weft-cli -- ast examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
 
-The counter's view and click actions live in [app.wf](examples/counter/app.wf). Its colors, borders and spacing live in [styles.wf](examples/counter/styles.wf). `check`, `ir` and `run` validate the entry and its dependencies. `ast` shows the syntax tree of the named file.
+The counter's view and click actions live in [app.wf](examples/counter/app.wf), with colors, borders and spacing in [styles.wf](examples/counter/styles.wf). The checklist spans [app.wf](examples/checklist/app.wf), [widgets.wf](examples/checklist/widgets.wf) and [styles.wf](examples/checklist/styles.wf): try toggling, removing and adding tasks, clicking `Hide Done` / `Show All` to watch the mounted and unmounted row counters update, and clicking `Scope: Work` to switch the context badge injected into every row. `check`, `ir`, `snapshot` and `run` validate the entry and its dependencies. `ast` shows the syntax tree of the named file.
 
 **Current scope**
 
 - The four elements are `Column`, `Row`, `Text` and `Button`. Each redraw reads resolved styles and reactive values and rebuilds the layout tree and display list.
-- The M2a and M2b implementations passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Native GPU validation runs locally on Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
-- In `weft dev`, click +1 and change the card background in `styles.wf`. The window repaints with the current count. An invalid save prints a file diagnostic and the buttons keep working. M2.5 moved execution onto the validated program and a windowless `weft-engine` crate, without changing the language or the visuals. M3 covers themes, component composition, input and scrolling. See the [roadmap](ROADMAP.md).
+- The M2a and M2b implementations passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Native GPU validation of both examples runs locally on Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
+- In `weft dev`, click +1 and change the card background in `styles.wf`. The window repaints with the current count. An invalid save prints a file diagnostic and the buttons keep working. M2.5 moved execution onto the validated program and a windowless `weft-engine` crate, without changing the language or the visuals. M3a added component composition, slots, control flow, records, lists, callbacks, contexts and lifecycle hooks; M3b covers `option<T>` values, host events, input, scrolling and themes. See the [roadmap](ROADMAP.md).
 
 ## Headless debugging
 
@@ -140,13 +145,14 @@ weft/
 │   ├── weft-engine/     # Windowless engine: instantiation, evaluation, frames, input, reload
 │   └── weft-cli/        # `weft` CLI and native host (`run`, `dev`, `check`, `ast`, `ir`, `snapshot`)
 ├── examples/
-│   └── counter/         # Native GPU counter (app.wf and styles.wf)
+│   ├── counter/         # Native GPU counter (app.wf and styles.wf)
+│   └── checklist/       # Multi-file checklist (app.wf, widgets.wf and styles.wf)
 ├── docs/
 │   ├── architecture.md / architecture.zh-CN.md
 │   ├── language.md / language.zh-CN.md
 │   ├── threat-model.md / threat-model.zh-CN.md
 │   ├── benchmarks/      # Recorded hot-reload timing samples
-│   └── rfcs/ (README.md, 0000-template.md, 0001-reactive-scheduling.md, 0002-wf-style-and-modules.md, 0003-hot-reload-state-identity.md)
+│   └── rfcs/            # README.md, 0000-template.md, RFCs 0001–0007
 ├── AGENTS.md            # Shared engineering guidelines for AI/human contributors
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md

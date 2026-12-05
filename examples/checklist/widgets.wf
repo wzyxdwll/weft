@@ -1,0 +1,73 @@
+import "./styles.wf" {
+    badge,
+    btn_compact,
+    btn_danger,
+    btn_done,
+    card,
+    row_card,
+}
+
+pub record Task {
+    id: int,
+    title: string,
+    done: bool = false,
+}
+
+pub context scope_tag: string = "Inbox"
+
+pub component Panel {
+    prop title: string
+
+    view {
+        Column(gap: 10, align: stretch).use(card) {
+            Text(title).size(20).bold().color(#f8fafc)
+            slot
+            slot(footer)
+        }
+    }
+}
+
+pub component TagBadge {
+    inject scope_tag
+
+    view {
+        Text("[{scope_tag}]").use(badge)
+    }
+}
+
+pub component TaskRow {
+    prop task: Task
+    prop index: int
+    prop on_toggle: action(int, bool)
+    prop on_remove: action(int)
+    prop on_row_mount: action
+    prop on_row_unmount: action
+
+    derived row_num: int = index + 1
+    derived title: string = task.title
+
+    on_mount {
+        on_row_mount()
+    }
+
+    on_unmount {
+        on_row_unmount()
+    }
+
+    view {
+        Row(gap: 8, align: center).use(row_card) {
+            if task.done {
+                Button("[x]", on_click: { on_toggle(index, !task.done) }).use(btn_done)
+            } else {
+                Button("[ ]", on_click: { on_toggle(index, !task.done) }).use(btn_compact)
+            }
+            TagBadge()
+            if task.done {
+                Text("{row_num}. {title}").width(240).size(14).color(#94a3b8)
+            } else {
+                Text("{row_num}. {title}").width(240).size(14).color(#f8fafc)
+            }
+            Button("Del", on_click: { on_remove(index) }).use(btn_danger)
+        }
+    }
+}
