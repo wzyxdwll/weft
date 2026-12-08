@@ -208,7 +208,7 @@ fn long_else_if_chain_parses_iteratively_without_depth_error() {
 
 #[test]
 fn reserved_words_are_rejected_in_every_name_position() {
-    for kw in ["if", "else", "for", "in"] {
+    for kw in ["if", "else", "for", "in", "none", "some"] {
         // 1. Field name
         let field_src = format!(
             "component C {{ state {kw}: int = 1 state keep: int = 2 view {{ Text(\"ok\") }} }}"
@@ -299,6 +299,49 @@ fn reserved_words_are_rejected_in_every_name_position() {
             slice(&rec_arg_src, out.diagnostics[0].span),
             kw,
             "record named arg `{kw}`"
+        );
+
+        // 6. Loop item name and index name
+        let loop_item_src =
+            format!("component C {{ view {{ for {kw} in xs {{ Text(\"a\") }} }} }}");
+        let out = parse(&loop_item_src);
+        assert!(!out.diagnostics.is_empty(), "loop item `{kw}` must fail");
+        assert_eq!(
+            out.diagnostics[0].code, "syntax.expected",
+            "loop item `{kw}`"
+        );
+        assert_eq!(
+            slice(&loop_item_src, out.diagnostics[0].span),
+            kw,
+            "loop item `{kw}`"
+        );
+
+        let loop_idx_src =
+            format!("component C {{ view {{ for item, {kw} in xs {{ Text(\"a\") }} }} }}");
+        let out = parse(&loop_idx_src);
+        assert!(!out.diagnostics.is_empty(), "loop index `{kw}` must fail");
+        assert_eq!(
+            out.diagnostics[0].code, "syntax.expected",
+            "loop index `{kw}`"
+        );
+        assert_eq!(
+            slice(&loop_idx_src, out.diagnostics[0].span),
+            kw,
+            "loop index `{kw}`"
+        );
+
+        // 7. Pattern binding name
+        let pat_src = format!("component C {{ view {{ if some({kw}) = o {{ Text(\"a\") }} }} }}");
+        let out = parse(&pat_src);
+        assert!(!out.diagnostics.is_empty(), "pattern name `{kw}` must fail");
+        assert_eq!(
+            out.diagnostics[0].code, "syntax.expected",
+            "pattern name `{kw}`"
+        );
+        assert_eq!(
+            slice(&pat_src, out.diagnostics[0].span),
+            kw,
+            "pattern name `{kw}`"
         );
     }
 }
@@ -620,5 +663,229 @@ fn control_flow_counts_toward_nesting_depth_and_recovers_safely() {
             assert_eq!(out.document.components.last().unwrap().name, "After");
             drop(out);
         }
+    }
+}
+
+#[test]
+fn option_expressions_and_pattern_branches_parse_with_exact_spans() {
+    let src = concat!(
+        "component App {\n",
+        "    state a: option<int> = none\n",
+        "    state b: option<int> = some(1)\n",
+        "    state c = some(1,)\n",
+        "    state d = some(b.unwrap_or(0))\n",
+        "    state zero = some()\n",
+        "    state two = some(1, 2)\n",
+        "    state named = some(x: 1)\n",
+        "    view {\n",
+        "        Column {\n",
+        "            if some(x) = a {\n",
+        "                Text(\"{x}\")\n",
+        "            } else if flag {\n",
+        "                Text(\"flag\")\n",
+        "            } else if some(y) = b {\n",
+        "                Text(\"{y}\")\n",
+        "            } else {\n",
+        "                Text(\"none\")\n",
+        "            }\n",
+        "            if flag {\n",
+        "                Text(\"first\")\n",
+        "            } else if some(z) = a {\n",
+        "                Text(\"{z}\")\n",
+        "            }\n",
+        "            if some(1) == a {\n",
+        "                Text(\"eq\")\n",
+        "            }\n",
+        "            if some(none) == nested {\n",
+        "                Text(\"nested\")\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let out = parse(src);
+    assert!(
+        out.diagnostics.is_empty(),
+        "unexpected diagnostics: {}",
+        codes(&out.diagnostics).join(", ")
+    );
+    let comp = &out.document.components[0];
+
+    let init_a = comp.fields[0].init.as_ref().expect("init a");
+    assert_eq!(init_a.kind, ExprKind::None);
+    assert_eq!(slice(src, init_a.span), "none");
+
+    let init_b = comp.fields[1].init.as_ref().expect("init b");
+    let ExprKind::Some(args_b) = &init_b.kind else {
+        panic!("expected ExprKind::Some for b");
+    };
+    assert_eq!(args_b.len(), 1);
+    assert!(args_b[0].name.is_none());
+    assert_eq!(slice(src, init_b.span), "some(1)");
+
+    let init_c = comp.fields[2].init.as_ref().expect("init c");
+    let ExprKind::Some(args_c) = &init_c.kind else {
+        panic!("expected ExprKind::Some for c");
+    };
+    assert_eq!(args_c.len(), 1);
+    assert_eq!(slice(src, init_c.span), "some(1,)");
+
+    let init_d = comp.fields[3].init.as_ref().expect("init d");
+    let mut idents = Vec::new();
+    init_d.collect_identifiers(&mut idents);
+    assert_eq!(idents, ["b"]);
+
+    // `some()`, `some(1, 2)` and `some(x: 1)` parse as `ExprKind::Some` for compiler arity checks.
+    let ExprKind::Some(args_zero) = &comp.fields[4].init.as_ref().expect("zero").kind else {
+        panic!("expected ExprKind::Some for zero");
+    };
+    assert!(args_zero.is_empty());
+
+    let ExprKind::Some(args_two) = &comp.fields[5].init.as_ref().expect("two").kind else {
+        panic!("expected ExprKind::Some for two");
+    };
+    assert_eq!(args_two.len(), 2);
+
+    let ExprKind::Some(args_named) = &comp.fields[6].init.as_ref().expect("named").kind else {
+        panic!("expected ExprKind::Some for named");
+    };
+    assert_eq!(args_named.len(), 1);
+    assert_eq!(
+        args_named[0].name.as_ref().map(|(n, _)| n.as_str()),
+        Some("x")
+    );
+
+    let col = comp.view[0].as_element().expect("Column");
+    assert_eq!(col.children.len(), 4);
+
+    // 1. Pattern in first and third branch, boolean in middle, plus else.
+    let chain = col.children[0].as_if().expect("first if");
+    assert_eq!(chain.branches.len(), 3);
+    let (p0, p0_span) = chain.branches[0]
+        .pattern
+        .as_ref()
+        .expect("branch 0 pattern");
+    assert_eq!(p0, "x");
+    assert_eq!(slice(src, *p0_span), "x");
+    assert_eq!(slice(src, chain.branches[0].condition.span), "a");
+    assert!(chain.branches[1].pattern.is_none());
+    assert_eq!(slice(src, chain.branches[1].condition.span), "flag");
+    let (p2, p2_span) = chain.branches[2]
+        .pattern
+        .as_ref()
+        .expect("branch 2 pattern");
+    assert_eq!(p2, "y");
+    assert_eq!(slice(src, *p2_span), "y");
+    assert_eq!(slice(src, chain.branches[2].condition.span), "b");
+    assert!(chain.else_children.is_some());
+
+    // 2. Boolean first, pattern in final `else if`.
+    let chain2 = col.children[1].as_if().expect("second if");
+    assert_eq!(chain2.branches.len(), 2);
+    assert!(chain2.branches[0].pattern.is_none());
+    let (p_last, p_last_span) = chain2.branches[1].pattern.as_ref().expect("last pattern");
+    assert_eq!(p_last, "z");
+    assert_eq!(slice(src, *p_last_span), "z");
+    assert_eq!(slice(src, chain2.branches[1].condition.span), "a");
+
+    // 3. `if some(1) == a` parses as a comparison, not a pattern branch.
+    let cmp1 = col.children[2].as_if().expect("comparison if");
+    assert_eq!(cmp1.branches.len(), 1);
+    assert!(cmp1.branches[0].pattern.is_none());
+    assert!(matches!(
+        cmp1.branches[0].condition.kind,
+        ExprKind::Compare { .. }
+    ));
+    assert_eq!(slice(src, cmp1.branches[0].condition.span), "some(1) == a");
+
+    // 4. `if some(none) == nested` also parses as a comparison.
+    let cmp2 = col.children[3].as_if().expect("nested comparison if");
+    assert_eq!(cmp2.branches.len(), 1);
+    assert!(cmp2.branches[0].pattern.is_none());
+    assert!(matches!(
+        cmp2.branches[0].condition.kind,
+        ExprKind::Compare { .. }
+    ));
+    assert_eq!(
+        slice(src, cmp2.branches[0].condition.span),
+        "some(none) == nested"
+    );
+}
+
+#[test]
+fn bare_some_and_missing_pattern_scrutinee_and_deep_some_nesting_report_syntax_errors() {
+    // `some` not followed by `(` is `syntax.expected`.
+    let bare_src = "component C { state x = some state keep = 1 view { Text(\"ok\") } }";
+    let out = parse(bare_src);
+    assert_eq!(codes(&out.diagnostics), ["syntax.expected"]);
+    assert_eq!(slice(bare_src, out.diagnostics[0].span), "state");
+    assert!(out.document.components[0]
+        .fields
+        .iter()
+        .any(|f| f.name == "keep"));
+
+    // Missing scrutinee before `{` recovers the branch body.
+    let missing_scrutinee =
+        "component C { view { if some(x) = { Text(\"body\") } } } component Next { view { Text(\"ok\") } }";
+    let out = parse(missing_scrutinee);
+    assert_eq!(codes(&out.diagnostics), ["syntax.expected"]);
+    assert_eq!(slice(missing_scrutinee, out.diagnostics[0].span), "{");
+    let if_node = out.document.components[0].view[0].as_if().expect("if node");
+    assert_eq!(
+        if_node.branches[0]
+            .pattern
+            .as_ref()
+            .map(|(n, _)| n.as_str()),
+        Some("x")
+    );
+    assert_eq!(if_node.branches[0].condition.kind, ExprKind::Error);
+    assert_eq!(if_node.branches[0].children.len(), 1);
+    assert_eq!(out.document.components.len(), 2);
+
+    // Deeply nested `some(some(...))` counts toward nesting and never overflows the stack.
+    let over = HARD_MAX_NESTING_DEPTH + 16;
+    let mut deep = String::from("component Deep { state x = ");
+    for _ in 0..over {
+        deep.push_str("some(");
+    }
+    deep.push('1');
+    for _ in 0..over {
+        deep.push(')');
+    }
+    deep.push_str(" view { Text(\"a\") } } component After { view { Text(\"b\") } }");
+    for depth in [DEFAULT_MAX_NESTING_DEPTH, usize::MAX] {
+        let out = parse_with_max_depth(&deep, depth);
+        assert!(codes(&out.diagnostics).contains(&"syntax.depth"));
+        assert_eq!(out.document.components.last().unwrap().name, "After");
+        drop(out);
+    }
+}
+
+#[test]
+fn long_else_if_pattern_chain_parses_iteratively_without_depth_error() {
+    let branches = 10_000usize;
+    let mut src = String::from(
+        "component Chain { state o: option<int> = none view { if some(x) = o { Text(\"{x}\") }",
+    );
+    for i in 1..branches {
+        src.push_str(&format!(" else if some(x) = o {{ Text(\"{i}: {{x}}\") }}"));
+    }
+    src.push_str(" else { Text(\"end\") } } }");
+
+    for limit in [DEFAULT_MAX_NESTING_DEPTH, 2] {
+        let out = parse_with_max_depth(&src, limit);
+        assert!(
+            out.diagnostics.is_empty(),
+            "limit {limit}: unexpected diagnostics [{}]",
+            codes(&out.diagnostics).join(", ")
+        );
+        let if_node = out.document.components[0].view[0].as_if().expect("if node");
+        assert_eq!(if_node.branches.len(), branches);
+        assert!(if_node
+            .branches
+            .iter()
+            .all(|b| b.pattern.as_ref().map(|(n, _)| n.as_str()) == Some("x")));
+        assert_eq!(if_node.else_children.as_ref().expect("else").len(), 1);
+        drop(out);
     }
 }

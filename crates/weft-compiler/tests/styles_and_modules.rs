@@ -4,7 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use weft_compiler::{
-    analyze_entry, analyze_source, Border, MemoryResolver, SourceResolver, StyleLength, StyleWeight,
+    analyze_entry, analyze_source, Border, MemoryResolver, SourceResolver, StyleColor, StyleLength,
+    StyleNumber, StyleWeight,
 };
 use weft_syntax::Rgba8;
 
@@ -44,17 +45,20 @@ fn overlays_follow_source_order_across_forward_repeated_and_diamond_uses() {
         (s[0].padding_x, s[0].padding_y, s[0].width, s[0].height),
         (px(2.0), px(1.5), px(21.0), px(22.0))
     );
-    assert_eq!(s[0].radius, Some(9.0));
+    assert_eq!(s[0].radius, Some(StyleNumber::Literal(9.0)));
     assert_eq!(
         s[0].border,
         Some(Border {
-            width: 0.5,
-            color: Rgba8([254, 160, 204, 128])
+            width: StyleNumber::Literal(0.5),
+            color: StyleColor::Literal(Rgba8([254, 160, 204, 128]))
         })
     );
     assert_eq!(s[1].size, px(12.0));
     assert_eq!(s[1].weight, Some(StyleWeight::Bold));
-    assert_eq!(s[1].color, Some(Rgba8([170, 187, 204, 255])));
+    assert_eq!(
+        s[1].color,
+        Some(StyleColor::Literal(Rgba8([170, 187, 204, 255])))
+    );
     assert_eq!((s[2].padding_x, s[2].padding_y), (px(2.0), px(35.0)));
     assert_eq!(
         (s[3].padding_x, s[3].padding_y),
@@ -152,7 +156,10 @@ fn deep_inheritance_and_shared_diamonds_are_resolved_without_stack_or_expansion(
     src.push_str("style s6000 { radius: 7 }");
     let out = analyze_source(&src);
     assert!(out.diagnostics.is_empty());
-    assert_eq!(out.module.visible_styles["s0"].radius, Some(7.0));
+    assert_eq!(
+        out.module.visible_styles["s0"].radius,
+        Some(StyleNumber::Literal(7.0))
+    );
     src.push_str(
         " style loop1 { use: loop2 } style loop2 { use: loop1 } style direct { use: direct }",
     );
@@ -205,7 +212,10 @@ fn resolves_relative_to_each_owner_and_shares_canonical_diamond_modules() {
     assert_eq!(resolver.reads.borrow().len(), 4);
     assert!(resolver.reads.borrow().values().all(|&n| n == 1));
     assert_eq!(out.module.visible_styles.len(), 2);
-    assert_eq!(out.module.components[0].node_styles[0].radius, Some(6.0));
+    assert_eq!(
+        out.module.components[0].node_styles[0].radius,
+        Some(StyleNumber::Literal(6.0))
+    );
 }
 
 #[test]
@@ -579,4 +589,243 @@ fn style_sources_resolve_per_module_bindings_and_default_and_named_slot_content(
         &app_src[row_source.span.start..row_source.span.end],
         "width: 40"
     );
+}
+
+#[test]
+fn flex_style_properties_parse_in_styles_and_modifiers_on_all_four_elements() {
+    use weft_compiler::{analyze_entry_with_style_sources, StyleProperty};
+
+    let src = concat!(
+        "style flex_all {\n",
+        "    grow: 1.5\n",
+        "    shrink: 0\n",
+        "    min_width: 0\n",
+        "    max_width: 1000000\n",
+        "    min_height: 12.5\n",
+        "    max_height: 400\n",
+        "}\n",
+        "component App {\n",
+        "    view {\n",
+        "        Column.use(flex_all) {\n",
+        "            Row.use(flex_all) {\n",
+        "                Text(\"a\").use(flex_all)\n",
+        "                Button(\"b\").use(flex_all)\n",
+        "            }\n",
+        "            Column.grow(0).shrink(1000000).min_width(10).max_width(200).min_height(5).max_height(80) {\n",
+        "                Row.grow(0.25).shrink(2).min_width(20).max_width(300).min_height(8).max_height(90) {\n",
+        "                    Text(\"c\").grow(1).shrink(0.5).min_width(30).max_width(150).min_height(10).max_height(60)\n",
+        "                    Button(\"d\").grow(2).shrink(0).min_width(40).max_width(160).min_height(14).max_height(70)\n",
+        "                }\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let out = analyze_source(src);
+    let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code).collect();
+    assert!(
+        codes.is_empty(),
+        "unexpected diagnostics: {}",
+        codes.join(", ")
+    );
+    let styles = &out.module.components[0].node_styles;
+    assert_eq!(styles.len(), 8);
+    let num = |v| Some(StyleNumber::Literal(v));
+    // Elements 0..4 use `flex_all` across Column, Row, Text, Button.
+    for style in &styles[0..4] {
+        assert_eq!(style.grow, num(1.5));
+        assert_eq!(style.shrink, num(0.0));
+        assert_eq!(style.min_width, num(0.0));
+        assert_eq!(style.max_width, num(1_000_000.0));
+        assert_eq!(style.min_height, num(12.5));
+        assert_eq!(style.max_height, num(400.0));
+    }
+    // Elements 4..8 use direct modifiers on Column, Row, Text, Button.
+    assert_eq!(
+        (
+            styles[4].grow,
+            styles[4].shrink,
+            styles[4].min_width,
+            styles[4].max_width,
+            styles[4].min_height,
+            styles[4].max_height
+        ),
+        (
+            num(0.0),
+            num(1_000_000.0),
+            num(10.0),
+            num(200.0),
+            num(5.0),
+            num(80.0)
+        )
+    );
+    assert_eq!(
+        (
+            styles[7].grow,
+            styles[7].shrink,
+            styles[7].min_width,
+            styles[7].max_width,
+            styles[7].min_height,
+            styles[7].max_height
+        ),
+        (
+            num(2.0),
+            num(0.0),
+            num(40.0),
+            num(160.0),
+            num(14.0),
+            num(70.0)
+        )
+    );
+
+    // Lowered program preserves all six slots.
+    let program = out.program.expect("validated program");
+    let comp = program.component(program.runnable_component().expect("runnable"));
+    let root_el = comp.node(comp.view_roots()[0]).as_element().expect("root");
+    assert_eq!(root_el.style().grow(), num(1.5));
+    assert_eq!(root_el.style().shrink(), num(0.0));
+    assert_eq!(root_el.style().min_width(), num(0.0));
+    assert_eq!(root_el.style().max_width(), num(1_000_000.0));
+    assert_eq!(root_el.style().min_height(), num(12.5));
+    assert_eq!(root_el.style().max_height(), num(400.0));
+
+    // StyleProperty::parse accepts all six properties and style-source queries trace them.
+    let resolver = files(&[("app.wf", src)]);
+    let entry = Path::new("app.wf");
+    for prop_name in [
+        "grow",
+        "shrink",
+        "min_width",
+        "max_width",
+        "min_height",
+        "max_height",
+    ] {
+        let prop = StyleProperty::parse(prop_name).expect("known flex style property");
+        assert_eq!(prop.name(), prop_name);
+        let (analysis, sources) =
+            analyze_entry_with_style_sources(&resolver, entry, prop).expect("style sources");
+        assert!(analysis.diagnostics.is_empty());
+        assert!(!sources.is_empty());
+    }
+
+    // Named arguments are not accepted for the six properties.
+    for arg in [
+        "grow: 1",
+        "shrink: 0",
+        "min_width: 10",
+        "max_width: 100",
+        "min_height: 10",
+        "max_height: 100",
+    ] {
+        let bad_src = format!("component App {{ view {{ Text(\"x\", {arg}) }} }}");
+        let bad = analyze_source(&bad_src);
+        assert!(
+            bad.diagnostics
+                .iter()
+                .any(|d| d.code == "argument.unsupported"),
+            "expected argument.unsupported for `{arg}`"
+        );
+    }
+}
+
+#[test]
+fn flex_style_properties_diagnose_out_of_range_and_signature_errors_with_exact_spans() {
+    let props = [
+        "grow",
+        "shrink",
+        "min_width",
+        "max_width",
+        "min_height",
+        "max_height",
+    ];
+    for prop in props {
+        for bad_val in ["-1", "-0.1", "1000001", "1000000.1"] {
+            let entry = format!("{prop}: {bad_val}");
+            let src =
+                format!("style s {{ {entry} }}\ncomponent C {{ view {{ Text(\"x\").use(s) }} }}\n");
+            let out = analyze_source(&src);
+            assert_eq!(out.diagnostics.len(), 1, "entry `{entry}`");
+            let d = &out.diagnostics[0];
+            assert_eq!(d.code, "style.value", "entry `{entry}`");
+            assert_eq!(&src[d.span.start..d.span.end], entry);
+
+            let modifier = format!(".{prop}({bad_val})");
+            let mod_src = format!("component C {{ view {{ Text(\"x\"){modifier} }} }}\n");
+            let mod_out = analyze_source(&mod_src);
+            assert_eq!(mod_out.diagnostics.len(), 1, "modifier `{modifier}`");
+            let md = &mod_out.diagnostics[0];
+            assert_eq!(md.code, "style.value", "modifier `{modifier}`");
+            assert_eq!(&mod_src[md.span.start..md.span.end], modifier);
+        }
+
+        for bad_sig in ["#fff", "foo", "(1, 2)"] {
+            let entry = format!("{prop}: {bad_sig}");
+            let src =
+                format!("style s {{ {entry} }}\ncomponent C {{ view {{ Text(\"x\").use(s) }} }}\n");
+            let out = analyze_source(&src);
+            assert_eq!(out.diagnostics.len(), 1, "entry `{entry}`");
+            let d = &out.diagnostics[0];
+            assert_eq!(d.code, "style.signature", "entry `{entry}`");
+            assert_eq!(&src[d.span.start..d.span.end], entry);
+        }
+
+        for bad_mod in [
+            format!(".{prop}(#fff)"),
+            format!(".{prop}(foo)"),
+            format!(".{prop}(1, 2)"),
+            format!(".{prop}()"),
+        ] {
+            let src = format!("component C {{ view {{ Text(\"x\"){bad_mod} }} }}\n");
+            let out = analyze_source(&src);
+            assert_eq!(out.diagnostics.len(), 1, "modifier `{bad_mod}`");
+            let d = &out.diagnostics[0];
+            assert_eq!(d.code, "style.signature", "modifier `{bad_mod}`");
+            assert_eq!(&src[d.span.start..d.span.end], bad_mod);
+        }
+    }
+}
+
+#[test]
+fn flex_style_properties_follow_later_writes_and_use_overlays() {
+    let src = concat!(
+        "style base {\n",
+        "    grow: 1\n",
+        "    shrink: 2\n",
+        "    min_width: 10\n",
+        "    max_width: 200\n",
+        "    min_height: 20\n",
+        "    max_height: 300\n",
+        "}\n",
+        "style patch {\n",
+        "    shrink: 0\n",
+        "    max_width: 150\n",
+        "    min_height: 30\n",
+        "}\n",
+        "style combined {\n",
+        "    grow: 5\n",
+        "    use: base\n",
+        "    use: patch\n",
+        "    max_height: 250\n",
+        "}\n",
+        "component App {\n",
+        "    view {\n",
+        "        Row.min_width(4).use(combined).grow(3).min_width(40).max_width(120)\n",
+        "    }\n",
+        "}\n",
+    );
+    let out = analyze_source(src);
+    let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code).collect();
+    assert!(
+        codes.is_empty(),
+        "unexpected diagnostics: {}",
+        codes.join(", ")
+    );
+    let num = |v| Some(StyleNumber::Literal(v));
+    let s = out.module.components[0].node_styles[0];
+    assert_eq!(s.grow, num(3.0));
+    assert_eq!(s.shrink, num(0.0));
+    assert_eq!(s.min_width, num(40.0));
+    assert_eq!(s.max_width, num(120.0));
+    assert_eq!(s.min_height, num(30.0));
+    assert_eq!(s.max_height, num(250.0));
 }

@@ -1639,6 +1639,20 @@ fn cli_snapshot_index_contract_for_checklist() {
         doc.get("component").and_then(JsonValue::as_str),
         Some("ChecklistApp")
     );
+    let window = doc.get("window").expect("window object");
+    assert_eq!(
+        window.get("background").and_then(JsonValue::as_str),
+        Some("#181818ff")
+    );
+    let window_theme = window.get("theme").expect("window.theme object");
+    assert_eq!(
+        window_theme.get("file").and_then(JsonValue::as_str),
+        Some("styles.wf")
+    );
+    assert_eq!(
+        window_theme.get("name").and_then(JsonValue::as_str),
+        Some("dark")
+    );
 
     let nodes = doc
         .get("nodes")
@@ -1646,32 +1660,44 @@ fn cli_snapshot_index_contract_for_checklist() {
         .expect("nodes array");
     let expected: &[(&str, &str, Option<&str>)] = &[
         ("view[0]", "Column", None),
-        ("view[0].0", "Text", Some("Weft Checklist")),
+        ("view[0].0", "Row", None),
+        ("view[0].0.0", "Text", Some("Weft Checklist")),
+        ("view[0].0.1", "Button", Some("Light Theme")),
         ("view[0].1", "Row", None),
         ("view[0].1.0", "Button", Some("+ Add")),
         ("view[0].1.1", "Button", Some("Hide Done")),
         ("view[0].1.2", "Button", Some("Scope: Work")),
         ("view[0].1.3", "Text", Some("Tasks: 3")),
-        ("view[0].2", "Column", None),
-        ("view[0].2.0", "Row", None),
-        ("view[0].2.0.0", "Button", Some("[x]")),
-        ("view[0].2.0.1", "Text", Some("[Work]")),
-        ("view[0].2.0.2", "Text", Some("1. Write RFC")),
-        ("view[0].2.0.3", "Button", Some("Del")),
-        ("view[0].2.1", "Row", None),
-        ("view[0].2.1.0", "Button", Some("[ ]")),
-        ("view[0].2.1.1", "Text", Some("[Work]")),
-        ("view[0].2.1.2", "Text", Some("2. Add examples")),
-        ("view[0].2.1.3", "Button", Some("Del")),
-        ("view[0].2.2", "Row", None),
-        ("view[0].2.2.0", "Button", Some("[ ]")),
-        ("view[0].2.2.1", "Text", Some("[Work]")),
-        ("view[0].2.2.2", "Text", Some("3. Run checks")),
-        ("view[0].2.2.3", "Button", Some("Del")),
-        ("view[0].3", "Row", None),
-        ("view[0].3.0", "Text", Some("Starting...")),
         (
-            "view[0].3.1",
+            "view[0].2",
+            "Text",
+            Some("Click a task title to select it, switch themes, or narrow the window to wrap long task titles."),
+        ),
+        ("view[0].3", "Text", Some("Nothing selected")),
+        ("view[0].4", "Column", None),
+        ("view[0].4.0", "Row", None),
+        ("view[0].4.0.0", "Button", Some("[x]")),
+        ("view[0].4.0.1", "Text", Some("[Work]")),
+        ("view[0].4.0.2", "Button", Some("1. Write RFC")),
+        ("view[0].4.0.3", "Button", Some("Del")),
+        ("view[0].4.1", "Row", None),
+        ("view[0].4.1.0", "Button", Some("[ ]")),
+        ("view[0].4.1.1", "Text", Some("[Work]")),
+        (
+            "view[0].4.1.2",
+            "Button",
+            Some("2. Update checklist themes and wrapping rows"),
+        ),
+        ("view[0].4.1.3", "Button", Some("Del")),
+        ("view[0].4.2", "Row", None),
+        ("view[0].4.2.0", "Button", Some("[ ]")),
+        ("view[0].4.2.1", "Text", Some("[Work]")),
+        ("view[0].4.2.2", "Button", Some("3. Run checks")),
+        ("view[0].4.2.3", "Button", Some("Del")),
+        ("view[0].5", "Row", None),
+        ("view[0].5.0", "Text", Some("Starting...")),
+        (
+            "view[0].5.1",
             "Text",
             Some("Mounted: 0 | Unmounted: 0 | Active: 0"),
         ),
@@ -1780,8 +1806,677 @@ fn cli_snapshot_fails_and_check_succeeds_when_stored_defaults_exceed_cell_budget
     );
     assert!(
         msg.contains(
-            "retained list elements and record fields exceeded maximum budget (1048576 cells)"
+            "retained list elements, record fields and `some` values exceeded maximum budget (1048576 cells)"
         ),
         "unexpected message: {msg}"
     );
+}
+
+#[test]
+fn cli_snapshot_style_includes_flex_fields_and_explain_grow() {
+    let dir = TempDir::new();
+    let app_path = dir.path.join("app.wf");
+    let src = concat!(
+        "style flex_item {\n",
+        "    grow: 1.5\n",
+        "    shrink: 0\n",
+        "    min_width: 40\n",
+        "    max_width: 240\n",
+        "    min_height: 16\n",
+        "    max_height: 120\n",
+        "}\n",
+        "component App {\n",
+        "    view {\n",
+        "        Row {\n",
+        "            Text(\"plain\")\n",
+        "            Text(\"styled\").use(flex_item)\n",
+        "            Button(\"override\").use(flex_item).grow(2)\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&app_path, src).unwrap();
+    let entry_arg = app_path.to_str().expect("temp path is UTF-8");
+
+    // 1. Default flex style fields appear after "color" with schema_version 1.
+    let plain_raw = run_weft_raw(&["snapshot", entry_arg, "--node", "view[0].0"]);
+    assert!(
+        plain_raw.contains(
+            r##""color":"#ffffffff","grow":0,"shrink":1,"min_width":null,"max_width":null,"min_height":null,"max_height":null}"##
+        ),
+        "unexpected plain style JSON: {plain_raw}"
+    );
+    let plain_doc = JsonParser::parse(&plain_raw).expect("valid JSON");
+    assert_eq!(
+        plain_doc.get("schema_version").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+
+    // 2. Explicit flex style fields and `--explain grow` tracing a style definition.
+    let styled_raw = run_weft_raw(&[
+        "snapshot",
+        entry_arg,
+        "--node",
+        "view[0].1",
+        "--explain",
+        "grow",
+    ]);
+    assert!(
+        styled_raw.contains(
+            r##""color":"#ffffffff","grow":1.5,"shrink":0,"min_width":40,"max_width":240,"min_height":16,"max_height":120}"##
+        ),
+        "unexpected styled JSON: {styled_raw}"
+    );
+    let styled_doc = JsonParser::parse(&styled_raw).expect("valid JSON");
+    assert_eq!(
+        styled_doc.get("schema_version").and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    let expl = styled_doc.get("explanation").expect("explanation");
+    assert_eq!(
+        expl.get("property").and_then(JsonValue::as_str),
+        Some("grow")
+    );
+    let source = expl.get("source").expect("source");
+    assert_eq!(
+        source.get("kind").and_then(JsonValue::as_str),
+        Some("definition")
+    );
+    assert_eq!(
+        source.get("definition").and_then(JsonValue::as_str),
+        Some("flex_item")
+    );
+    assert_span_slices(source.get("span").expect("span"), src, "grow: 1.5");
+
+    // 3. `--explain grow` tracing a modifier override, and `--explain max_width` from definition.
+    let over_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--node",
+        "view[0].2",
+        "--explain",
+        "grow",
+    ]);
+    let over_src = over_doc
+        .get("explanation")
+        .and_then(|e| e.get("source"))
+        .expect("modifier source");
+    assert_eq!(
+        over_src.get("kind").and_then(JsonValue::as_str),
+        Some("modifier")
+    );
+    assert_span_slices(over_src.get("span").expect("span"), src, ".grow(2)");
+
+    for prop in [
+        "shrink",
+        "min_width",
+        "max_width",
+        "min_height",
+        "max_height",
+    ] {
+        let doc = run_weft_json(&[
+            "snapshot",
+            entry_arg,
+            "--node",
+            "view[0].1",
+            "--explain",
+            prop,
+        ]);
+        let expl = doc.get("explanation").expect("explanation");
+        assert_eq!(expl.get("property").and_then(JsonValue::as_str), Some(prop));
+        assert_eq!(
+            expl.get("source")
+                .and_then(|s| s.get("definition"))
+                .and_then(JsonValue::as_str),
+            Some("flex_item")
+        );
+    }
+}
+
+#[test]
+fn cli_snapshot_reports_window_and_node_themes_with_resolved_values_and_defaults() {
+    // 1. Built-in theme (examples/counter): `window` right after `viewport` and `node.theme`
+    //    right after `text`, while `nodes` index entries stay unchanged.
+    let counter_entry = counter_entry_path();
+    let counter_arg = counter_entry.to_str().expect("counter path is UTF-8");
+    let counter_index_raw = run_weft_raw(&["snapshot", counter_arg]);
+    assert!(
+        counter_index_raw.contains(
+            r##""viewport":{"width":560,"height":380},"window":{"background":"#181818ff","theme":null},"nodes":["##
+        ),
+        "unexpected counter index header: {counter_index_raw}"
+    );
+    let counter_index = JsonParser::parse(&counter_index_raw).expect("valid JSON");
+    assert_eq!(
+        counter_index
+            .get("schema_version")
+            .and_then(JsonValue::as_u64),
+        Some(1)
+    );
+    let first_indexed = &counter_index
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes")[0];
+    assert!(
+        first_indexed.get("theme").is_none(),
+        "nodes index entries must not gain `theme`: {first_indexed}"
+    );
+
+    let counter_node_raw = run_weft_raw(&["snapshot", counter_arg, "--node", "view[0].0"]);
+    assert!(
+        counter_node_raw.contains(
+            r##""viewport":{"width":560,"height":380},"window":{"background":"#181818ff","theme":null},"node":{"##
+        ),
+        "unexpected counter node header: {counter_node_raw}"
+    );
+    assert!(
+        counter_node_raw.contains(r#""text":"Weft Native GPU Counter","theme":null,"rect":{"#),
+        "expected node.theme right after text: {counter_node_raw}"
+    );
+
+    // 2. Multi-file project with nested `ui/themes.wf`, root `light` theme, `Card` overriding to
+    //    `dark`, and slot content written in `app.wf` rendered inside `Card`'s outlet.
+    let dir = TempDir::new();
+    let ui_dir = dir.path.join("ui");
+    fs::create_dir(&ui_dir).unwrap();
+    let themes_src = concat!(
+        "pub theme light {\n",
+        "    window_bg: #f5f6f7\n",
+        "    text: #111111\n",
+        "    button_bg: #d1d2d3\n",
+        "    button_hover_bg: #c1c2c3\n",
+        "    surface: #ffffff\n",
+        "    border: #999999\n",
+        "    gap: 14\n",
+        "    button_padding: 12\n",
+        "    font_size: 18\n",
+        "    button_radius: 6\n",
+        "}\n",
+        "pub theme dark {\n",
+        "    window_bg: #0a0b0c\n",
+        "    text: #eeeeee\n",
+        "    button_bg: #313233\n",
+        "    button_hover_bg: #414243\n",
+        "    surface: #202122\n",
+        "    border: #555657\n",
+        "    gap: 8\n",
+        "    button_padding: 10\n",
+        "    font_size: 15\n",
+        "    button_radius: 9\n",
+        "}\n",
+    );
+    let card_src = concat!(
+        "import \"./ui/themes.wf\" { dark }\n",
+        "pub component Card {\n",
+        "    theme = dark\n",
+        "    view {\n",
+        "        Column.bg(theme.surface).border(theme.gap, theme.border) {\n",
+        "            Text(\"InCard\")\n",
+        "            slot\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let app_src = concat!(
+        "import \"./ui/themes.wf\" { light }\n",
+        "import \"./card.wf\" { Card }\n",
+        "component App {\n",
+        "    theme = light\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Text(\"RootText\")\n",
+        "            Button(\"RootBtn\")\n",
+        "            Card {\n",
+        "                Button(\"SlotBtn\")\n",
+        "            }\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(ui_dir.join("themes.wf"), themes_src).unwrap();
+    fs::write(dir.path.join("card.wf"), card_src).unwrap();
+    let entry = dir.path.join("app.wf");
+    fs::write(&entry, app_src).unwrap();
+    let entry_arg = entry.to_str().expect("temp path is UTF-8");
+
+    // Index snapshot carries root `window` background and theme with `/` path separators.
+    let index_raw = run_weft_raw(&["snapshot", entry_arg]);
+    assert!(
+        index_raw.contains(
+            r##""viewport":{"width":560,"height":380},"window":{"background":"#f5f6f7ff","theme":{"file":"ui/themes.wf","name":"light"}},"nodes":["##
+        ),
+        "unexpected themed index header: {index_raw}"
+    );
+
+    // Unstyled Button under root `light`: effective padding, radius, size, color, paint;
+    // style.bg and style.hover_bg remain null.
+    let root_btn_raw = run_weft_raw(&["snapshot", entry_arg, "--node", "view[0].1"]);
+    assert!(
+        root_btn_raw.contains(
+            r#""text":"RootBtn","theme":{"file":"ui/themes.wf","name":"light"},"rect":{"#
+        ),
+        "unexpected root button theme field: {root_btn_raw}"
+    );
+    let root_btn_doc = JsonParser::parse(&root_btn_raw).expect("valid JSON");
+    let root_btn_style = root_btn_doc
+        .get("node")
+        .and_then(|n| n.get("style"))
+        .expect("style");
+    assert_eq!(
+        root_btn_style.get("padding_x").and_then(JsonValue::as_u64),
+        Some(12)
+    );
+    assert_eq!(
+        root_btn_style.get("padding_y").and_then(JsonValue::as_u64),
+        Some(12)
+    );
+    assert!(matches!(root_btn_style.get("bg"), Some(JsonValue::Null)));
+    assert!(matches!(
+        root_btn_style.get("hover_bg"),
+        Some(JsonValue::Null)
+    ));
+    assert_eq!(
+        root_btn_style.get("radius").and_then(JsonValue::as_u64),
+        Some(6)
+    );
+    assert_eq!(
+        root_btn_style.get("size").and_then(JsonValue::as_u64),
+        Some(18)
+    );
+    assert_eq!(
+        root_btn_style.get("color").and_then(JsonValue::as_str),
+        Some("#111111ff")
+    );
+    let root_btn_paint = root_btn_doc
+        .get("node")
+        .and_then(|n| n.get("paint"))
+        .expect("paint");
+    assert_eq!(
+        root_btn_paint.get("background").and_then(JsonValue::as_str),
+        Some("#d1d2d3ff")
+    );
+    assert_eq!(
+        root_btn_paint
+            .get("hover_background")
+            .and_then(JsonValue::as_str),
+        Some("#c1c2c3ff")
+    );
+
+    // Unstyled Text under root `light`: non-button padding and radius stay 0.
+    let root_txt_doc = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].0"]);
+    let root_txt_style = root_txt_doc
+        .get("node")
+        .and_then(|n| n.get("style"))
+        .expect("style");
+    assert_eq!(
+        root_txt_style.get("padding_x").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        root_txt_style.get("padding_y").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        root_txt_style.get("radius").and_then(JsonValue::as_u64),
+        Some(0)
+    );
+    assert_eq!(
+        root_txt_style.get("size").and_then(JsonValue::as_u64),
+        Some(18)
+    );
+    assert_eq!(
+        root_txt_style.get("color").and_then(JsonValue::as_str),
+        Some("#111111ff")
+    );
+
+    // Card's Column resolves token bg & border in `dark`.
+    let card_doc = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].2"]);
+    let card_node = card_doc.get("node").expect("card node");
+    assert_eq!(
+        card_node
+            .get("theme")
+            .and_then(|t| t.get("name"))
+            .and_then(JsonValue::as_str),
+        Some("dark")
+    );
+    let card_style = card_node.get("style").expect("card style");
+    assert_eq!(
+        card_style.get("bg").and_then(JsonValue::as_str),
+        Some("#202122ff")
+    );
+    let card_border = card_style.get("border").expect("card border");
+    assert_eq!(
+        card_border.get("width").and_then(JsonValue::as_u64),
+        Some(8)
+    );
+    assert_eq!(
+        card_border.get("color").and_then(JsonValue::as_str),
+        Some("#555657ff")
+    );
+
+    // SlotBtn is authored in `app.wf`, yet rendered by `Card`, so its active theme and defaults
+    // come from `dark`, while `window.theme` stays `light`.
+    let slot_btn_doc = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].2.1"]);
+    assert_eq!(
+        slot_btn_doc
+            .get("window")
+            .and_then(|w| w.get("theme"))
+            .and_then(|t| t.get("name"))
+            .and_then(JsonValue::as_str),
+        Some("light")
+    );
+    let slot_btn = slot_btn_doc.get("node").expect("slot btn");
+    assert_eq!(
+        slot_btn.get("file").and_then(JsonValue::as_str),
+        Some("app.wf")
+    );
+    assert_eq!(
+        slot_btn
+            .get("theme")
+            .and_then(|t| t.get("file"))
+            .and_then(JsonValue::as_str),
+        Some("ui/themes.wf")
+    );
+    assert_eq!(
+        slot_btn
+            .get("theme")
+            .and_then(|t| t.get("name"))
+            .and_then(JsonValue::as_str),
+        Some("dark")
+    );
+    let slot_style = slot_btn.get("style").expect("slot style");
+    assert_eq!(
+        slot_style.get("padding_x").and_then(JsonValue::as_u64),
+        Some(10)
+    );
+    assert_eq!(
+        slot_style.get("radius").and_then(JsonValue::as_u64),
+        Some(9)
+    );
+    assert_eq!(slot_style.get("size").and_then(JsonValue::as_u64), Some(15));
+    assert_eq!(
+        slot_style.get("color").and_then(JsonValue::as_str),
+        Some("#eeeeeeff")
+    );
+    let slot_paint = slot_btn.get("paint").expect("slot paint");
+    assert_eq!(
+        slot_paint.get("background").and_then(JsonValue::as_str),
+        Some("#313233ff")
+    );
+    assert_eq!(
+        slot_paint
+            .get("hover_background")
+            .and_then(JsonValue::as_str),
+        Some("#414243ff")
+    );
+}
+
+#[test]
+fn cli_snapshot_explain_reports_tokens_defaults_borders_and_hover_bg_fallback() {
+    let dir = TempDir::new();
+    let app_path = dir.path.join("app.wf");
+    let src = concat!(
+        "theme light {\n",
+        "    surface: #f4f4f4\n",
+        "    accent: #2563eb\n",
+        "    danger: #dc2626\n",
+        "    border: #cbd5e1\n",
+        "    gap: 12\n",
+        "    button_padding: 9\n",
+        "    button_radius: 5\n",
+        "    font_size: 16\n",
+        "}\n",
+        "style card_both {\n",
+        "    bg: theme.surface\n",
+        "    border: (theme.gap, theme.border)\n",
+        "    max_width: theme.gap\n",
+        "}\n",
+        "component App {\n",
+        "    state w: int = 80\n",
+        "    theme = light\n",
+        "    view {\n",
+        "        Column {\n",
+        "            Column(width: w).use(card_both)\n",
+        "            Column.border(2, theme.border)\n",
+        "            Column.border(theme.gap, #112233)\n",
+        "            Column.border(2, #112233)\n",
+        "            Text(\"plain\")\n",
+        "            Button(\"plain_btn\")\n",
+        "            Button(\"tok_bg_btn\").bg(theme.accent)\n",
+        "            Button(\"lit_bg_btn\").bg(#112233)\n",
+        "            Button(\"tok_hover_btn\").bg(theme.accent).hover_bg(theme.danger)\n",
+        "            Button(\"lit_hover_btn\").bg(theme.accent).hover_bg(#112233)\n",
+        "            Button(\"partial_pad_btn\").padding_x(20)\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&app_path, src).unwrap();
+    let entry_arg = app_path.to_str().expect("temp path is UTF-8");
+
+    let explain = |node_path: &str, prop: &str| -> JsonValue {
+        let doc = run_weft_json(&[
+            "snapshot",
+            entry_arg,
+            "--node",
+            node_path,
+            "--explain",
+            prop,
+        ]);
+        doc.get("explanation").expect("explanation object").clone()
+    };
+
+    // 1. Style definition token reference + reactive binding + container unwritten properties.
+    let col_bg = explain("view[0].0", "bg");
+    assert_eq!(
+        col_bg.get("token").and_then(JsonValue::as_str),
+        Some("surface")
+    );
+    assert_eq!(
+        col_bg
+            .get("source")
+            .and_then(|s| s.get("definition"))
+            .and_then(JsonValue::as_str),
+        Some("card_both")
+    );
+    let col_max_w = explain("view[0].0", "max_width");
+    assert_eq!(
+        col_max_w.get("token").and_then(JsonValue::as_str),
+        Some("gap")
+    );
+    let col_width_binding = explain("view[0].0", "width");
+    assert!(matches!(
+        col_width_binding.get("token"),
+        Some(JsonValue::Null)
+    ));
+    assert_eq!(
+        col_width_binding
+            .get("source")
+            .and_then(|s| s.get("kind"))
+            .and_then(JsonValue::as_str),
+        Some("argument")
+    );
+    // Column without hover_bg writer has null token even though bg is a token.
+    let col_hover = explain("view[0].0", "hover_bg");
+    assert!(matches!(col_hover.get("source"), Some(JsonValue::Null)));
+    assert!(matches!(col_hover.get("token"), Some(JsonValue::Null)));
+    // Column unwritten padding/radius/size/color have no default tokens.
+    for prop in ["padding_x", "padding_y", "radius", "size", "color", "bg"] {
+        let root_expl = explain("view[0]", prop);
+        assert!(
+            matches!(root_expl.get("token"), Some(JsonValue::Null)),
+            "Column unwritten `{prop}` must have null token, got: {root_expl}"
+        );
+    }
+
+    // 2. `border` token reporting: both tokens, color only, width only, literal only, absent.
+    let border_both = explain("view[0].0", "border");
+    let border_both_tok = border_both.get("token").expect("border token object");
+    assert_eq!(
+        border_both_tok.get("width").and_then(JsonValue::as_str),
+        Some("gap")
+    );
+    assert_eq!(
+        border_both_tok.get("color").and_then(JsonValue::as_str),
+        Some("border")
+    );
+
+    let border_color = explain("view[0].1", "border");
+    let border_color_tok = border_color
+        .get("token")
+        .expect("border color token object");
+    assert!(matches!(
+        border_color_tok.get("width"),
+        Some(JsonValue::Null)
+    ));
+    assert_eq!(
+        border_color_tok.get("color").and_then(JsonValue::as_str),
+        Some("border")
+    );
+
+    let border_width = explain("view[0].2", "border");
+    let border_width_tok = border_width
+        .get("token")
+        .expect("border width token object");
+    assert_eq!(
+        border_width_tok.get("width").and_then(JsonValue::as_str),
+        Some("gap")
+    );
+    assert!(matches!(
+        border_width_tok.get("color"),
+        Some(JsonValue::Null)
+    ));
+
+    let border_lit = explain("view[0].3", "border");
+    assert!(matches!(border_lit.get("token"), Some(JsonValue::Null)));
+
+    let border_none = explain("view[0]", "border");
+    assert!(matches!(border_none.get("token"), Some(JsonValue::Null)));
+
+    // 3. Default tokens on unstyled `Text` (`view[0].4`).
+    assert_eq!(
+        explain("view[0].4", "size")
+            .get("token")
+            .and_then(JsonValue::as_str),
+        Some("font_size")
+    );
+    assert_eq!(
+        explain("view[0].4", "color")
+            .get("token")
+            .and_then(JsonValue::as_str),
+        Some("text")
+    );
+    for prop in [
+        "bg",
+        "hover_bg",
+        "padding_x",
+        "padding_y",
+        "radius",
+        "weight",
+    ] {
+        let e = explain("view[0].4", prop);
+        assert!(
+            matches!(e.get("token"), Some(JsonValue::Null)),
+            "Text unwritten `{prop}` must have null token, got: {e}"
+        );
+    }
+
+    // 4. Default tokens on unstyled `Button` (`view[0].5`).
+    for (prop, expected_tok) in [
+        ("bg", "button_bg"),
+        ("hover_bg", "button_hover_bg"),
+        ("padding_x", "button_padding"),
+        ("padding_y", "button_padding"),
+        ("radius", "button_radius"),
+        ("size", "font_size"),
+        ("color", "text"),
+    ] {
+        let e = explain("view[0].5", prop);
+        assert!(
+            matches!(e.get("source"), Some(JsonValue::Null)),
+            "Button unwritten `{prop}` must have null source: {e}"
+        );
+        assert_eq!(
+            e.get("token").and_then(JsonValue::as_str),
+            Some(expected_tok),
+            "Button unwritten `{prop}` token mismatch: {e}"
+        );
+    }
+    assert!(matches!(
+        explain("view[0].5", "weight").get("token"),
+        Some(JsonValue::Null)
+    ));
+
+    // 5. `hover_bg` on a `Button` with token `bg`, literal `bg`, token `hover_bg`, literal `hover_bg`.
+    let tok_bg_hover = explain("view[0].6", "hover_bg");
+    assert!(matches!(tok_bg_hover.get("source"), Some(JsonValue::Null)));
+    assert_eq!(
+        tok_bg_hover.get("token").and_then(JsonValue::as_str),
+        Some("accent")
+    );
+
+    let lit_bg_hover = explain("view[0].7", "hover_bg");
+    assert!(matches!(lit_bg_hover.get("source"), Some(JsonValue::Null)));
+    assert!(matches!(lit_bg_hover.get("token"), Some(JsonValue::Null)));
+
+    let tok_hover = explain("view[0].8", "hover_bg");
+    assert_eq!(
+        tok_hover
+            .get("source")
+            .and_then(|s| s.get("kind"))
+            .and_then(JsonValue::as_str),
+        Some("modifier")
+    );
+    assert_eq!(
+        tok_hover.get("token").and_then(JsonValue::as_str),
+        Some("danger")
+    );
+
+    let lit_hover = explain("view[0].9", "hover_bg");
+    assert_eq!(
+        lit_hover
+            .get("source")
+            .and_then(|s| s.get("kind"))
+            .and_then(JsonValue::as_str),
+        Some("modifier")
+    );
+    assert!(matches!(lit_hover.get("token"), Some(JsonValue::Null)));
+
+    // 5b. Button with only `padding_x` written: `padding_x` token is null, `padding_y` falls back
+    //     to default token `button_padding` and resolves to 9.
+    let partial_pad_x = explain("view[0].10", "padding_x");
+    assert!(matches!(partial_pad_x.get("token"), Some(JsonValue::Null)));
+    let partial_pad_y = explain("view[0].10", "padding_y");
+    assert!(matches!(partial_pad_y.get("source"), Some(JsonValue::Null)));
+    assert_eq!(
+        partial_pad_y.get("token").and_then(JsonValue::as_str),
+        Some("button_padding")
+    );
+    let partial_pad_node = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].10"]);
+    let partial_style = partial_pad_node
+        .get("node")
+        .and_then(|n| n.get("style"))
+        .expect("partial pad style");
+    assert_eq!(
+        partial_style.get("padding_x").and_then(JsonValue::as_u64),
+        Some(20)
+    );
+    assert_eq!(
+        partial_style.get("padding_y").and_then(JsonValue::as_u64),
+        Some(9)
+    );
+
+    // 6. Verify `--explain gap` remains rejected.
+    let gap_out = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .args([
+            "snapshot",
+            entry_arg,
+            "--node",
+            "view[0]",
+            "--explain",
+            "gap",
+        ])
+        .output()
+        .expect("spawn weft snapshot --explain gap");
+    assert_ne!(gap_out.status.code(), Some(0));
 }

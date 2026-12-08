@@ -6,6 +6,7 @@ const COMPONENTS_IR_GOLDEN: &str = include_str!("testdata/components_ir.golden")
 const CONTROL_FLOW_IR_GOLDEN: &str = include_str!("testdata/control_flow_ir.golden");
 const CONTEXT_IR_GOLDEN: &str = include_str!("testdata/context_ir.golden");
 const LIFECYCLE_IR_GOLDEN: &str = include_str!("testdata/lifecycle_ir.golden");
+const THEMES_IR_GOLDEN: &str = include_str!("testdata/themes_ir.golden");
 
 fn counter_entry_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/app.wf")
@@ -594,4 +595,228 @@ fn cli_ir_output_for_lifecycle_matches_golden() {
         &app_src[332..390],
         "on_mount {\n    ready = true\n    on_event(\"hi:{label}\")\n  }"
     );
+}
+
+#[test]
+fn cli_ir_prints_options_methods_and_pattern_branches() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("weft_ir_options_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let _guard = TempDirGuard(dir.clone());
+    let entry = dir.join("app.wf");
+    let src = concat!(
+        "component App {\n",
+        "  state flag: bool = false\n",
+        "  state picked: option<int> = none\n",
+        "  state ratio: option<float> = some(7 / 2)\n",
+        "  state xs: list<int> = [1, 2]\n",
+        "  derived has_val = picked.is_some()\n",
+        "  derived no_val = picked.is_none()\n",
+        "  derived shown = ratio.unwrap_or(0)\n",
+        "  derived eq_none = picked == none\n",
+        "  view {\n",
+        "    if flag {\n",
+        "      Text(\"flag\")\n",
+        "    } else if some(n) = picked {\n",
+        "      for x in xs key x {\n",
+        "        Text(\"{n}:{x}\")\n",
+        "      }\n",
+        "    } else {\n",
+        "      Button(\"set\", on_click: { picked = some(1) })\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+    );
+    std::fs::write(&entry, src).expect("write app.wf");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .arg("ir")
+        .arg(&entry)
+        .output()
+        .expect("spawn weft binary");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "weft ir failed with stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let printed = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+
+    let expected = concat!(
+        "program file=app.wf runnable=c0\n",
+        "component c0 App @0..506\n",
+        "  field f0 state flag: bool @18..42 = false:bool@37..42\n",
+        "  field f1 state picked: option<int> @45..77 = none:option<int>@73..77\n",
+        "  field f2 state ratio: option<float> @80..120 = some(int_to_float((7:int@114..115 / 2:int@118..119):int@114..119):float@114..119):option<float>@109..120\n",
+        "  field f3 state xs: list<int> @123..151 = list([1:int@146..147, 2:int@149..150]):list<int>@145..151\n",
+        "  field f4 derived has_val: bool @154..188 deps=[f1] = option_is_some(f1:option<int>@172..178):bool@172..188\n",
+        "  field f5 derived no_val: bool @191..224 deps=[f1] = option_is_none(f1:option<int>@208..214):bool@208..224\n",
+        "  field f6 derived shown: float @227..261 deps=[f2] = option_unwrap_or(f2:option<float>@243..248, int_to_float(0:int@259..260):float@259..260):float@243..261\n",
+        "  field f7 derived eq_none: bool @264..296 deps=[f1] = (f1:option<int>@282..288 == none:option<int>@292..296):bool@282..296\n",
+        "  derived_order [f4, f5, f6, f7]\n",
+        "  action a0 @473..493 [f1 = some(1:int@489..490):option<int>@484..491 @475..491]\n",
+        "  node n0 if @310..500\n",
+        "    branch cond=f0:bool@313..317 @310..344\n",
+        "      node n1 view[0].branch(0)[0] Text @326..338 label=\"flag\":string@331..337 style={}\n",
+        "    branch some(l0 n: int @358..359) = f1:option<int>@363..369 @350..435\n",
+        "      node n2 for l1 x: int @382..383 in f3:list<int>@387..389 key l1:int@394..395 @378..429\n",
+        "        node n3 view[0].branch(1)[0].for[0] Text @406..421 label=template([l0@413..414, \":\", l1@417..418]):string@411..420 style={}\n",
+        "    else\n",
+        "      node n4 view[0].else[0] Button @449..494 label=\"set\":string@456..461 on_click=a0 style={}\n",
+    );
+    if printed != expected {
+        panic!("options IR mismatch\n--- expected ---\n{expected}--- actual ---\n{printed}");
+    }
+    assert_eq!(&src[73..77], "none");
+    assert_eq!(&src[109..120], "some(7 / 2)");
+    assert_eq!(&src[358..359], "n");
+    assert_eq!(&src[363..369], "picked");
+}
+
+#[test]
+fn cli_ir_prints_flex_style_slots() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("weft_ir_flex_styles_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let _guard = TempDirGuard(dir.clone());
+    let entry = dir.join("app.wf");
+    let src = concat!(
+        "style box_flex {\n",
+        "  color: #112233\n",
+        "  grow: 1\n",
+        "  shrink: 0\n",
+        "  min_width: 40\n",
+        "  max_width: 240\n",
+        "  min_height: 12\n",
+        "  max_height: 96\n",
+        "}\n",
+        "component App {\n",
+        "  view {\n",
+        "    Row {\n",
+        "      Text(\"all\").use(box_flex)\n",
+        "      Text(\"partial\").grow(0.5).max_width(80)\n",
+        "      Text(\"none\")\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+    );
+    std::fs::write(&entry, src).expect("write app.wf");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .arg("ir")
+        .arg(&entry)
+        .output()
+        .expect("spawn weft binary");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "weft ir failed with stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let printed = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    assert!(
+        printed.contains(
+            "style={color=#112233ff, grow=1, shrink=0, min_width=40, max_width=240, min_height=12, max_height=96}"
+        ),
+        "unexpected IR:\n{printed}"
+    );
+    assert!(
+        printed.contains("style={grow=0.5, max_width=80}"),
+        "unexpected IR:\n{printed}"
+    );
+    assert!(
+        printed.contains("label=\"none\":string@"),
+        "unexpected IR:\n{printed}"
+    );
+    assert!(
+        printed
+            .lines()
+            .any(|line| line.contains("label=\"none\"") && line.ends_with("style={}")),
+        "unexpected IR:\n{printed}"
+    );
+}
+
+#[test]
+fn cli_ir_output_for_themes_matches_golden() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("weft_ir_themes_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let _guard = TempDirGuard(dir.clone());
+    let entry = dir.join("app.wf");
+    let themes_src = concat!(
+        "pub theme dark {\n",
+        "  window_bg: #111\n",
+        "  text: #f8fafc\n",
+        "  gap: 12\n",
+        "  font_size: 14.5\n",
+        "}\n",
+        "pub style card {\n",
+        "  bg: theme.surface\n",
+        "  padding: theme.button_padding\n",
+        "  radius: theme.button_radius\n",
+        "  border: (theme.gap, theme.border)\n",
+        "  max_width: theme.gap\n",
+        "}\n",
+    );
+    let app_src = concat!(
+        "import \"./themes.wf\" { dark, card }\n",
+        "theme light {\n",
+        "  window_bg: #ffffff\n",
+        "  text: #111111\n",
+        "}\n",
+        "context fallback: theme = light\n",
+        "component App {\n",
+        "  state current: theme = dark\n",
+        "  inject fallback\n",
+        "  derived is_dark = current == dark\n",
+        "  provide fallback = current\n",
+        "  theme = current\n",
+        "  view {\n",
+        "    Column.use(card) {\n",
+        "      Text(\"{is_dark}\").color(theme.text).size(theme.font_size)\n",
+        "      Panel(skin: fallback)\n",
+        "      Button(\"Switch\", on_click: { current = light }).bg(theme.accent).hover_bg(theme.button_hover_bg).border(1, theme.border)\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+        "component Panel {\n",
+        "  prop skin: theme\n",
+        "  theme = skin\n",
+        "  view {\n",
+        "    Text(\"panel\")\n",
+        "  }\n",
+        "}\n",
+    );
+    std::fs::write(dir.join("themes.wf"), themes_src).expect("write themes.wf");
+    std::fs::write(&entry, app_src).expect("write app.wf");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .arg("ir")
+        .arg(&entry)
+        .output()
+        .expect("spawn weft binary");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "weft ir failed with stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let actual = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let expected = THEMES_IR_GOLDEN.replace("\r\n", "\n");
+    if actual != expected {
+        panic!("themes IR golden mismatch\n--- expected ---\n{expected}--- actual ---\n{actual}");
+    }
+    assert_eq!(&themes_src[19..34], "window_bg: #111");
+    assert_eq!(&themes_src[37..50], "text: #f8fafc");
+    assert_eq!(&themes_src[53..60], "gap: 12");
+    assert_eq!(&themes_src[63..78], "font_size: 14.5");
+    assert_eq!(&app_src[223..249], "provide fallback = current");
+    assert_eq!(&app_src[252..267], "theme = current");
+    assert_eq!(&app_src[570..582], "theme = skin");
 }

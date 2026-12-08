@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use weft_syntax::{BinOp, CompareOp, FieldKind, LogicOp, Rgba8, Span, UnaryOp};
 
+use crate::theme::{ThemeToken, ThemeTokenValue, ThemeValues};
 use crate::types::{RecordId, TypeTable};
-use crate::{Border, BuiltinElement, StyleWeight, ValueType};
+use crate::{Border, BuiltinElement, StyleColor, StyleNumber, StyleWeight, ValueType};
 
 /// Dense identifier for a context declaration, valid only within the one [`ExecutableProgram`]
 /// that issued it.
@@ -126,6 +127,151 @@ impl Provide {
 
     pub const fn expr(&self) -> &TypedExpr {
         &self.expr
+    }
+
+    pub const fn span(&self) -> Span {
+        self.span
+    }
+}
+
+/// Dense identifier for a theme declaration, valid only within the one [`ExecutableProgram`]
+/// that issued it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ThemeId(usize);
+
+impl ThemeId {
+    pub(crate) const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    /// Zero-based dense index of this theme within its owning [`ExecutableProgram`].
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+impl Display for ThemeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "t{}", self.0)
+    }
+}
+
+/// One lowered `token: value` entry of a [`Theme`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThemeEntry {
+    token: ThemeToken,
+    value: ThemeTokenValue,
+    span: Span,
+}
+
+impl ThemeEntry {
+    pub(crate) const fn new(token: ThemeToken, value: ThemeTokenValue, span: Span) -> Self {
+        Self { token, value, span }
+    }
+
+    pub const fn token(&self) -> ThemeToken {
+        self.token
+    }
+
+    pub const fn value(&self) -> ThemeTokenValue {
+        self.value
+    }
+
+    pub const fn span(&self) -> Span {
+        self.span
+    }
+}
+
+/// Lowered file-level `theme` declaration in an [`ExecutableProgram`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Theme {
+    id: ThemeId,
+    name: String,
+    file: Option<Arc<Path>>,
+    public: bool,
+    entries: Vec<ThemeEntry>,
+    values: ThemeValues,
+    span: Span,
+}
+
+impl Theme {
+    pub(crate) fn new(
+        id: ThemeId,
+        name: String,
+        file: Option<Arc<Path>>,
+        public: bool,
+        entries: Vec<ThemeEntry>,
+        values: ThemeValues,
+        span: Span,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            file,
+            public,
+            entries,
+            values,
+            span,
+        }
+    }
+
+    pub const fn id(&self) -> ThemeId {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Root-relative defining file, or `None` for single-buffer source analysis.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// Shared defining file path for engine theme identities.
+    pub fn file_arc(&self) -> Option<&Arc<Path>> {
+        self.file.as_ref()
+    }
+
+    pub const fn is_public(&self) -> bool {
+        self.public
+    }
+
+    pub fn entries(&self) -> &[ThemeEntry] {
+        &self.entries
+    }
+
+    /// Complete set of resolved token values for this theme (built-in defaults with declared
+    /// entries applied).
+    pub const fn values(&self) -> &ThemeValues {
+        &self.values
+    }
+
+    pub const fn span(&self) -> Span {
+        self.span
+    }
+}
+
+/// Lowered `theme = expr` member of a [`Component`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeMember {
+    expr: TypedExpr,
+    deps: Vec<FieldId>,
+    span: Span,
+}
+
+impl ThemeMember {
+    pub(crate) fn new(expr: TypedExpr, deps: Vec<FieldId>, span: Span) -> Self {
+        Self { expr, deps, span }
+    }
+
+    pub const fn expr(&self) -> &TypedExpr {
+        &self.expr
+    }
+
+    /// Direct reactive field dependencies read by [`Self::expr`].
+    pub fn deps(&self) -> &[FieldId] {
+        &self.deps
     }
 
     pub const fn span(&self) -> Span {
@@ -353,11 +499,12 @@ impl Display for Align {
     }
 }
 
-/// Final resolved length slot on a [`ViewNode`]: either a static pixel value or a reference
-/// to a surviving [`StyleBinding`] by its [`BindingId`].
+/// Final resolved length slot on a [`ViewNode`]: a static pixel value, a theme token reference,
+/// or a reference to a surviving [`StyleBinding`] by its [`BindingId`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NodeLength {
     Px(f32),
+    Token(ThemeToken),
     Binding(BindingId),
 }
 
@@ -368,13 +515,19 @@ pub struct NodeStyle {
     padding_y: Option<NodeLength>,
     width: Option<NodeLength>,
     height: Option<NodeLength>,
-    bg: Option<Rgba8>,
-    hover_bg: Option<Rgba8>,
-    radius: Option<f32>,
+    bg: Option<StyleColor>,
+    hover_bg: Option<StyleColor>,
+    radius: Option<StyleNumber>,
     border: Option<Border>,
     size: Option<NodeLength>,
     weight: Option<StyleWeight>,
-    color: Option<Rgba8>,
+    color: Option<StyleColor>,
+    grow: Option<StyleNumber>,
+    shrink: Option<StyleNumber>,
+    min_width: Option<StyleNumber>,
+    max_width: Option<StyleNumber>,
+    min_height: Option<StyleNumber>,
+    max_height: Option<StyleNumber>,
 }
 
 impl NodeStyle {
@@ -384,13 +537,19 @@ impl NodeStyle {
         padding_y: Option<NodeLength>,
         width: Option<NodeLength>,
         height: Option<NodeLength>,
-        bg: Option<Rgba8>,
-        hover_bg: Option<Rgba8>,
-        radius: Option<f32>,
+        bg: Option<StyleColor>,
+        hover_bg: Option<StyleColor>,
+        radius: Option<StyleNumber>,
         border: Option<Border>,
         size: Option<NodeLength>,
         weight: Option<StyleWeight>,
-        color: Option<Rgba8>,
+        color: Option<StyleColor>,
+        grow: Option<StyleNumber>,
+        shrink: Option<StyleNumber>,
+        min_width: Option<StyleNumber>,
+        max_width: Option<StyleNumber>,
+        min_height: Option<StyleNumber>,
+        max_height: Option<StyleNumber>,
     ) -> Self {
         Self {
             padding_x,
@@ -404,6 +563,12 @@ impl NodeStyle {
             size,
             weight,
             color,
+            grow,
+            shrink,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
         }
     }
 
@@ -423,15 +588,15 @@ impl NodeStyle {
         self.height
     }
 
-    pub const fn bg(&self) -> Option<Rgba8> {
+    pub const fn bg(&self) -> Option<StyleColor> {
         self.bg
     }
 
-    pub const fn hover_bg(&self) -> Option<Rgba8> {
+    pub const fn hover_bg(&self) -> Option<StyleColor> {
         self.hover_bg
     }
 
-    pub const fn radius(&self) -> Option<f32> {
+    pub const fn radius(&self) -> Option<StyleNumber> {
         self.radius
     }
 
@@ -447,8 +612,32 @@ impl NodeStyle {
         self.weight
     }
 
-    pub const fn color(&self) -> Option<Rgba8> {
+    pub const fn color(&self) -> Option<StyleColor> {
         self.color
+    }
+
+    pub const fn grow(&self) -> Option<StyleNumber> {
+        self.grow
+    }
+
+    pub const fn shrink(&self) -> Option<StyleNumber> {
+        self.shrink
+    }
+
+    pub const fn min_width(&self) -> Option<StyleNumber> {
+        self.min_width
+    }
+
+    pub const fn max_width(&self) -> Option<StyleNumber> {
+        self.max_width
+    }
+
+    pub const fn min_height(&self) -> Option<StyleNumber> {
+        self.min_height
+    }
+
+    pub const fn max_height(&self) -> Option<StyleNumber> {
+        self.max_height
     }
 }
 
@@ -548,6 +737,8 @@ pub enum TypedExprKind {
     FieldRead(FieldId),
     ParamRead(ParamId),
     LoopRead(LoopVarId),
+    /// Reference to a declared or imported theme value.
+    Theme(ThemeId),
     Binary {
         op: BinOp,
         lhs: Box<TypedExpr>,
@@ -609,6 +800,19 @@ pub enum TypedExprKind {
         list: Box<TypedExpr>,
         index: Box<TypedExpr>,
         item: Box<TypedExpr>,
+    },
+    /// `none`.
+    None,
+    /// `some(value)`.
+    Some(Box<TypedExpr>),
+    /// `option.is_some()`.
+    OptionIsSome(Box<TypedExpr>),
+    /// `option.is_none()`.
+    OptionIsNone(Box<TypedExpr>),
+    /// `option.unwrap_or(default)`.
+    OptionUnwrapOr {
+        option: Box<TypedExpr>,
+        default: Box<TypedExpr>,
     },
 }
 
@@ -1014,18 +1218,30 @@ impl OutletViewNode {
 /// One conditional branch (`if` or `else if`) of an [`IfViewNode`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct IfBranch {
+    binding: Option<LoopVarId>,
     condition: TypedExpr,
     nodes: Vec<NodeId>,
     span: Span,
 }
 
 impl IfBranch {
-    pub(crate) fn new(condition: TypedExpr, nodes: Vec<NodeId>, span: Span) -> Self {
+    pub(crate) fn new(
+        binding: Option<LoopVarId>,
+        condition: TypedExpr,
+        nodes: Vec<NodeId>,
+        span: Span,
+    ) -> Self {
         Self {
+            binding,
             condition,
             nodes,
             span,
         }
+    }
+
+    /// Pattern variable bound by `if some(name) = expr`, or `None` for a boolean `if` branch.
+    pub const fn binding(&self) -> Option<LoopVarId> {
+        self.binding
     }
 
     pub const fn condition(&self) -> &TypedExpr {
@@ -1306,6 +1522,7 @@ pub struct Component {
     span: Span,
     fields: Vec<Field>,
     provides: Vec<Provide>,
+    theme: Option<ThemeMember>,
     init_order: Vec<FieldId>,
     derived_order: Vec<FieldId>,
     actions: Vec<Action>,
@@ -1327,6 +1544,7 @@ impl Component {
         span: Span,
         fields: Vec<Field>,
         provides: Vec<Provide>,
+        theme: Option<ThemeMember>,
         init_order: Vec<FieldId>,
         derived_order: Vec<FieldId>,
         actions: Vec<Action>,
@@ -1345,6 +1563,7 @@ impl Component {
             span,
             fields,
             provides,
+            theme,
             init_order,
             derived_order,
             actions,
@@ -1401,6 +1620,11 @@ impl Component {
     /// Context `provide` members declared by this component, in source order.
     pub fn provides(&self) -> &[Provide] {
         &self.provides
+    }
+
+    /// Reactive `theme = expr` member declared by this component, if any.
+    pub const fn theme(&self) -> Option<&ThemeMember> {
+        self.theme.as_ref()
     }
 
     /// Interleaved `prop` and `state` field ids in source initialization order.
@@ -1489,6 +1713,7 @@ pub struct ExecutableProgram {
     entry_file: Option<Arc<Path>>,
     components: Vec<Component>,
     contexts: Vec<Context>,
+    themes: Vec<Theme>,
     types: TypeTable,
 }
 
@@ -1498,6 +1723,7 @@ impl ExecutableProgram {
             entry_file,
             components,
             contexts: Vec::new(),
+            themes: Vec::new(),
             types: TypeTable::default(),
         }
     }
@@ -1512,6 +1738,11 @@ impl ExecutableProgram {
         self
     }
 
+    pub(crate) fn with_themes(mut self, themes: Vec<Theme>) -> Self {
+        self.themes = themes;
+        self
+    }
+
     /// All contexts of every reachable module, ordered by module compilation order and
     /// declaration order within each module, indexed by [`ContextId`].
     pub fn contexts(&self) -> &[Context] {
@@ -1521,6 +1752,17 @@ impl ExecutableProgram {
     /// Look up a context by an id issued by this program.
     pub fn context(&self, id: ContextId) -> &Context {
         &self.contexts[id.index()]
+    }
+
+    /// All themes of every reachable module, ordered by module compilation order and
+    /// declaration order within each module, indexed by [`ThemeId`].
+    pub fn themes(&self) -> &[Theme] {
+        &self.themes
+    }
+
+    /// Look up a theme by an id issued by this program.
+    pub fn theme(&self, id: ThemeId) -> &Theme {
+        &self.themes[id.index()]
     }
 
     /// Compound type table and record declarations of every module of the analyzed graph.
@@ -1674,6 +1916,7 @@ fn write_typed_expr(
         TypedExprKind::FieldRead(id) => write!(f, "{id}")?,
         TypedExprKind::ParamRead(id) => write!(f, "{id}")?,
         TypedExprKind::LoopRead(id) => write!(f, "{id}")?,
+        TypedExprKind::Theme(id) => write!(f, "{id}")?,
         TypedExprKind::Binary { op, lhs, rhs } => {
             f.write_str("(")?;
             write_typed_expr(f, types, lhs)?;
@@ -1791,6 +2034,29 @@ fn write_typed_expr(
             write_typed_expr(f, types, item)?;
             f.write_str(")")?;
         }
+        TypedExprKind::None => f.write_str("none")?,
+        TypedExprKind::Some(inner) => {
+            f.write_str("some(")?;
+            write_typed_expr(f, types, inner)?;
+            f.write_str(")")?;
+        }
+        TypedExprKind::OptionIsSome(option) => {
+            f.write_str("option_is_some(")?;
+            write_typed_expr(f, types, option)?;
+            f.write_str(")")?;
+        }
+        TypedExprKind::OptionIsNone(option) => {
+            f.write_str("option_is_none(")?;
+            write_typed_expr(f, types, option)?;
+            f.write_str(")")?;
+        }
+        TypedExprKind::OptionUnwrapOr { option, default } => {
+            f.write_str("option_unwrap_or(")?;
+            write_typed_expr(f, types, option)?;
+            f.write_str(", ")?;
+            write_typed_expr(f, types, default)?;
+            f.write_str(")")?;
+        }
     }
     write!(f, ":{}", types.label(expr.ty()))?;
     write_span(f, expr.span())
@@ -1829,8 +2095,40 @@ fn write_length_slot(
     write!(f, "{name}=")?;
     match value {
         NodeLength::Px(px) => write_f32(f, px),
+        NodeLength::Token(token) => write!(f, "theme.{token}"),
         NodeLength::Binding(id) => write!(f, "{id}"),
     }
+}
+
+fn write_color_value(f: &mut fmt::Formatter<'_>, value: StyleColor) -> fmt::Result {
+    match value {
+        StyleColor::Literal(color) => write_color(f, color),
+        StyleColor::Token(token) => write!(f, "theme.{token}"),
+    }
+}
+
+fn write_number_value(f: &mut fmt::Formatter<'_>, value: StyleNumber) -> fmt::Result {
+    match value {
+        StyleNumber::Literal(value) => write_f32(f, value),
+        StyleNumber::Token(token) => write!(f, "theme.{token}"),
+    }
+}
+
+fn write_number_slot(
+    f: &mut fmt::Formatter<'_>,
+    name: &str,
+    value: Option<StyleNumber>,
+    first: &mut bool,
+) -> fmt::Result {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if !*first {
+        f.write_str(", ")?;
+    }
+    *first = false;
+    write!(f, "{name}=")?;
+    write_number_value(f, value)
 }
 
 fn write_node_style(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt::Result {
@@ -1846,7 +2144,7 @@ fn write_node_style(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt::Resul
         }
         first = false;
         f.write_str("bg=")?;
-        write_color(f, bg)?;
+        write_color_value(f, bg)?;
     }
     if let Some(hover_bg) = style.hover_bg() {
         if !first {
@@ -1854,25 +2152,18 @@ fn write_node_style(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt::Resul
         }
         first = false;
         f.write_str("hover_bg=")?;
-        write_color(f, hover_bg)?;
+        write_color_value(f, hover_bg)?;
     }
-    if let Some(radius) = style.radius() {
-        if !first {
-            f.write_str(", ")?;
-        }
-        first = false;
-        f.write_str("radius=")?;
-        write_f32(f, radius)?;
-    }
+    write_number_slot(f, "radius", style.radius(), &mut first)?;
     if let Some(border) = style.border() {
         if !first {
             f.write_str(", ")?;
         }
         first = false;
         f.write_str("border=(")?;
-        write_f32(f, border.width)?;
+        write_number_value(f, border.width)?;
         f.write_str(", ")?;
-        write_color(f, border.color)?;
+        write_color_value(f, border.color)?;
         f.write_str(")")?;
     }
     write_length_slot(f, "size", style.size(), &mut first)?;
@@ -1887,9 +2178,16 @@ fn write_node_style(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt::Resul
         if !first {
             f.write_str(", ")?;
         }
+        first = false;
         f.write_str("color=")?;
-        write_color(f, color)?;
+        write_color_value(f, color)?;
     }
+    write_number_slot(f, "grow", style.grow(), &mut first)?;
+    write_number_slot(f, "shrink", style.shrink(), &mut first)?;
+    write_number_slot(f, "min_width", style.min_width(), &mut first)?;
+    write_number_slot(f, "max_width", style.max_width(), &mut first)?;
+    write_number_slot(f, "min_height", style.min_height(), &mut first)?;
+    write_number_slot(f, "max_height", style.max_height(), &mut first)?;
     f.write_str("}")
 }
 
@@ -2025,7 +2323,20 @@ fn write_node_tree(
             for branch in if_node.branches() {
                 f.write_str("\n")?;
                 write_indent(f, depth + 1)?;
-                f.write_str("branch cond=")?;
+                if let Some(binding_id) = branch.binding() {
+                    let binding = comp.loop_var(binding_id);
+                    write!(
+                        f,
+                        "branch some({} {}: {} ",
+                        binding.id(),
+                        binding.name(),
+                        types.label(binding.ty())
+                    )?;
+                    write_span(f, binding.span())?;
+                    f.write_str(") = ")?;
+                } else {
+                    f.write_str("branch cond=")?;
+                }
                 write_typed_expr(f, types, branch.condition())?;
                 f.write_str(" ")?;
                 write_span(f, branch.span())?;
@@ -2138,6 +2449,27 @@ impl Display for ExecutableProgram {
                 None => f.write_str(" = default")?,
             }
         }
+        for theme in &self.themes {
+            write!(f, "\ntheme {} ", theme.id())?;
+            if theme.is_public() {
+                f.write_str("pub ")?;
+            }
+            f.write_str(theme.name())?;
+            if let Some(file) = theme.file() {
+                write!(f, " file={}", format_path(file))?;
+            }
+            f.write_str(" ")?;
+            write_span(f, theme.span())?;
+            for entry in theme.entries() {
+                write!(f, "\n  token {} = ", entry.token().name())?;
+                match entry.value() {
+                    ThemeTokenValue::Color(color) => write_color(f, color)?,
+                    ThemeTokenValue::Number(value) => write_f32(f, value)?,
+                }
+                f.write_str(" ")?;
+                write_span(f, entry.span())?;
+            }
+        }
         for comp in &self.components {
             write!(f, "\ncomponent {} ", comp.id())?;
             if comp.is_public() {
@@ -2191,6 +2523,12 @@ impl Display for ExecutableProgram {
                 write_typed_expr(f, types, provide.expr())?;
                 f.write_str(" ")?;
                 write_span(f, provide.span())?;
+            }
+            if let Some(theme) = comp.theme() {
+                f.write_str("\n  theme = ")?;
+                write_typed_expr(f, types, theme.expr())?;
+                f.write_str(" ")?;
+                write_span(f, theme.span())?;
             }
             f.write_str("\n  derived_order [")?;
             for (idx, id) in comp.derived_order().iter().enumerate() {

@@ -2,7 +2,7 @@
 
 [English](threat-model.md) | **简体中文**
 
-本文档描述当前已实现的资源预算与防护机制（M3a），不构成安全保证。疑似安全问题请通过 [SECURITY.md](../SECURITY.md) 报告。
+本文档描述当前已实现的资源预算与防护机制（M3b），不构成安全保证。疑似安全问题请通过 [SECURITY.md](../SECURITY.md) 报告。
 
 ## 一、范围
 
@@ -30,24 +30,25 @@
 
 当前实现的 `.wf` 程序可以：
 
-- 声明样式、记录、上下文与组件，并跨文件导入公开（`pub`）样式、记录、上下文与组件；
+- 声明样式、主题、记录、上下文与组件，并跨文件导入公开（`pub`）样式、主题、记录、上下文与组件；
+- 使用静态样式属性、主题令牌引用（`theme.TOKEN`）以及六项弹性布局属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）设置元素样式，并通过 `theme = expr` 选择组件的响应式主题；
 - 执行 `int` 和 `float` 算术运算以及比较、逻辑和一元表达式；
-- 构造、读取和复制更新记录（`.with(...)`）与不可变列表（`len`、`append`、`remove_at`、`set_at`）；
-- 基于可显示的组件字段、回调参数和循环变量构造字符串模板；
-- 使用响应式 `prop`、带类型回调以及默认/具名/转发 `slot` 调用组件，渲染条件（`if`/`else`）与带键循环（`for`）视图，并通过 `context`（`provide`/`inject`）沿渲染子树向下共享响应式值；
+- 构造、读取和复制更新记录（`.with(...)`）、不可变列表（`len`、`append`、`remove_at`、`set_at`）以及 `option<T>` 可选值（`none`、`some(x)`、`is_some`、`is_none`、`unwrap_or`）；
+- 基于可显示的组件字段、回调参数、循环变量与可选值模式绑定构造字符串模板；
+- 使用响应式 `prop`、带类型回调以及默认/具名/转发 `slot` 调用组件，渲染条件（`if`/`else`，含 `if some(x) = expr` 模式分支）与带键循环（`for`）视图，并通过 `context`（`provide`/`inject`）沿渲染子树向下共享响应式值；
 - 在 `on_click` 动作块、回调块以及 `on_mount`/`on_unmount` 生命周期钩子中为组件 `state` 字段赋值并调用回调（生命周期钩子在实例挂载或卸载时于帧提交后运行，无需用户输入）。
 
 当前实现的 `.wf` 程序无法访问网络、操作系统进程、时钟、环境变量或 FFI。它唯一的文件系统访问途径是 `import` 声明，且只能指定带有小写 `.wf` 扩展名、规范路径位于项目根目录下的文件。
 
 ## 四、当前已实现的防护
 
-- **有界解析、类型检查与模块加载。** 解析器限制嵌套与表达式深度（`syntax.depth`）；类型检查器将列表与记录相互嵌套限制在 32 层（`type.depth`），并拒绝递归记录类型与默认值构造环（`type.recursive`）；模块加载器限制单个可接受文件字节数、单次分析读取总字节数、不同模块标识数、单条依赖路径文件数、处理的导入子句数以及单个导入路径字节数。超出上限会产出诊断或入口 I/O 错误，避免无界读取或递归。
+- **有界解析、类型检查与模块加载。** 解析器限制嵌套与表达式深度（`syntax.depth`）；类型检查器将列表、可选值与记录相互嵌套限制在 32 层（`type.depth`），并拒绝递归记录类型（包括经由 `option<T>` 的递归）与默认值构造环（`type.recursive`）；模块加载器限制单个可接受文件字节数、单次分析读取总字节数、不同模块标识数、单条依赖路径文件数、处理的导入子句数以及单个导入路径字节数。超出上限会产出诊断或入口 I/O 错误，避免无界读取或递归。
 - **根目录限制与可移植导入路径。** `FileResolver` 将模块加载锚定在入口文件规范化目标所在的目录，要求导入路径具备小写 `.wf` 扩展名，并检查每个规范化后的目标路径仍处于该根目录内。导入路径必须为相对且可移植的路径：禁止盘符、UNC 与绝对路径，禁止控制字符、Windows 保留标点、设备名，以及以点号或空格结尾的普通路径段；`.` 与空路径段会被忽略，`..` 不能越出根目录。这些检查在最终打开文件之前基于路径名执行，受第六节所述路径名竞态前提约束。
 - **UTF-8 与常规文件检查。** 入口文件和导入依赖都必须是常规 UTF-8 文件。无效 UTF-8 内容和部分读取同样计入单次分析的总字节预算。
 - **经校验的可执行程序边界。** `weft-compiler` 仅在整个可达模块图零诊断时才构造 `ExecutableProgram`。`weft ir`、`weft run`、`weft dev` 和 `weft snapshot` 会拒绝存在诊断的模块图。
 - **带显式错误的确定性算术。** 整数运算与一元取负在 `i64` 边界饱和，除法向零截断。整数或浮点数除以零以及非有限浮点结果均返回显式错误，不会静默回绕或传播 `NaN` 与无穷大。
-- **值、字符串、实例、动作与帧预算。** 样式尺寸、内边距、圆角、边框宽度与字号均有范围检查。`weft-engine` 将单个列表限制在 65,536 个元素，单个值在所有嵌套层级上的列表元素与记录字段总数限制在 65,536，单个世代的各实例与存储的记录和上下文默认值合计保留的列表元素与记录字段总数限制在 1,048,576，单个求值后的字符串字面量或模板限制在 1 MiB，保留字符串限制在单个组件实例 4 MiB 与单个世代所有实例及存储的默认值合计 16 MiB，存活组件实例限制在 10,000 个且嵌套深度限制在 256 层，回调调用深度限制在 64 层且单次外层动作或钩子中的调用次数限制在 65,536 次，单次构帧的循环迭代限制在 100,000 次，单帧渲染内置元素限制在 20,000 个且嵌套深度限制在 256 层，在 `weft run`、`weft dev` 与 `weft snapshot` 中单帧标签文本在测量前限制在 512 KiB，测量得到的标签尺寸在每条轴上限制在 `[0, 1,000,000]` 逻辑像素。
-- **暂存构帧与放弃。** 构帧以暂存方式协调组件实例与循环绑定。构帧失败时由 `prepare_frame` 放弃本次准备；帧已准备但未提交时（`Occluded`、`Skipped`、`NeedsRedraw` 或呈现错误），由原生宿主的 `FrameCoordinator` 放弃。`LiveComponent::abandon_preparation` 会销毁暂存实例并恢复被修改的存活循环绑定，从而释放仅由被放弃的准备持有的费用，且不运行任何钩子。依据暂存绑定完成计算的存活 memo 会保留其值与费用，直到重新计算或所属实例被销毁。不经 `FrameCoordinator` 处理的成功准备（例如 `weft snapshot` 退出前所做的那次）会一直保持打开，直到下一次构帧将其放弃或世代被丢弃。
+- **值、字符串、实例、动作与帧预算。** 样式尺寸、内边距、圆角、边框宽度、弹性系数与尺寸边界（`grow`、`shrink`、`min_*`、`max_*`）、字号以及主题令牌声明与引用均有范围检查。`weft-engine` 将单个列表限制在 65,536 个元素，单个值在所有嵌套层级上的列表元素、记录字段与 `some` 值总数限制在 65,536，单个世代的各实例与存储的记录和上下文默认值合计保留的列表元素、记录字段与 `some` 值总数限制在 1,048,576，单个求值后的字符串字面量或模板限制在 1 MiB，保留字符串限制在单个组件实例 4 MiB 与单个世代所有实例及存储的默认值合计 16 MiB，存活组件实例限制在 10,000 个且嵌套深度限制在 256 层，回调调用深度限制在 64 层且单次外层动作或钩子中的调用次数限制在 65,536 次，单次构帧的循环迭代限制在 100,000 次，单帧渲染内置元素限制在 20,000 个且嵌套深度限制在 256 层，在 `weft run`、`weft dev` 与 `weft snapshot` 中单帧标签文本在测量前限制在 512 KiB，测量得到的标签尺寸在每条轴上限制在 `[0, 1,000,000]` 逻辑像素，且单次构帧中每个标签出现执行两次预测量（自然尺寸与零宽）并在布局期最多缓存 16 个不同正换行宽度（宿主调用总次数封顶在 18 次）。每次宿主测量结果均经校验，首个非法测量或超限标签会在本次构帧中立即停止后续宿主调用。
+- **暂存构帧与放弃。** 构帧以暂存方式协调组件实例与循环/模式绑定。构帧失败时由 `prepare_frame` 放弃本次准备；帧已准备但未提交时（`Occluded`、`Skipped`、`NeedsRedraw` 或呈现错误），由原生宿主的 `FrameCoordinator` 放弃。`LiveComponent::abandon_preparation` 会销毁暂存实例并恢复被修改的存活循环/模式绑定，从而释放仅由被放弃的准备持有的费用，且不运行任何钩子。依据暂存绑定完成计算的存活 memo 会保留其值与费用，直到重新计算或所属实例被销毁。不经 `FrameCoordinator` 处理的成功准备（例如 `weft snapshot` 退出前所做的那次）会一直保持打开，直到下一次构帧将其放弃或世代被丢弃。
 - **预期失败以错误形式报告。** 预期的求值失败和受保护的启动失败通过诊断、标准错误输出或非零退出码报告。内部不变量仍可能触发 panic，详见第六节。
 - **失败的热重载保留当前生效版本。** 在 `weft dev` 中，若保存的文件出现语法、语义、I/O、记录或上下文默认值或状态迁移错误，或候选版本的首帧在准备或绘制时出错，宿主会报告失败并保持当前显示的程序世代及其已提交的命中区域继续响应交互。与其他帧一样，该帧的呈现错误会结束 `weft dev`。
 - **输出转义及其边界。** JSON 输出会将 `"`、`\` 与 U+0000–U+001F 转义为 `\"`、`\\`、`\n`、`\r`、`\t` 或 `\u00XX`（`weft-cli/src/json.rs`，`Quoted::fmt`）。文本诊断是换行符结尾的记录，消息与显示路径不做转义，可能包含源码中的原始控制字符；`Path::display()` 对非 Unicode 路径可能有损（`weft-cli/src/main.rs`，`display_diagnostic_path` 与 `format_text_diagnostic`），而导入诊断会对导入路径加引号并转义（`weft-compiler/src/modules.rs`，`analyze_reachable`）。`runtime error:` 行与 `weft dev` 的 `error:` 行仅转义 CR 和 LF（`weft-cli/src/main.rs`，`sanitize_single_line`）；引擎输出的 `frame evaluation error:`、`action error:` 与 `reload failed:` 行不做转义（`weft-engine/src/lib.rs`，`write_diag_safe`）。
@@ -63,14 +64,14 @@
 | 模块 | 单条依赖路径上的文件数（含入口） | 64 | `weft-compiler/src/modules.rs`（`MAX_DEPTH`、`analyze_reachable`、`compile_graph`） | `module.import`，或在共享路径上报 `module.limit` |
 | 模块 | 单次分析处理的导入子句数 | 4,096 | `weft-compiler/src/modules.rs`（`MAX_IMPORTS`、`analyze_reachable`） | `module.limit` |
 | 模块 | 单个导入路径字节数 | 1,024 | `weft-compiler/src/modules.rs`（`PATH_BYTES`、`import_path`） | `module.import` |
-| 样式值 | 尺寸、内边距、圆角、边框宽度 | 有限数，`0..=1,000,000` 逻辑像素 | `weft-compiler/src/style.rs`（`MAX_LAYOUT_DIM`、`PixelRange::check`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 编译器可折叠的常量：`style.value`；其他表达式（包括编译器不折叠的常量）：构帧错误 |
-| 样式值 | 字号 | 有限数，转为 `f32` 后 `> 0`，`<= 10,000` 逻辑像素 | `weft-compiler/src/style.rs`（`MAX_FONT_SIZE`、`PixelRange::check`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 编译器可折叠的常量：`style.value`；其他表达式（包括编译器不折叠的常量，如 `[1].len() - 1`）：构帧错误 |
-| 类型 | 列表与记录相互嵌套的层数 | 32 层 | `weft-compiler/src/types.rs`（`MAX_TYPE_DEPTH`、`TypeTable::depth`）、`weft-compiler/src/records.rs`（`resolve_annotation`、`lower_records`）、`weft-compiler/src/data.rs`（`infer_list`） | 在首个超限的类型标注、记录声明或推导表达式处报 `type.depth` |
+| 样式值 | 尺寸、内边距、圆角、边框宽度、弹性系数（`grow`、`shrink`）与尺寸边界（`min_*`、`max_*`） | 有限数，`0..=1,000,000`（尺寸/边界为逻辑像素；`grow`/`shrink` 为系数） | `weft-compiler/src/style.rs`（`MAX_LAYOUT_DIM`、`PixelRange::check`）、`weft-compiler/src/theme.rs`（`lower_themes`、`check_token_ranges`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 静态字面量、主题令牌、令牌引用或编译器可折叠的常量：`style.value`；其他表达式（包括编译器不折叠的常量）：引擎求值时构帧错误，而引擎只求值未被样式条目或修饰符覆盖的参数 |
+| 样式值 | 字号 | 有限数，转为 `f32` 后 `> 0`，`<= 10,000` 逻辑像素 | `weft-compiler/src/style.rs`（`MAX_FONT_SIZE`、`PixelRange::check`）、`weft-compiler/src/theme.rs`（`lower_themes`、`check_token_ranges`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 静态字面量、主题令牌、令牌引用或编译器可折叠的常量：`style.value`；其他表达式（包括编译器不折叠的常量，如 `[1].len() - 1`）：引擎求值时构帧错误，而引擎只求值未被样式条目或修饰符覆盖的参数 |
+| 类型 | 列表、可选值与记录相互嵌套的层数 | 32 层 | `weft-compiler/src/types.rs`（`MAX_TYPE_DEPTH`、`TypeTable::depth`）、`weft-compiler/src/records.rs`（`resolve_annotation`、`lower_records`）、`weft-compiler/src/data.rs`（`infer_list`、`check_some`） | 在首个超限的类型标注、记录声明或推导表达式处报 `type.depth` |
 | 值 | 单个列表的元素个数 | 65,536 | `weft-engine/src/value.rs`（`MAX_LIST_LEN`、`check_list_len`）、`weft-engine/src/live.rs`（`eval_expr`） | 求值错误，在构造列表前检查 |
-| 值 | 单个值在所有嵌套层级上的列表元素与记录字段总数 | 65,536 | `weft-engine/src/value.rs`（`MAX_VALUE_SIZE`、`check_value_size`）、`weft-engine/src/live.rs`（`eval_expr`、`default_value`） | 求值错误；列表字面量逐个元素检查，记录构造、记录默认值与 `.with` 在其字段求值后检查 |
-| 值 | 单个程序世代的各实例与存储的记录和上下文默认值合计保留的列表元素与记录字段总数 | 1,048,576 | `weft-engine/src/value.rs`（`DEFAULT_MAX_RETAINED_CELLS`、`GenerationBudget::check_cells`、`StringMemoryBudget::commit_retained_value`、`StringMemoryBudget::rebind`）；存储的默认值：`weft-engine/src/live.rs`（`RecordDefaults::evaluate`、`ContextDefaults::evaluate`） | 求值错误（构帧暂存期间触发则为构帧错误；迁移期间触发则为热重载失败；存储的默认值超出预算则程序启动或热重载失败） |
+| 值 | 单个值在所有嵌套层级上的列表元素、记录字段与 `some` 值总数 | 65,536 | `weft-engine/src/value.rs`（`MAX_VALUE_SIZE`、`check_value_size`）、`weft-engine/src/live.rs`（`eval_expr`、`default_value`） | 求值错误；列表字面量逐个元素检查，记录构造、记录默认值、`.with` 与 `some(...)` 在其字段或参数求值后检查 |
+| 值 | 单个程序世代的各实例与存储的记录和上下文默认值合计保留的列表元素、记录字段与 `some` 值总数 | 1,048,576 | `weft-engine/src/value.rs`（`DEFAULT_MAX_RETAINED_CELLS`、`GenerationBudget::check_cells`、`StringMemoryBudget::commit_retained_value`、`StringMemoryBudget::rebind`）；存储的默认值：`weft-engine/src/live.rs`（`RecordDefaults::evaluate`、`ContextDefaults::evaluate`） | 求值错误（构帧暂存期间触发则为构帧错误；迁移期间触发则为热重载失败；存储的默认值超出预算则程序启动或热重载失败） |
 | 字符串 | 单个求值后的字面量或构造模板 | 1 MiB UTF-8 字节 | `weft-engine/src/value.rs`（`DEFAULT_MAX_INTERPOLATED_STRING_BYTES`、`StringMemoryBudget::check_single_len`）、`weft-engine/src/live.rs`（`eval_expr`、`append_within_single_budget`、`interpolate_template`） | 求值错误 |
-| 字符串 | 单个组件实例保留的字符串总量，包括列表和记录中的字符串 | 4 MiB | `weft-engine/src/value.rs`（`DEFAULT_MAX_TOTAL_RETAINED_STRING_BYTES`、`StringMemoryBudget::check_retained_len`、`StringMemoryBudget::commit_retained_value`、`StringMemoryBudget::rebind`） | 求值错误（构帧暂存期间触发则为构帧错误；迁移期间触发则为热重载失败） |
+| 字符串 | 单个组件实例保留的字符串总量，包括列表、记录和 `some` 值中的字符串 | 4 MiB | `weft-engine/src/value.rs`（`DEFAULT_MAX_TOTAL_RETAINED_STRING_BYTES`、`StringMemoryBudget::check_retained_len`、`StringMemoryBudget::commit_retained_value`、`StringMemoryBudget::rebind`） | 求值错误（构帧暂存期间触发则为构帧错误；迁移期间触发则为热重载失败） |
 | 字符串 | 单个程序世代所有实例与存储的记录和上下文默认值合计保留的字符串总量 | 16 MiB | `weft-engine/src/value.rs`（`DEFAULT_MAX_GENERATION_RETAINED_STRING_BYTES`、`GenerationBudget::check_string_bytes`、`StringMemoryBudget::commit_retained_value`、`StringMemoryBudget::rebind`）；存储的默认值：`weft-engine/src/live.rs`（`RecordDefaults::evaluate`、`ContextDefaults::evaluate`） | 求值错误（构帧暂存期间触发则为构帧错误；迁移期间触发则为热重载失败；存储的默认值超出预算则程序启动或热重载失败） |
 | 实例 | 单个程序世代存活的组件实例数（含根实例、已分离实例与暂存实例） | 10,000 | `weft-engine/src/live.rs`（`MAX_INSTANCES_PER_GENERATION`、`LiveComponent::ensure_child_instance`） | 构帧错误，在创建实例前检查 |
 | 实例 | 组件实例嵌套深度（根实例深度为 1） | 256 | `weft-engine/src/live.rs`（`MAX_INSTANCE_DEPTH`、`LiveComponent::ensure_child_instance`） | 构帧错误，在创建实例前检查 |
@@ -80,7 +81,8 @@
 | 帧 | 单帧渲染的内置元素数 | 20,000 | `weft-engine/src/frame.rs`（`MAX_RENDERED_ELEMENTS`、`FrameBuilder::build`） | 构帧错误，在构建元素前检查 |
 | 帧 | 单帧渲染的内置元素嵌套深度（根元素深度为 1） | 256 | `weft-engine/src/frame.rs`（`MAX_RENDERED_ELEMENT_DEPTH`、`FrameBuilder::build`） | 构帧错误，在构建元素前检查 |
 | 帧 | 单帧标签文本总量 | `weft run`、`weft dev` 与 `weft snapshot` 中为 512 KiB；`prepare_frame` 使用调用方传入的上限。每个 `Text` 或 `Button` 出现一次就在求值后、测量前计费一次 | `weft-engine/src/frame.rs`（`DEFAULT_MAX_FRAME_TEXT_BYTES`、`charge_frame_text_bytes`、`FrameBuilder::build`） | 构帧错误 |
-| 帧 | 测量得到的标签尺寸 | 有限数，每轴 `0..=1,000,000` 逻辑像素 | `weft-engine/src/frame.rs`（`MAX_LAYOUT_DIM`、`validate_measured_size`） | 构帧错误 |
+| 帧 | 测量得到的标签尺寸 | 有限数，每轴 `0..=1,000,000` 逻辑像素 | `weft-engine/src/frame.rs`（`MAX_LAYOUT_DIM`、`validate_measured_size`、`FrameBuilder::build`、`LabelHeightCache::measure_height`、`LabelHeightCache::finish`） | 构帧错误（预测量阶段在布局前立即失败；布局期间停止后续宿主调用：此后在小于标签自然宽度的正宽度上的高度请求返回其缓存的自然高度，直到布局结束，再返回首个错误） |
+| 帧 | 单次构帧中每个标签出现测量的不同正换行宽度数 | 16（加自然宽与零宽 2 次预测量，单次构帧每个标签出现最多 18 次宿主调用） | `weft-engine/src/frame.rs`（`MAX_MEASURE_WIDTHS_PER_LABEL`、`LabelHeightCache::measure_height`、`LabelHeightCache::finish`） | 构帧错误；在本次构帧中停止后续宿主调用：此后在小于标签自然宽度的正宽度上的高度请求返回其缓存的自然高度，直到布局结束，再以首个错误令构帧失败 |
 | 算术 | `int` | 饱和 `i64`；除以零返回错误 | `weft-compiler/src/numeric.rs`（`Number::binary`、`Number::negate`） | 求值错误（字面量零除数：`number.division_by_zero`；尺寸参数折叠零：`style.value`） |
 | 算术 | `float` | 结果必须为有限数；除以零返回错误 | `weft-compiler/src/numeric.rs`（`Number::binary`、`Number::negate`） | 求值错误（字面量零除数：`number.division_by_zero`；尺寸参数折叠出零除数或非有限结果：`style.value`） |
 | 响应式运行时 | 活跃动态 memo 计算深度 | 256 | `weft-runtime/src/lib.rs`（`DEFAULT_MAX_MEMO_DEPTH`、`Runtime::recompute_memo`） | 毒化运行时并触发 panic |
@@ -92,9 +94,10 @@
 预算说明：
 
 - **目标场景。** 值、字符串、实例、动作和帧预算面向本地打开下载示例、在 CI 中对不可信拉取请求运行 `weft snapshot`，以及在 `weft dev` 会话中重载修改后的源码这三类场景。
-- **保留值计费规则。** 保留的字符串、列表和记录分配（包括 `for` 键、组件循环绑定以及命中表持有的循环绑定中的值）在某个实例首次保留、或世代将其存储为记录或上下文默认值时计费一次，后续共享不重复计费，并在不再被任何保留值引用时释放。字符串字节同时计入该实例预算和世代总量；列表元素与记录字段只计入世代总量。存储的默认值只计入世代总量。丢弃世代会释放它对这些默认值的引用，每笔费用在该分配的最后一个保留引用被丢弃时释放。父组件已保留并通过 `prop` 传下的字符串仍计在父组件上，而由 `prop` 表达式新计算出的字符串计在子组件上。独立分配的相同文本或结构会重复计费。费用释放后，已准备帧的标签文本仍可能持有该字符串缓冲区，这部分文本受帧文本预算约束。构帧期间，新暂存的保留值与上一已提交帧同时计费（共享分配只计费一次）；被放弃的构帧会释放仅由其暂存状态持有的费用，提交时则释放仅由被替换帧持有的费用。memo 不参与暂存：依据暂存绑定完成计算的存活 memo 会保留其值与费用，直到重新计算或所属实例被销毁。
-- **替换列表或记录不享有独占抵扣。** 替换被独占持有的普通 `string` 槽位时，会将其旧字节数抵扣到新字符串上（`StringMemoryBudget::commit_retained_value`）。但替换已保留值的列表或记录不享有独占抵扣：在旧值仍计费期间，新值新分配的单元必须容纳在世代剩余的单元预算内，因此接近预算时合法的更新也可能失败。已被保留的嵌套分配会共享，不会重复计费。
-- **当前不可达的响应式运行时上限。** `.wf` 程序当前无法触及 `weft-runtime` 的两项上限（256 层动态 memo 与 32 次 effect 循环重入）：`weft-engine` 仅创建静态依赖 memo（在 `weft-engine/src/live.rs` 的 `LiveComponent::create_instance` 中为传入 `prop`、`derived` 字段和 `provide` 值调用 `create_memo_with_deps`），不创建任何 effect。这两项上限为直接调用 `weft-runtime` 的 Rust 代码提供纵深防御。
+- **保留值计费规则。** 保留的字符串、列表、记录与 `some` 分配（包括 `for` 键、组件循环/模式绑定以及命中表持有的循环/模式绑定中的值）在某个实例首次保留、或世代将其存储为记录或上下文默认值时计费一次，后续共享不重复计费，并在不再被任何保留值引用时释放。字符串字节同时计入该实例预算和世代总量；列表元素、记录字段与 `some` 单元只计入世代总量。存储的默认值只计入世代总量。丢弃世代会释放它对这些默认值的引用，每笔费用在该分配的最后一个保留引用被丢弃时释放。父组件已保留并通过 `prop` 传下的字符串仍计在父组件上，而由 `prop` 表达式新计算出的字符串计在子组件上。独立分配的相同文本或结构会重复计费。费用释放后，已准备帧的标签文本仍可能持有该字符串缓冲区，这部分文本受帧文本预算约束。构帧期间，新暂存的保留值与上一已提交帧同时计费（共享分配只计费一次）；被放弃的构帧会释放仅由其暂存状态持有的费用，提交时则释放仅由被替换帧持有的费用。memo 不参与暂存：依据暂存绑定完成计算的存活 memo 会保留其值与费用，直到重新计算或所属实例被销毁。
+- **可选值与主题值计费。** `none`（`Value::None`）不产生分配，单个值大小为 0，不计入任何预算。`some(x)`（`Value::Some(Compound)`）将其内部值包裹在一个单单元 `Compound` 中（`weft-engine/src/value.rs`）：单个值大小增加 1（`1 + x.size()`，在 `weft-engine/src/live.rs` 的 `eval_expr` 求值 `x` 后由 `check_value_size` 检查）；在保留时（`StringMemoryBudget::commit_retained_value` 与 `rebind`），向世代保留单元预算计入 1 个单元，再加上 `x` 内部尚未保留的嵌套单元与字符串。主题值（`Value::Theme(ThemeIdentity)`）不是保留预算分配，单个值大小为 0，不计入任何预算。
+- **替换列表、记录或 `some` 不享有独占抵扣。** 替换被独占持有的普通 `string` 槽位时，会将其旧字节数抵扣到新字符串上（`StringMemoryBudget::commit_retained_value`）。但替换已保留值的列表、记录或 `some` 值不享有独占抵扣：在旧值仍计费期间，新值新分配的单元必须容纳在世代剩余的单元预算内，因此接近预算时合法的更新也可能失败。已被保留的嵌套分配会共享，不会重复计费。
+- **当前不可达的响应式运行时上限。** `.wf` 程序当前无法触及 `weft-runtime` 的两项上限（256 层动态 memo 与 32 次 effect 循环重入）：`weft-engine` 仅创建静态依赖 memo（在 `weft-engine/src/live.rs` 的 `LiveComponent::create_instance` 中为传入 `prop`、`derived` 字段、`provide` 值和 `theme` 成员调用 `create_memo_with_deps`），不创建任何 effect。这两项上限为直接调用 `weft-runtime` 的 Rust 代码提供纵深防御。
 - **字符串预算实测。** 若派生字符串模板链将 1,000 字节连续翻倍十一次，`weft snapshot` 会失败并报告 `interpolated string exceeded maximum byte budget (1048576 bytes)`。
 - **帧预算实测。** 将单个 1,000 字节的 `state` 字符串显示在 600 个 `Text` 元素中时，`weft snapshot` 会失败并报告 ``element `Text` exceeded per-frame text presentation budget (524288 bytes)``，而 500 个元素可以成功。该字符串仅存储一次，但每次元素出现都会在文本测量前计费（引擎测试 `frame_text_budget_counts_shared_text_and_button_uses_before_measure` 亦覆盖此规则，位于 `crates/weft-engine/src/tests.rs`）。
 
@@ -117,7 +120,7 @@
 
 系统字体、文本塑形（Parley 及其 ICU4X 数据）、GPU 驱动和窗口系统均为受信任组件。当某种文字缺少分词数据时，文本栈会向标准错误输出日志（例如中文标签会输出 `ICU4X data error: No segmentation model for complex script`）。
 
-帧文本预算通过按出现次数计费一次来限制单帧进入塑形的标签字节数。当自动高度标签的正内容宽度小于其固有宽度时，换行遍历会对该标签进行第二次测量（`weft-engine/src/frame.rs`，`update_wrapped_heights`）。塑形本身没有时间上限。
+帧文本预算通过按出现次数在测量前计费一次来限制单帧的标签字节数；同一批字节在下述每次宿主调用中都会进入塑形一次。宿主的文本测量器在布局前对每个标签出现执行两次预测量（自然尺寸与零宽，位于 `weft-engine/src/frame.rs` 的 `FrameBuilder::build`），随后在布局期间每当 Taffy 需要某个严格小于自然宽度的不同正宽度下的换行高度时再次运行（`LabelHeightCache::measure_height`，最多 `MAX_MEASURE_WIDTHS_PER_LABEL` = 16 个不同宽度，即单次构帧中每个标签出现最多 18 次宿主调用，绘制时每个标签最多再排版一次）。对于深度超过 `DEEP_LAYOUT_DEPTH_THRESHOLD`（32）的布局树，`weft-layout/src/lib.rs`（`compute_layout_with_available`）在 `weft-deep-layout` 工作线程上运行 Taffy，并通过 `std::sync::mpsc` 通道将每次高度回调中继回构帧线程执行；因此若宿主测量器阻塞，也会同时阻塞构帧准备并令工作线程等待响应。塑形本身没有时间上限。
 
 ### 内部不变量触发 Panic
 
@@ -128,7 +131,9 @@
 当前没有挂钟超时限制，也没有全局内存预算：
 
 - **渲染元素数量。** 单帧元素数量现已由渲染元素上限（`MAX_RENDERED_ELEMENTS`，20,000 个元素、最大深度 256 层）直接约束，不再仅受源码字节上限间接约束。布局与文本塑形开销仍随元素数量增长直至达到该上限。
-- **瞬态分配。** 表达式求值中产生的瞬态列表以及仅用于重复检测的 `for` 循环键不计入保留值预算，仅受列表长度（65,536）、单个值大小（65,536）、单次构帧循环迭代（100,000）与单个字符串（1 MiB）上限约束。
+- **瞬态分配。** 表达式求值中产生的瞬态列表、记录与 `some` 值以及仅用于重复检测的 `for` 循环键不计入保留值预算。列表长度（65,536）、单个值大小（65,536）、单次构帧循环迭代（100,000）与单个字符串（1 MiB）上限约束的是每个构造完成的值；临时存储的峰值可能更大，且有一类瞬态值的存活时间超过其所在表达式：
+  - 构造记录时，会先为每个声明的字段分配槽位，并在检查单个值大小之前保存已求值的字段。因此其临时存储随记录声明的字段数增长，而字段数只受单文件 1 MiB 上限约束，可能超过 65,536；
+  - 模式分支绑定的值会留在该分支内每个被调用组件的调用环境中，直到构帧结束，即使没有任何地方保留它。
 - **存储的默认值。** 记录字段默认值与上下文默认值在求值时计入世代的保留值预算（见第五节）。这些预算约束默认值保留的字符串字节、列表元素与记录字段。默认值槽位与上下文信号的数量只受源码上限约束，不含可计费内容的默认值（如空列表或数字）同样占用一个槽位。对默认值求值没有时间预算：与任何表达式一样，默认值每调用一次列表方法，都可能复制一个不超过单个值大小上限的值，而每次程序启动和热重载都会重新对所有默认值求值。
 - **钩子驱动的重绘循环。** 写入状态的 `on_mount` 或 `on_unmount` 钩子会在无用户输入的情况下请求绘制新帧（`FrameCoordinator::finish_present`），因此持续挂载/卸载组件并写入状态的钩子可以让窗口不断重绘。每一帧自身仍受单帧预算约束，但没有时间预算。`weft snapshot` 不运行任何钩子。
 

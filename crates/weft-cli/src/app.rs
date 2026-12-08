@@ -38,7 +38,6 @@ struct GpuRedrawHost<'a> {
     watcher: Option<&'a Watcher>,
     renderer: &'a mut Option<GpuWindowRenderer>,
     text_engine: &'a mut Option<TextEngine>,
-    background: Color,
 }
 
 impl RedrawHost for GpuRedrawHost<'_> {
@@ -74,10 +73,11 @@ impl RedrawHost for GpuRedrawHost<'_> {
     fn present_frame(
         &mut self,
         display_list: &DisplayList,
+        background: Color,
         scale_factor: f64,
     ) -> Result<FrameStatus, String> {
         match (self.renderer.as_mut(), self.text_engine.as_mut()) {
-            (Some(r), Some(te)) => r.render_frame(display_list, te, self.background, scale_factor),
+            (Some(r), Some(te)) => r.render_frame(display_list, te, background, scale_factor),
             (None, _) => Err("GPU renderer not initialized".to_string()),
             (_, None) => Err("text engine not initialized".to_string()),
         }
@@ -163,13 +163,11 @@ impl WeftApp {
         };
         let scale_factor = window.scale_factor();
         let phys = window.inner_size();
-        let bg = Color::from_rgb8(24, 24, 24);
 
         let mut host = GpuRedrawHost {
             watcher: self.watcher.as_ref(),
             renderer: &mut self.renderer,
             text_engine: &mut self.text_engine,
-            background: bg,
         };
         let prior_name = self
             .coordinator

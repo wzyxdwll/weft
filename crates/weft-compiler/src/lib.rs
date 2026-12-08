@@ -6,6 +6,7 @@ mod data;
 mod modules;
 mod numeric;
 mod records;
+mod theme;
 mod types;
 use numeric::is_literal_zero;
 pub use numeric::Number;
@@ -17,11 +18,14 @@ pub use modules::{
     MemoryResolver, SourceResolver,
 };
 pub use style::{
-    Border, PixelRange, ResolvedStyle, StyleLength, StyleProperty, StyleSource, StyleSources,
-    StyleTable, StyleWeight, MAX_FONT_SIZE, MAX_LAYOUT_DIM,
+    Border, PixelRange, ResolvedStyle, StyleColor, StyleLength, StyleNumber, StyleProperty,
+    StyleSource, StyleSources, StyleTable, StyleWeight, MAX_FONT_SIZE, MAX_LAYOUT_DIM,
+};
+pub use theme::{
+    ThemeToken, ThemeTokenKind, ThemeTokenSpec, ThemeTokenValue, ThemeValues, THEME_TOKENS,
 };
 pub use types::{
-    ActionTypeId, ListTypeId, RecordDef, RecordField, RecordId, TypeTable, ValueType,
+    ActionTypeId, ListTypeId, OptionTypeId, RecordDef, RecordField, RecordId, TypeTable, ValueType,
     MAX_TYPE_DEPTH,
 };
 
@@ -30,9 +34,10 @@ use program::{
     Assignment, BindingId, CallViewNode, Component, ComponentId, Context, ContextId,
     ElementViewNode, Field, FieldId, ForViewNode, IfBranch as IrIfBranch, IfViewNode, Invocation,
     LoopVar, LoopVarId, NodeId, NodeLength, NodeStyle, OutletViewNode, ParamId, PropArg,
-    PropArgValue, Provide, SlotContent, StyleBinding, TemplatePart, TypedExpr, TypedExprKind,
-    ViewNode, ViewNodeKind,
+    PropArgValue, Provide, SlotContent, StyleBinding, TemplatePart, Theme, ThemeId, ThemeMember,
+    TypedExpr, TypedExprKind, ViewNode, ViewNodeKind,
 };
+use theme::{check_token_ranges, lower_themes, ThemeRangeRecord, TokenRangeRef};
 use weft_syntax::{
     parse, ActionBlock, ActionStmt as AstActionStmt, BinOp, CallStmt, CompareOp, ComponentDecl,
     Diagnostic, Document, ElementNode, Expr, ExprKind, FieldDecl, FieldKind, ForNode, HookKind,
@@ -155,11 +160,21 @@ pub fn analyze_source(src: &str) -> AnalysisOutput {
     let parsed = parse(src);
     let mut types = TypeTable::default();
     let mut contexts = Vec::new();
-    let compiled = compile_document(&parsed.document, None, &mut types, &mut contexts);
+    let mut themes = Vec::new();
+    let compiled = compile_document(
+        &parsed.document,
+        None,
+        &mut types,
+        &mut contexts,
+        &mut themes,
+    );
     let mut diagnostics = parsed.diagnostics;
     diagnostics.extend(compiled.module.diagnostics.iter().cloned());
-    let program = finalize_program(None, compiled.lowered, &mut diagnostics)
-        .map(|p| p.with_types(types).with_contexts(contexts));
+    let program = finalize_program(None, compiled.lowered, &mut diagnostics).map(|p| {
+        p.with_types(types)
+            .with_contexts(contexts)
+            .with_themes(themes)
+    });
     AnalysisOutput {
         document: parsed.document,
         module: compiled.module,
@@ -206,7 +221,14 @@ pub struct ViewBinding {
 }
 
 pub fn compile(document: &Document) -> CompiledModule {
-    compile_document(document, None, &mut TypeTable::default(), &mut Vec::new()).module
+    compile_document(
+        document,
+        None,
+        &mut TypeTable::default(),
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .module
 }
 
 pub(crate) struct LoweringError {
@@ -260,6 +282,10 @@ pub(crate) struct ContextInfo {
 /// stay silent.
 pub(crate) type ContextScope = BTreeMap<Arc<str>, Option<ContextInfo>>;
 
+/// Theme names visible in one module: its imports and its own declarations. A name bound to
+/// `None` was imported across the back edge of a module import cycle, so references stay silent.
+pub(crate) type ThemeScope = BTreeMap<Arc<str>, Option<ThemeId>>;
+
 pub(crate) struct CompileResult {
     pub(crate) module: CompiledModule,
     pub(crate) lowered: Result<Vec<Component>, LoweringError>,
@@ -267,6 +293,8 @@ pub(crate) struct CompileResult {
     pub(crate) records: Vec<(Arc<str>, RecordId, bool)>,
     /// Contexts declared by this module and bound in its namespace, for its export table.
     pub(crate) contexts: Vec<(Arc<str>, ContextInfo)>,
+    /// Themes declared by this module and bound in its namespace, for its export table.
+    pub(crate) themes: Vec<(Arc<str>, ThemeId)>,
     /// Components declared by this module and bound in its namespace, for its export table.
     pub(crate) components: Vec<(Arc<str>, Arc<ComponentSignature>)>,
 }
@@ -275,10 +303,11 @@ pub(crate) struct CompileResult {
 /// `None` is poisoned by an earlier error, so uses of it stay silent.
 pub(crate) type RecordScope = BTreeMap<Arc<str>, Option<RecordId>>;
 
-/// Shared state of the checkers: the analysis-wide type table and the visible record names.
+/// Shared state of the checkers: the analysis-wide type table and the visible record/theme names.
 pub(crate) struct Cx<'a> {
     pub(crate) types: &'a mut TypeTable,
     pub(crate) records: &'a RecordScope,
+    pub(crate) themes: &'a ThemeScope,
     /// Record constructions seen since the last drain, which the default-recursion check turns
     /// into dependency edges.
     pub(crate) constructed: Vec<(RecordId, Span)>,
@@ -338,6 +367,7 @@ fn compile_document(
     file: Option<&Arc<Path>>,
     types: &mut TypeTable,
     lowered_contexts: &mut Vec<Context>,
+    lowered_themes: &mut Vec<Theme>,
 ) -> CompileResult {
     let diagnostics = document
         .imports
@@ -351,21 +381,31 @@ fn compile_document(
         })
         .collect();
     let mut next_context_id = 0usize;
+    let mut next_theme_id = 0usize;
     let mut next_component_id = 0usize;
-    compile_with_imports(
+    let mut range_records = Vec::new();
+    let mut token_refs = Vec::new();
+    let mut result = compile_with_imports(
         document,
         StyleTable::new(),
         RecordScope::new(),
         ComponentScope::new(),
         ContextScope::new(),
+        ThemeScope::new(),
         diagnostics,
         None,
         file,
         types,
         lowered_contexts,
         &mut next_context_id,
+        lowered_themes,
+        &mut next_theme_id,
+        &mut range_records,
+        &mut token_refs,
         &mut next_component_id,
-    )
+    );
+    check_token_ranges(&range_records, &token_refs, &mut result.module.diagnostics);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -385,8 +425,12 @@ fn lower_contexts(
         let id = ContextId::new(*next_context_id);
         *next_context_id += 1;
 
-        let resolved_ty =
-            records::resolve_annotation(cx, &decl.ty, records::TypePosition::Value, diagnostics);
+        let resolved_ty = records::resolve_annotation(
+            cx,
+            &decl.ty,
+            records::TypePosition::FieldOrContext,
+            diagnostics,
+        );
         let expected = Expected::resolved(resolved_ty);
         let mut default_ok = true;
         let lowered_default = match &decl.default {
@@ -489,33 +533,58 @@ fn compile_with_imports(
     record_imports: RecordScope,
     component_imports: ComponentScope,
     context_imports: ContextScope,
+    theme_imports: ThemeScope,
     mut diagnostics: Vec<Diagnostic>,
     trace: Option<&mut style::StyleTrace>,
     file: Option<&Arc<Path>>,
     types: &mut TypeTable,
     lowered_contexts: &mut Vec<Context>,
     next_context_id: &mut usize,
+    lowered_themes: &mut Vec<Theme>,
+    next_theme_id: &mut usize,
+    range_records: &mut Vec<ThemeRangeRecord>,
+    token_refs: &mut Vec<TokenRangeRef>,
     next_component_id: &mut usize,
 ) -> CompileResult {
     let imported_styles: Vec<Arc<str>> = imports.keys().cloned().collect();
-    let visible_styles = style::resolve_definitions(document, imports, &mut diagnostics, trace);
+    let visible_styles =
+        style::resolve_definitions(document, imports, file, token_refs, &mut diagnostics, trace);
     records::check_namespace(
         document,
         &imported_styles,
         &record_imports,
         &component_imports,
         &context_imports,
+        &theme_imports,
+        &mut diagnostics,
+    );
+    let mut lowering_error: Option<LoweringError> = None;
+    let mut theme_scope = theme_imports;
+    let local_themes = lower_themes(
+        document,
+        file,
+        &mut theme_scope,
+        lowered_themes,
+        range_records,
+        next_theme_id,
+        &mut lowering_error,
         &mut diagnostics,
     );
     let mut record_scope = record_imports;
-    let local_records =
-        records::lower_records(document, file, types, &mut record_scope, &mut diagnostics);
+    let local_records = records::lower_records(
+        document,
+        file,
+        types,
+        &mut record_scope,
+        &theme_scope,
+        &mut diagnostics,
+    );
     let mut cx = Cx {
         types,
         records: &record_scope,
+        themes: &theme_scope,
         constructed: Vec::new(),
     };
-    let mut lowering_error: Option<LoweringError> = None;
     let mut context_scope = context_imports;
     let local_contexts = lower_contexts(
         document,
@@ -577,6 +646,7 @@ fn compile_with_imports(
             &component_scope,
             &local_by_id,
             &mut call_edges[local_index],
+            token_refs,
             &mut cx,
             &mut diagnostics,
         );
@@ -626,6 +696,7 @@ fn compile_with_imports(
         lowered,
         records: local_records,
         contexts: local_contexts,
+        themes: local_themes,
         components: local_components,
     }
 }
@@ -681,7 +752,7 @@ fn comparable_for_equality(lt: ValueType, rt: ValueType) -> bool {
     (lt.is_numeric() && rt.is_numeric()) || lt == rt
 }
 
-struct ViewLowering {
+struct ViewLowering<'a> {
     actions: Vec<Action>,
     bindings: Vec<StyleBinding>,
     loop_vars: Vec<LoopVar>,
@@ -689,11 +760,17 @@ struct ViewLowering {
     call_ordinals: BTreeMap<ComponentId, usize>,
     seen_default_outlet: bool,
     seen_named_outlets: BTreeSet<String>,
+    file: Option<Arc<Path>>,
+    token_refs: &'a mut Vec<TokenRangeRef>,
     error: Option<LoweringError>,
 }
 
-impl ViewLowering {
-    fn new(error: Option<LoweringError>) -> Self {
+impl<'a> ViewLowering<'a> {
+    fn new(
+        error: Option<LoweringError>,
+        file: Option<Arc<Path>>,
+        token_refs: &'a mut Vec<TokenRangeRef>,
+    ) -> Self {
         Self {
             actions: Vec::new(),
             bindings: Vec::new(),
@@ -702,6 +779,8 @@ impl ViewLowering {
             call_ordinals: BTreeMap::new(),
             seen_default_outlet: false,
             seen_named_outlets: BTreeSet::new(),
+            file,
+            token_refs,
             error,
         }
     }
@@ -760,6 +839,7 @@ struct PreparedComponent<'a> {
     scope: Scope,
     field_drafts: Vec<FieldDraft>,
     provides: Vec<Provide>,
+    theme: Option<ThemeMember>,
     init_order: Vec<FieldId>,
     derived_deps: BTreeMap<String, Vec<String>>,
     topo_order: Vec<String>,
@@ -869,7 +949,7 @@ fn prepare_component<'a>(
         let position = if field.kind == FieldKind::Prop {
             records::TypePosition::PropType
         } else {
-            records::TypePosition::Value
+            records::TypePosition::FieldOrContext
         };
         let (annotated_ty, expected) = match &field.ty {
             Some(ty) => {
@@ -1195,6 +1275,75 @@ fn prepare_component<'a>(
         }
     }
 
+    // Pass 3.6: validate and lower `theme = expr` members after all derived field types are resolved.
+    let mut lowered_theme: Option<ThemeMember> = None;
+    let mut seen_theme = false;
+    for member in &comp.themes {
+        let is_duplicate = seen_theme;
+        seen_theme = true;
+        if is_duplicate {
+            diagnostics.push(Diagnostic::coded(
+                "name.duplicate",
+                format!(
+                    "component `{}` already declares a `theme` member",
+                    comp.name
+                ),
+                member.span,
+            ));
+            record_lowering_error(
+                &mut lowering_error,
+                format!("duplicate `theme` member in component `{}`", comp.name),
+                member.span,
+            );
+        }
+        let checked = check_expr(
+            cx,
+            &member.value,
+            Expected::Type(ValueType::Theme),
+            &scope,
+            diagnostics,
+        );
+        match coerce_checked(ValueType::Theme, checked) {
+            Ok(Some(expr)) => {
+                if !is_duplicate {
+                    let mut deps = Vec::new();
+                    collect_typed_expr_fields(&expr, &mut deps);
+                    deps.sort_unstable();
+                    deps.dedup();
+                    lowered_theme = Some(ThemeMember::new(expr, deps, member.span));
+                }
+            }
+            Ok(None) => {
+                record_lowering_error(
+                    &mut lowering_error,
+                    format!(
+                        "failed to lower `theme` member in component `{}`",
+                        comp.name
+                    ),
+                    member.span,
+                );
+            }
+            Err(found) => {
+                diagnostics.push(Diagnostic::coded(
+                    "type.mismatch",
+                    format!(
+                        "type mismatch on `theme` member: expects `theme`, expression has type `{}`",
+                        cx.types.label(found)
+                    ),
+                    member.span,
+                ));
+                record_lowering_error(
+                    &mut lowering_error,
+                    format!(
+                        "type mismatch on `theme` member in component `{}`",
+                        comp.name
+                    ),
+                    member.span,
+                );
+            }
+        }
+    }
+
     let props = field_drafts
         .iter()
         .filter(|draft| draft.kind == FieldKind::Prop)
@@ -1220,6 +1369,7 @@ fn prepare_component<'a>(
         scope,
         field_drafts,
         provides,
+        theme: lowered_theme,
         init_order,
         derived_deps,
         topo_order,
@@ -1236,6 +1386,7 @@ fn finish_component(
     components: &ComponentScope,
     local_by_id: &BTreeMap<ComponentId, usize>,
     call_edges: &mut Vec<(usize, Span)>,
+    token_refs: &mut Vec<TokenRangeRef>,
     cx: &mut Cx<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> (CompiledComponent, Result<Component, LoweringError>) {
@@ -1245,6 +1396,7 @@ fn finish_component(
         scope,
         field_drafts,
         provides,
+        theme,
         init_order,
         derived_deps,
         topo_order,
@@ -1256,7 +1408,7 @@ fn finish_component(
     // and collect reactive bindings alongside lowered view IR nodes.
     let mut view_bindings = Vec::new();
     let mut node_styles = Vec::new();
-    let mut view_lowering = ViewLowering::new(lowering_error);
+    let mut view_lowering = ViewLowering::new(lowering_error, file.cloned(), token_refs);
     let mut view_roots = Vec::with_capacity(comp.view.len());
     for (idx, node) in comp.view.iter().enumerate() {
         if let Some(root_id) = validate_and_collect_node(
@@ -1476,6 +1628,7 @@ fn finish_component(
             comp.span,
             lowered_fields,
             provides,
+            theme,
             init_order,
             derived_order_ids,
             view_lowering.actions,
@@ -1681,17 +1834,29 @@ pub(crate) fn check_expr(
                     _ => None,
                 },
             },
-            None => {
-                diagnostics.push(Diagnostic::coded(
-                    "name.undefined",
-                    format!("undefined identifier `{name}`"),
-                    expr.span,
-                ));
-                CheckedExpr {
-                    ty: None,
-                    expr: None,
+            None => match cx.themes.get(name.as_str()) {
+                Some(&Some(theme_id)) => CheckedExpr {
+                    ty: Some(ValueType::Theme),
+                    expr: Some(TypedExpr::new(
+                        ValueType::Theme,
+                        expr.span,
+                        TypedExprKind::Theme(theme_id),
+                    )),
+                },
+                // Imported across the back edge of a module cycle: stay silent.
+                Some(&None) => CheckedExpr::unknown(),
+                None => {
+                    diagnostics.push(Diagnostic::coded(
+                        "name.undefined",
+                        format!("undefined identifier `{name}`"),
+                        expr.span,
+                    ));
+                    CheckedExpr {
+                        ty: None,
+                        expr: None,
+                    }
                 }
-            }
+            },
         },
         ExprKind::Binary { op, lhs, rhs } => {
             let l = check_expr(cx, lhs, Expected::Infer, scope, diagnostics);
@@ -1788,11 +1953,17 @@ pub(crate) fn check_expr(
         }
         ExprKind::Compare { op, lhs, rhs } => {
             let equality = matches!(op, CompareOp::Eq | CompareOp::Ne);
-            // A list literal compared with anything but another list literal takes the other
-            // operand's type as its expected type, on either side. Two literals are each
-            // typed on their own.
-            let lhs_literal = matches!(lhs.kind, ExprKind::List(_));
-            let rhs_literal = matches!(rhs.kind, ExprKind::List(_));
+            // A list literal, `none`, or `some(...)` compared with anything outside that set takes
+            // the other operand's type as its expected type, on either side. Two such operands are
+            // each typed on their own.
+            let lhs_literal = matches!(
+                lhs.kind,
+                ExprKind::List(_) | ExprKind::None | ExprKind::Some(_)
+            );
+            let rhs_literal = matches!(
+                rhs.kind,
+                ExprKind::List(_) | ExprKind::None | ExprKind::Some(_)
+            );
             let (l, r) = if equality && rhs_literal && !lhs_literal {
                 let l = check_expr(cx, lhs, Expected::Infer, scope, diagnostics);
                 let r = check_expr(cx, rhs, Expected::resolved(l.ty), scope, diagnostics);
@@ -1892,6 +2063,8 @@ pub(crate) fn check_expr(
                 expr: None,
             }
         }
+        ExprKind::None => data::check_none(cx, expr, expected, diagnostics),
+        ExprKind::Some(args) => data::check_some(cx, expr, args, expected, scope, diagnostics),
         ExprKind::List(items) => data::check_list(cx, expr, items, expected, scope, diagnostics),
         ExprKind::Call(call) => data::check_call(cx, expr, call, scope, diagnostics),
         ExprKind::Field {
@@ -2040,7 +2213,7 @@ fn validate_and_collect_node(
     out: &mut Vec<ViewBinding>,
     styles: &StyleTable,
     node_styles: &mut Vec<ResolvedStyle>,
-    lowering: &mut ViewLowering,
+    lowering: &mut ViewLowering<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<NodeId> {
     match node {
@@ -2245,7 +2418,7 @@ fn validate_and_collect_if(
     out: &mut Vec<ViewBinding>,
     styles: &StyleTable,
     node_styles: &mut Vec<ResolvedStyle>,
-    lowering: &mut ViewLowering,
+    lowering: &mut ViewLowering<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<NodeId> {
     let node_id = NodeId::new(lowering.nodes.len());
@@ -2262,33 +2435,105 @@ fn validate_and_collect_if(
     for (b_idx, branch) in if_node.branches.iter().enumerate() {
         branch.condition.collect_identifiers(&mut refs);
         let checked = check_expr(cx, &branch.condition, Expected::Infer, scope, diagnostics);
-        let cond_expr = match checked.ty {
-            Some(ValueType::Bool) => {
-                if checked.expr.is_none() {
-                    lowering.fail("failed to lower `if` condition", branch.condition.span);
+        let owned_scope;
+        let (binding_id, cond_expr, branch_scope): (Option<LoopVarId>, Option<TypedExpr>, &Scope) =
+            if let Some((name, name_span)) = &branch.pattern {
+                let inner_ty = match checked.ty {
+                    Some(ValueType::Option(opt_id)) => {
+                        if checked.expr.is_none() {
+                            lowering.fail(
+                                "failed to lower `if some(...)` scrutinee",
+                                branch.condition.span,
+                            );
+                            all_ok = false;
+                        }
+                        Some(cx.types.option_inner(opt_id))
+                    }
+                    Some(found) => {
+                        diagnostics.push(Diagnostic::coded(
+                            "type.mismatch",
+                            format!(
+                                "`if some(...)` expects an `option`, found `{}`",
+                                cx.types.label(found)
+                            ),
+                            branch.condition.span,
+                        ));
+                        lowering.fail("non-option `if some(...)` scrutinee", branch.condition.span);
+                        all_ok = false;
+                        None
+                    }
+                    None => {
+                        lowering.fail("unresolved `if some(...)` scrutinee", branch.condition.span);
+                        all_ok = false;
+                        None
+                    }
+                };
+                let mut local = scope.clone();
+                let binding_id = if local.contains_key(name) {
+                    diagnostics.push(Diagnostic::coded(
+                        "name.duplicate",
+                        format!("pattern variable `{name}` repeats an existing name"),
+                        *name_span,
+                    ));
+                    lowering.fail(format!("duplicate pattern variable `{name}`"), *name_span);
                     all_ok = false;
-                }
-                checked.expr
-            }
-            Some(found) => {
-                diagnostics.push(Diagnostic::coded(
-                    "type.mismatch",
-                    format!(
-                        "`if` condition expects `bool`, found `{}`",
-                        cx.types.label(found)
-                    ),
-                    branch.condition.span,
-                ));
-                lowering.fail("non-bool `if` condition", branch.condition.span);
-                all_ok = false;
-                None
-            }
-            None => {
-                lowering.fail("unresolved `if` condition", branch.condition.span);
-                all_ok = false;
-                None
-            }
-        };
+                    None
+                } else if let Some(ty) = inner_ty {
+                    let id = LoopVarId::new(lowering.loop_vars.len());
+                    lowering
+                        .loop_vars
+                        .push(LoopVar::new(id, name.clone(), ty, *name_span));
+                    local.insert(
+                        name.clone(),
+                        PendingField {
+                            kind: ScopeEntryKind::LoopVar { id },
+                            ty: Some(ty),
+                        },
+                    );
+                    Some(id)
+                } else {
+                    let id = LoopVarId::new(lowering.loop_vars.len());
+                    local.insert(
+                        name.clone(),
+                        PendingField {
+                            kind: ScopeEntryKind::LoopVar { id },
+                            ty: None,
+                        },
+                    );
+                    None
+                };
+                owned_scope = local;
+                (binding_id, checked.expr, &owned_scope)
+            } else {
+                let cond_expr = match checked.ty {
+                    Some(ValueType::Bool) => {
+                        if checked.expr.is_none() {
+                            lowering.fail("failed to lower `if` condition", branch.condition.span);
+                            all_ok = false;
+                        }
+                        checked.expr
+                    }
+                    Some(found) => {
+                        diagnostics.push(Diagnostic::coded(
+                            "type.mismatch",
+                            format!(
+                                "`if` condition expects `bool`, found `{}`",
+                                cx.types.label(found)
+                            ),
+                            branch.condition.span,
+                        ));
+                        lowering.fail("non-bool `if` condition", branch.condition.span);
+                        all_ok = false;
+                        None
+                    }
+                    None => {
+                        lowering.fail("unresolved `if` condition", branch.condition.span);
+                        all_ok = false;
+                        None
+                    }
+                };
+                (None, cond_expr, scope)
+            };
 
         let mut child_ids = Vec::with_capacity(branch.children.len());
         for (c_idx, child) in branch.children.iter().enumerate() {
@@ -2296,7 +2541,7 @@ fn validate_and_collect_if(
                 cx,
                 child,
                 &format!("{path}.branch({b_idx})[{c_idx}]"),
-                scope,
+                branch_scope,
                 in_for,
                 components,
                 local_by_id,
@@ -2315,7 +2560,9 @@ fn validate_and_collect_if(
             all_ok = false;
         }
         if let Some(cond) = cond_expr {
-            lowered_branches.push(IrIfBranch::new(cond, child_ids, branch.span));
+            if branch.pattern.is_none() || binding_id.is_some() {
+                lowered_branches.push(IrIfBranch::new(binding_id, cond, child_ids, branch.span));
+            }
         }
     }
 
@@ -2386,7 +2633,7 @@ fn validate_and_collect_for(
     out: &mut Vec<ViewBinding>,
     styles: &StyleTable,
     node_styles: &mut Vec<ResolvedStyle>,
-    lowering: &mut ViewLowering,
+    lowering: &mut ViewLowering<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<NodeId> {
     let mut refs = Vec::new();
@@ -2606,7 +2853,7 @@ fn validate_and_collect_call(
     out: &mut Vec<ViewBinding>,
     styles: &StyleTable,
     node_styles: &mut Vec<ResolvedStyle>,
-    lowering: &mut ViewLowering,
+    lowering: &mut ViewLowering<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<NodeId> {
     if let Some(&target_local) = local_by_id.get(&callee.id) {
@@ -2770,17 +3017,45 @@ fn validate_and_collect_call(
                                 arg.span,
                             );
                         }
-                        None => {
-                            diagnostics.push(Diagnostic::coded(
-                                "name.undefined",
-                                format!("undefined identifier `{name}`"),
-                                arg.value.span,
-                            ));
-                            lowering.fail(
-                                format!("undefined identifier `{name}` on prop `{}`", arg.name),
-                                arg.span,
-                            );
-                        }
+                        None => match cx.themes.get(name.as_str()) {
+                            Some(&Some(_)) => {
+                                if !is_duplicate {
+                                    diagnostics.push(Diagnostic::coded(
+                                        "type.mismatch",
+                                        format!(
+                                            "prop `{}` expects `{}`, found `theme`",
+                                            arg.name,
+                                            cx.types.label(ValueType::Action(expected_action_ty)),
+                                        ),
+                                        arg.span,
+                                    ));
+                                }
+                                lowering.fail(
+                                    format!("theme value on callback prop `{}`", arg.name),
+                                    arg.span,
+                                );
+                            }
+                            Some(&None) => {
+                                lowering.fail(
+                                    format!(
+                                        "unresolved theme `{name}` across import cycle on prop `{}`",
+                                        arg.name
+                                    ),
+                                    arg.span,
+                                );
+                            }
+                            None => {
+                                diagnostics.push(Diagnostic::coded(
+                                    "name.undefined",
+                                    format!("undefined identifier `{name}`"),
+                                    arg.value.span,
+                                ));
+                                lowering.fail(
+                                    format!("undefined identifier `{name}` on prop `{}`", arg.name),
+                                    arg.span,
+                                );
+                            }
+                        },
                     },
                     ExprKind::Error => {
                         lowering.fail(
@@ -2805,6 +3080,43 @@ fn validate_and_collect_call(
                         }
                         lowering.fail(
                             format!("list passed to callback prop `{}`", arg.name),
+                            arg.span,
+                        );
+                    }
+                    ExprKind::None => {
+                        if !is_duplicate {
+                            diagnostics.push(Diagnostic::coded(
+                                "type.mismatch",
+                                format!(
+                                    "prop `{}` expects `{}`, found `none`",
+                                    arg.name,
+                                    cx.types.label(ValueType::Action(expected_action_ty))
+                                ),
+                                arg.span,
+                            ));
+                        }
+                        lowering.fail(
+                            format!("`none` passed to callback prop `{}`", arg.name),
+                            arg.span,
+                        );
+                    }
+                    ExprKind::Some(args) => {
+                        for item in args {
+                            check_expr(cx, &item.value, Expected::Poisoned, scope, diagnostics);
+                        }
+                        if !is_duplicate {
+                            diagnostics.push(Diagnostic::coded(
+                                "type.mismatch",
+                                format!(
+                                    "prop `{}` expects `{}`, found an option",
+                                    arg.name,
+                                    cx.types.label(ValueType::Action(expected_action_ty))
+                                ),
+                                arg.span,
+                            ));
+                        }
+                        lowering.fail(
+                            format!("option passed to callback prop `{}`", arg.name),
                             arg.span,
                         );
                     }
@@ -3087,7 +3399,7 @@ fn validate_and_collect_element(
     out: &mut Vec<ViewBinding>,
     styles: &StyleTable,
     node_styles: &mut Vec<ResolvedStyle>,
-    lowering: &mut ViewLowering,
+    lowering: &mut ViewLowering<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<NodeId> {
     if let Some(spec) = &spec {
@@ -3166,7 +3478,14 @@ fn validate_and_collect_element(
     }
 
     let mut seen_named = BTreeSet::new();
-    let style = style::element_style(node, spec.map(|s| s.kind), styles, diagnostics);
+    let style = style::element_style(
+        node,
+        spec.map(|s| s.kind),
+        styles,
+        lowering.file.as_ref(),
+        lowering.token_refs,
+        diagnostics,
+    );
     node_styles.push(style);
     let mut align: Option<Align> = None;
     let mut gap: Option<TypedExpr> = None;
@@ -3363,11 +3682,12 @@ fn validate_and_collect_element(
     }
 
     let map_length = |slot: Option<StyleLength>,
-                      lowering: &mut ViewLowering|
+                      lowering: &mut ViewLowering<'_>|
      -> Option<NodeLength> {
         match slot {
             None => None,
             Some(StyleLength::Px(px)) => Some(NodeLength::Px(px)),
+            Some(StyleLength::Token(token)) => Some(NodeLength::Token(token)),
             Some(StyleLength::Argument(orig_index)) => match surviving_bindings.get(&orig_index) {
                 Some(&binding_id) => Some(NodeLength::Binding(binding_id)),
                 None => {
@@ -3395,6 +3715,12 @@ fn validate_and_collect_element(
         map_length(style.size, lowering),
         style.weight,
         style.color,
+        style.grow,
+        style.shrink,
+        style.min_width,
+        style.max_width,
+        style.min_height,
+        style.max_height,
     );
 
     let node_id = spec.map(|spec| {
@@ -3924,6 +4250,70 @@ fn check_call_stmt(
     }
 
     lowered.map(|args| Invocation::new(field_id, call.callee_span, args, call.span))
+}
+
+fn collect_typed_expr_fields(expr: &TypedExpr, out: &mut Vec<FieldId>) {
+    let mut stack = vec![expr];
+    while let Some(current) = stack.pop() {
+        match current.kind() {
+            TypedExprKind::Int(_)
+            | TypedExprKind::Float(_)
+            | TypedExprKind::Bool(_)
+            | TypedExprKind::String(_)
+            | TypedExprKind::ParamRead(_)
+            | TypedExprKind::LoopRead(_)
+            | TypedExprKind::Theme(_)
+            | TypedExprKind::None => {}
+            TypedExprKind::FieldRead(id) => out.push(*id),
+            TypedExprKind::Binary { lhs, rhs, .. }
+            | TypedExprKind::Compare { lhs, rhs, .. }
+            | TypedExprKind::Logical { lhs, rhs, .. } => {
+                stack.push(rhs);
+                stack.push(lhs);
+            }
+            TypedExprKind::Unary { operand, .. }
+            | TypedExprKind::IntToFloat(operand)
+            | TypedExprKind::FieldGet {
+                target: operand, ..
+            }
+            | TypedExprKind::ListLen(operand)
+            | TypedExprKind::Some(operand)
+            | TypedExprKind::OptionIsSome(operand)
+            | TypedExprKind::OptionIsNone(operand) => stack.push(operand),
+            TypedExprKind::Template(parts) => {
+                for part in parts {
+                    if let TemplatePart::Field { field, .. } = part {
+                        out.push(*field);
+                    }
+                }
+            }
+            TypedExprKind::List(items) => stack.extend(items.iter().rev()),
+            TypedExprKind::Record { fields, .. } => {
+                stack.extend(fields.iter().rev().map(|(_, value)| value));
+            }
+            TypedExprKind::RecordWith { base, fields } => {
+                stack.extend(fields.iter().rev().map(|(_, value)| value));
+                stack.push(base);
+            }
+            TypedExprKind::ListAppend { list, item } => {
+                stack.push(item);
+                stack.push(list);
+            }
+            TypedExprKind::ListRemoveAt { list, index } => {
+                stack.push(index);
+                stack.push(list);
+            }
+            TypedExprKind::ListSetAt { list, index, item } => {
+                stack.push(item);
+                stack.push(index);
+                stack.push(list);
+            }
+            TypedExprKind::OptionUnwrapOr { option, default } => {
+                stack.push(default);
+                stack.push(option);
+            }
+        }
+    }
 }
 
 fn filter_scope_deps(refs: &[String], scope: &Scope) -> Vec<String> {

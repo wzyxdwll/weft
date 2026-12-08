@@ -19,6 +19,10 @@ pub const MAX_TYPE_DEPTH: usize = 32;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ListTypeId(u32);
 
+/// Interned `option<T>` type, valid only within the [`TypeTable`] that issued it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OptionTypeId(u32);
+
 /// Nominal record type, naming one declaration (identified by its defining file and name)
 /// within the [`TypeTable`] that issued it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -29,6 +33,12 @@ pub struct RecordId(u32);
 pub struct ActionTypeId(u32);
 
 impl ListTypeId {
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl OptionTypeId {
     pub const fn index(self) -> usize {
         self.0 as usize
     }
@@ -53,7 +63,9 @@ pub enum ValueType {
     Float,
     String,
     Bool,
+    Theme,
     List(ListTypeId),
+    Option(OptionTypeId),
     Record(RecordId),
     Action(ActionTypeId),
 }
@@ -76,7 +88,9 @@ impl ValueType {
             Self::Float => "float",
             Self::String => "string",
             Self::Bool => "bool",
+            Self::Theme => "theme",
             Self::List(_) => "list",
+            Self::Option(_) => "option",
             Self::Record(_) => "record",
             Self::Action(_) => "action",
         }
@@ -173,6 +187,8 @@ impl RecordDef {
 pub struct TypeTable {
     lists: Vec<ValueType>,
     list_ids: HashMap<ValueType, ListTypeId>,
+    options: Vec<ValueType>,
+    option_ids: HashMap<ValueType, OptionTypeId>,
     actions: Vec<Box<[ValueType]>>,
     action_ids: HashMap<Box<[ValueType]>, ActionTypeId>,
     records: Vec<RecordDef>,
@@ -189,6 +205,18 @@ impl TypeTable {
         self.lists.push(elem);
         self.list_ids.insert(elem, id);
         ValueType::List(id)
+    }
+
+    /// Intern `option<inner>`. The caller checks the nesting limit with [`TypeTable::depth`].
+    pub(crate) fn option_of(&mut self, inner: ValueType) -> ValueType {
+        if let Some(&id) = self.option_ids.get(&inner) {
+            return ValueType::Option(id);
+        }
+        let id =
+            OptionTypeId(u32::try_from(self.options.len()).expect("option type count fits u32"));
+        self.options.push(inner);
+        self.option_ids.insert(inner, id);
+        ValueType::Option(id)
     }
 
     /// Intern `action(params...)`.
@@ -235,6 +263,11 @@ impl TypeTable {
         self.lists[id.index()]
     }
 
+    /// Inner type of an interned option type.
+    pub fn option_inner(&self, id: OptionTypeId) -> ValueType {
+        self.options[id.index()]
+    }
+
     /// Parameter types of an interned action type.
     pub fn action_params(&self, id: ActionTypeId) -> &[ValueType] {
         &self.actions[id.index()]
@@ -257,15 +290,25 @@ impl TypeTable {
     }
 
     /// Write `ty`, naming a record by its bare name or, for a descriptor, by defining file and
-    /// name. List nesting is unwound in a loop, and an action parameter is never an action, so
-    /// the recursion is one level deep.
+    /// name. List and option nesting is unwound in a loop, and an action parameter is never an
+    /// action, so the recursion is one level deep.
     fn write_type(&self, ty: ValueType, descriptor: bool, out: &mut String) {
         let mut ty = ty;
-        let mut lists = 0usize;
-        while let ValueType::List(id) = ty {
-            out.push_str("list<");
-            lists += 1;
-            ty = self.list_element(id);
+        let mut wrappers = 0usize;
+        loop {
+            match ty {
+                ValueType::List(id) => {
+                    out.push_str("list<");
+                    wrappers += 1;
+                    ty = self.list_element(id);
+                }
+                ValueType::Option(id) => {
+                    out.push_str("option<");
+                    wrappers += 1;
+                    ty = self.option_inner(id);
+                }
+                _ => break,
+            }
         }
         match ty {
             ValueType::Record(id) if descriptor => self.write_record_name(id, out),
@@ -284,24 +327,40 @@ impl TypeTable {
                     out.push(')');
                 }
             }
-            scalar => out.push_str(scalar.label()),
+            ValueType::Int
+            | ValueType::Float
+            | ValueType::String
+            | ValueType::Bool
+            | ValueType::Theme => {
+                out.push_str(ty.label());
+            }
+            ValueType::List(_) | ValueType::Option(_) => {
+                unreachable!("list and option wrappers are unwound above");
+            }
         }
-        for _ in 0..lists {
+        for _ in 0..wrappers {
             out.push('>');
         }
     }
 
-    /// Whether the type has a default value: scalars, lists and callbacks always do, and a
+    /// Whether the type has a default value: scalars, lists, options and callbacks always do, and a
     /// record does when every field declares a default.
     pub fn has_default(&self, ty: ValueType) -> bool {
         match ty {
             ValueType::Record(id) => self.record(id).has_default(),
-            _ => true,
+            ValueType::Theme => false,
+            ValueType::Int
+            | ValueType::Float
+            | ValueType::String
+            | ValueType::Bool
+            | ValueType::List(_)
+            | ValueType::Option(_)
+            | ValueType::Action(_) => true,
         }
     }
 
-    /// Nesting of lists and records inside one another. A scalar or action has depth 0,
-    /// `list<int>` and a record of scalars have depth 1.
+    /// Nesting of lists, options and records inside one another. A scalar or action has depth 0,
+    /// `list<int>`, `option<int>` and a record of scalars have depth 1.
     pub fn depth(&self, ty: ValueType) -> usize {
         let mut ty = ty;
         let mut depth = 0usize;
@@ -311,20 +370,35 @@ impl TypeTable {
                     depth += 1;
                     ty = self.list_element(id);
                 }
+                ValueType::Option(id) => {
+                    depth += 1;
+                    ty = self.option_inner(id);
+                }
                 ValueType::Record(id) => return depth + self.record(id).depth,
-                _ => return depth,
+                ValueType::Int
+                | ValueType::Float
+                | ValueType::String
+                | ValueType::Bool
+                | ValueType::Theme
+                | ValueType::Action(_) => return depth,
             }
         }
     }
 
-    /// The record that `ty` names directly or through list elements, if any.
+    /// The record that `ty` names directly or through list and option wrappers, if any.
     pub(crate) fn mentioned_record(&self, ty: ValueType) -> Option<RecordId> {
         let mut ty = ty;
         loop {
             match ty {
                 ValueType::List(id) => ty = self.list_element(id),
+                ValueType::Option(id) => ty = self.option_inner(id),
                 ValueType::Record(id) => return Some(id),
-                _ => return None,
+                ValueType::Int
+                | ValueType::Float
+                | ValueType::String
+                | ValueType::Bool
+                | ValueType::Theme
+                | ValueType::Action(_) => return None,
             }
         }
     }

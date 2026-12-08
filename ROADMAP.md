@@ -65,7 +65,7 @@ Non-goals: no `.wf` grammar or semantic changes, no visual changes, no scheduler
 All six items are implemented and pass the local validation matrix on Windows x64. After the engine extraction, the native `run` and `dev` smoke tests passed on Windows x64 with AMD Radeon graphics on Vulkan. The same four CI jobs passed on the merged result at `451a41a`. [M2.5 CI](https://github.com/wzyxdwll/weft/actions/runs/47053541219)
 
 ### M3a — Composition, Control Flow & Host Contract ✅
-- [x] **Host API & Type-System RFC**: [RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) specifies the host contract and type-system extensions; M3a implements `props`, callbacks, `list`, `record`, and root-prop defaults, while `option<T>` values and host events are planned for M3b
+- [x] **Host API & Type-System RFC**: [RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) specifies the host contract and type-system extensions; M3a implements `props`, callbacks, `list`, `record`, and root-prop defaults, while `option<T>` values are implemented in M3b and host events are planned for M3c
 - [x] **Instance Identity**: Stable per-instance identity across component trees, control flow, updates, and hot reloads ([RFC 0007](docs/rfcs/0007-components-and-control-flow.md))
 - [x] **Reactive Runtime RFC**: Reactive ownership scopes, generational slot reclamation, and opt-in equality cutoff ([RFC 0005](docs/rfcs/0005-reactive-scopes.md))
 - [x] **Component Composition & Slots**: Child `component` invocation, reactive `prop` passing, callback bindings, and default/named/forwarded **`slot`** content ([RFC 0007](docs/rfcs/0007-components-and-control-flow.md))
@@ -74,13 +74,19 @@ All six items are implemented and pass the local validation matrix on Windows x6
 
 All six items are implemented and pass the local validation matrix on Windows x64. The native `run` and `dev` smoke tests of the counter and the checklist passed on Windows x64 with AMD Radeon graphics on Vulkan. The same four CI jobs passed on the merged result at `38da3b0`. [M3a CI](https://github.com/wzyxdwll/weft/actions/runs/47485052361)
 
-### M3b — Interaction, Input, Scroll & Themes
-- [ ] **Option Values & Host Events**: `option<T>` (`none`, `some(x)`, pattern-binding `if`) and host event delivery for bound root `action` props ([RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md))
-- [ ] **Flex Layout & Text Measurement**: Flex `grow`/`shrink`/`min`/`max` with width-aware text measurement
+### M3b — Options, Flex Layout & Themes
+- [x] **Option Values**: `option<T>` (`none`, `some(x)`, `is_some`/`is_none`/`unwrap_or`, and pattern-binding `if some(x) = expr`) ([RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md))
+- [x] **Flex Layout & Text Measurement**: Flex `grow`/`shrink` and `min_*`/`max_*` bounds with single-pass width-aware text measurement ([RFC 0009](docs/rfcs/0009-flex-sizing-and-text-measurement.md))
+- [x] **Theme Tokens**: Reactive `theme` declarations, 15 built-in visual tokens, token references in styles, and component `theme = expr` members for live theme switching without rebuilding the component tree, moving current visual defaults into the theme ([RFC 0008](docs/rfcs/0008-theme-tokens.md))
+- [x] **Definition of Done**: The checklist example with a light/dark theme switch, an `option` selection, and wrapping task rows
+
+All four items are implemented and pass the local validation matrix on Windows x64. The native `run` and `dev` smoke tests of the counter and the checklist, including the checklist's theme switch and a window narrowed to 360 logical pixels, passed on Windows x64 with an NVIDIA GeForce RTX 3080 Laptop GPU on Vulkan. CI for M3b is pending; the milestone is marked complete when CI passes on the merged result.
+
+### M3c — Interaction, Input, Scroll & Host Bridge
+- [ ] **Host Events**: Host event delivery for bound root `action` props ([RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md))
 - [ ] **Focus & Keyboard Activation**: Focus handling and keyboard activation for interactive controls
 - [ ] **Essential Input & Scroll Primitives**: Basic single-line `TextInput` (keyboard entry, caret, backspace, and IME preedit/commit; full IME stays in M5) and basic `ScrollView` (paint and hit-test clipping + wheel scroll) so real interactive apps are buildable
-- [ ] **Theme Tokens**: Reactive `theme dark` / `theme light` tokens for live theme switching without rebuilding the component tree, moving current visual defaults into the theme
-- [ ] **Host Async Data Bridge**: Thread-safe Host ↔ UI channels for streaming updates, async task states (`Loading / Ready / Error`), and cancellation
+- [ ] **Embedding API & Host Async Data Bridge**: Public embedding API with host events, and thread-safe Host ↔ UI channels for streaming updates, async task states (`Loading / Ready / Error`), and cancellation
 - [ ] **Definition of Done**: A working light/dark-themed Todo desktop app (typing new items, scrolling long lists, toggling completion, async persistence)
 
 ---
@@ -103,7 +109,7 @@ All six items are implemented and pass the local validation matrix on Windows x6
 - [ ] **Definition of Done**: Desktop utility prototype with custom titlebar, shortcuts, CJK IME search input, file drop, and multi-window sync
 
 ### M6 — Data-Intensive & Productivity Layout Infrastructure
-- [ ] **Layout Expansion**: Expose `taffy`'s **CSS Grid**, `Wrap`, absolute positioning, constrained text measure callbacks, and `Sticky` headers
+- [ ] **Layout Expansion**: Expose `taffy`'s **CSS Grid**, `Wrap`, absolute positioning and `Sticky` headers
 - [ ] **Virtualization**: **`VirtualList`** (work proportional to visible viewport items + overscan, supporting 100k+ rows)
 - [ ] **High-Performance `DataGrid`**: 2D row/column virtualization, sticky headers, pinned columns, sorting, resizable column widths, cell selection, and inline editing
 - [ ] **Productivity Containers**: Resizable **`SplitView`** / docking panes and **`Overlay`** positioning engine (viewport collision flipping, z-index stack, click-outside dismissal)

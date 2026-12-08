@@ -11,20 +11,24 @@ use weft_syntax::{Diagnostic, Document, RecordDecl, Span, TypeExpr, TypeExprKind
 use crate::types::{RecordDef, RecordField, RecordId, TypeTable, ValueType, MAX_TYPE_DEPTH};
 use crate::{
     check_expr, coerce_checked, is_reserved_component_name, ComponentScope, ContextScope, Cx,
-    Expected, RecordScope, Scope,
+    Expected, RecordScope, Scope, ThemeScope,
 };
 
 /// Type names that are not reserved words but cannot name a record.
-const BUILTIN_TYPE_NAMES: &[&str] = &["int", "float", "string", "bool", "list", "option", "action"];
+const BUILTIN_TYPE_NAMES: &[&str] = &[
+    "int", "float", "string", "bool", "theme", "list", "option", "action",
+];
 
-/// Where a type annotation appears, which decides whether an `action` type is allowed.
+/// Where a type annotation appears, which decides whether `action` and `theme` types are allowed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TypePosition {
-    /// The whole type of a `prop`: the only place where an `action` type is valid.
+    /// The whole type of a `prop`: allows `action` and `theme`.
     PropType,
-    /// Every other position: a `state` or `derived` type, a record field type, a list element
-    /// type or an `action` parameter type.
-    Value,
+    /// The whole type of a `state`, `derived` or `context`: allows `theme`, rejects `action`.
+    FieldOrContext,
+    /// A record field type, `list<T>` or `option<T>` argument, or `action(...)` parameter:
+    /// rejects both `action` and `theme`.
+    Nested,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +37,7 @@ enum NameKind {
     Context,
     Record,
     Style,
+    Theme,
 }
 
 impl NameKind {
@@ -42,6 +47,7 @@ impl NameKind {
             Self::Context => "context",
             Self::Record => "record",
             Self::Style => "style",
+            Self::Theme => "theme",
         }
     }
 }
@@ -55,6 +61,7 @@ pub(crate) fn check_namespace(
     imported_records: &RecordScope,
     imported_components: &ComponentScope,
     imported_contexts: &ContextScope,
+    imported_themes: &ThemeScope,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut bound: BTreeMap<&str, NameKind> = BTreeMap::new();
@@ -70,6 +77,9 @@ pub(crate) fn check_namespace(
     for name in imported_contexts.keys() {
         bound.entry(name).or_insert(NameKind::Context);
     }
+    for name in imported_themes.keys() {
+        bound.entry(name).or_insert(NameKind::Theme);
+    }
     let mut declarations: Vec<(usize, NameKind, &str, Span)> = Vec::new();
     for comp in &document.components {
         let span = if is_reserved_component_name(&comp.name) {
@@ -81,6 +91,14 @@ pub(crate) fn check_namespace(
     }
     for style in &document.styles {
         declarations.push((style.span.start, NameKind::Style, &style.name, style.span));
+    }
+    for theme in &document.themes {
+        declarations.push((
+            theme.span.start,
+            NameKind::Theme,
+            &theme.name,
+            theme.name_span,
+        ));
     }
     for record in &document.records {
         declarations.push((
@@ -122,7 +140,7 @@ pub(crate) fn check_namespace(
         let reported_elsewhere = match kind {
             NameKind::Component => !components.insert(name),
             NameKind::Style => !styles.insert(name),
-            NameKind::Record | NameKind::Context => false,
+            NameKind::Record | NameKind::Context | NameKind::Theme => false,
         };
         match bound.get(name) {
             Some(_) if reported_elsewhere => {}
@@ -163,12 +181,23 @@ fn resolve_type(
             "float" => Some(ValueType::Float),
             "string" => Some(ValueType::String),
             "bool" => Some(ValueType::Bool),
+            "theme" => {
+                if position == TypePosition::Nested {
+                    diagnostics.push(Diagnostic::coded(
+                        "theme.context",
+                        "type `theme` is only valid as the whole type of a field or context",
+                        ty.span,
+                    ));
+                    return None;
+                }
+                Some(ValueType::Theme)
+            }
             "list" => unknown(
                 "type `list` needs an element type, as in `list<int>`".to_string(),
                 diagnostics,
             ),
             "option" => unknown(
-                "type `option` is not implemented yet".to_string(),
+                "type `option` needs an inner type, as in `option<int>`".to_string(),
                 diagnostics,
             ),
             _ => match records.get(name.as_str()) {
@@ -177,7 +206,7 @@ fn resolve_type(
                 Some(_) => None,
                 None => unknown(
                     format!(
-                        "unknown type `{name}` (expected int, float, string, bool, list<T> or a record name)"
+                        "unknown type `{name}` (expected int, float, string, bool, theme, list<T>, option<T> or a record name)"
                     ),
                     diagnostics,
                 ),
@@ -186,15 +215,20 @@ fn resolve_type(
         TypeExprKind::Generic { name, args } => match (name.as_str(), args.as_slice()) {
             ("list", [element]) => {
                 let element =
-                    resolve_type(types, records, element, TypePosition::Value, diagnostics)?;
+                    resolve_type(types, records, element, TypePosition::Nested, diagnostics)?;
                 Some(types.list_of(element))
             }
             ("list", _) => unknown(
                 "type `list` takes exactly one type argument".to_string(),
                 diagnostics,
             ),
+            ("option", [inner]) => {
+                let inner =
+                    resolve_type(types, records, inner, TypePosition::Nested, diagnostics)?;
+                Some(types.option_of(inner))
+            }
             ("option", _) => unknown(
-                "type `option` is not implemented yet".to_string(),
+                "type `option` takes exactly one type argument".to_string(),
                 diagnostics,
             ),
             _ => unknown(
@@ -213,7 +247,7 @@ fn resolve_type(
             }
             let mut resolved = Some(Vec::with_capacity(params.len()));
             for param in params {
-                match resolve_type(types, records, param, TypePosition::Value, diagnostics) {
+                match resolve_type(types, records, param, TypePosition::Nested, diagnostics) {
                     Some(param) => {
                         if let Some(list) = &mut resolved {
                             list.push(param);
@@ -367,6 +401,7 @@ pub(crate) fn lower_records(
     file: Option<&Arc<Path>>,
     types: &mut TypeTable,
     scope: &mut RecordScope,
+    themes: &ThemeScope,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<(Arc<str>, RecordId, bool)> {
     let records: &[RecordDecl] = &document.records;
@@ -404,7 +439,7 @@ pub(crate) fn lower_records(
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut field_slots = Vec::with_capacity(decl.fields.len());
         for field in &decl.fields {
-            let resolved = resolve_type(types, scope, &field.ty, TypePosition::Value, diagnostics);
+            let resolved = resolve_type(types, scope, &field.ty, TypePosition::Nested, diagnostics);
             if !seen.insert(field.name.as_str()) {
                 diagnostics.push(Diagnostic::coded(
                     "name.duplicate",
@@ -486,6 +521,7 @@ pub(crate) fn lower_records(
     let mut cx = Cx {
         types,
         records: scope,
+        themes,
         constructed: Vec::new(),
     };
     for (index, decl) in records.iter().enumerate() {

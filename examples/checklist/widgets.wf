@@ -5,6 +5,8 @@ import "./styles.wf" {
     btn_done,
     card,
     row_card,
+    title_btn,
+    title_btn_done,
 }
 
 pub record Task {
@@ -20,7 +22,10 @@ pub component Panel {
 
     view {
         Column(gap: 10, align: stretch).use(card) {
-            Text(title).size(20).bold().color(#f8fafc)
+            Row(gap: 8, align: center) {
+                Text(title).size(20).bold().color(theme.text).grow(1)
+                slot(header)
+            }
             slot
             slot(footer)
         }
@@ -39,6 +44,7 @@ pub component TaskRow {
     prop task: Task
     prop index: int
     prop on_toggle: action(int, bool)
+    prop on_select: action(Task)
     prop on_remove: action(int)
     prop on_row_mount: action
     prop on_row_unmount: action
@@ -63,9 +69,9 @@ pub component TaskRow {
             }
             TagBadge()
             if task.done {
-                Text("{row_num}. {title}").width(240).size(14).color(#94a3b8)
+                Button("{row_num}. {title}", on_click: { on_select(task) }).use(title_btn_done)
             } else {
-                Text("{row_num}. {title}").width(240).size(14).color(#f8fafc)
+                Button("{row_num}. {title}", on_click: { on_select(task) }).use(title_btn)
             }
             Button("Del", on_click: { on_remove(index) }).use(btn_danger)
         }

@@ -1,13 +1,13 @@
 # RFC 0006: Records, lists, callbacks and the host contract
 
-- **Status**: Implemented for M3a (records, lists, callbacks, root-prop defaults); option values and host events are planned for M3b
+- **Status**: Implemented for M3a (records, lists, callbacks, root-prop defaults) and M3b (option values); host events are planned for M3c
 - **Author(s)**: Weft contributors
 - **Created**: 2026-12-03
-- **Target Milestone**: M3a (records, lists, callbacks); M3b (option values, host bridge)
+- **Target Milestone**: M3a (records, lists, callbacks); M3b (option values); M3c (host bridge)
 
 ## 1. Problem
 
-`.wf` values are `int`, `float`, `string` and `bool`. Keyed `for` needs lists, list items need named fields, and composed components need a way to report events to their caller. A Rust host will also have to pass data in and receive events, so the mapping between `.wf` and Rust values must be fixed before M3b builds the asynchronous bridge. This RFC defines the type syntax, records, lists, callback types and the host contract. [RFC 0007](0007-components-and-control-flow.md) uses them for components and control flow.
+`.wf` values are `int`, `float`, `string` and `bool`. Keyed `for` needs lists, list items need named fields, and composed components need a way to report events to their caller. A Rust host will also have to pass data in and receive events, so the mapping between `.wf` and Rust values must be fixed before M3c builds the asynchronous bridge. This RFC defines the type syntax, records, lists, callback types and the host contract. [RFC 0007](0007-components-and-control-flow.md) uses them for components and control flow.
 
 ## 2. Proposed Semantics
 
@@ -27,7 +27,7 @@ The `field` production of the language reference changes only its annotation, fr
 | `list<T>` | immutable ordered sequence of `T` | `[]` |
 | a record name | a value of a declared record type | the record built from its field defaults, if every field declares one; otherwise none |
 | `action`, `action(T, ...)` | a callback taking the listed parameters | a callback that does nothing |
-| `option<T>` | planned for M3b; reports `type.unknown` in M3a | `none` |
+| `option<T>` | no value (`none`) or one value of type `T` (`some(x)`); M3b, see **Option values** | `none` |
 
 - **Names.** The type names `int`, `float`, `string`, `bool`, `list`, `option` and `action` are not reserved words. A record cannot use one of these names (`name.duplicate`). Any other unknown type name, and a missing or extra `<...>` argument, produce `type.unknown`.
 - **Action types.** An `action` type is valid only as the whole type of a `prop`. Anywhere else it produces `action.context`: as the type of a `state`, `derived` or context, as a record field type, as a list element type, and as a parameter type of another `action` type.
@@ -88,13 +88,13 @@ record_field = name ":" type [ "=" expression ] ;
 
 - **Element type.** Without an expected type, the element type of a list literal is the common type of its elements. A mix of `int` and `float` becomes `float`, and any other mix produces `type.mismatch`. An empty `[]`, also when nested as in `[[]]`, produces `type.inference`.
 - **Expected types.** In a position whose expected type is `list<T>`, each element of a list literal is checked with `T` as its expected type, so nested literals and record constructions are checked the same way. An `int` element in a `list<float>` converts after it is evaluated: `[7 / 2]` as a `list<float>` is `[3.0]`. These positions have an expected type:
-  - the initializer of an annotated field, and the value of an assignment to a field;
+  - the initializer of an annotated field, the default of a context or of a record field, and the value of an assignment to a field;
   - a record construction or `with` argument, a `prop` argument and a callback argument;
   - a list method argument, such as the `x` of `xs.append(x)`;
   - a `provide` expression (RFC 0007);
-  - a list literal operand of `==` or `!=` whose other operand is not a list literal: the other operand's type is the expected type, on either side.
+  - a list literal operand of `==` or `!=` whose other operand is not a list literal, and from M3b not `none` or `some(...)` either: the other operand's type is the expected type, on either side.
 
-  When both operands of `==` or `!=` are list literals, each is typed without an expected type and the two types must be equal, so `[1] == [1.0]` produces `type.mismatch` in either order. With `xs: list<int>`, `xs == []` and `[] == xs` are both valid.
+  When both operands of `==` or `!=` are list literals, each is typed without an expected type and the two types must be equal, so `[1] == [1.0]` produces `type.mismatch` in either order. From M3b the same holds when the other operand is `none` or `some(...)` (**Option values**). With `xs: list<int>`, `xs == []` and `[] == xs` are both valid.
 - **Invariance.** List types are invariant. A `list<int>` value is never converted to `list<float>`; only the elements of a literal convert.
 - **Methods.**
 
@@ -140,35 +140,85 @@ statement = name "=" expression
 
 ### Host contract
 
-These rules fix the boundary for the M3b host bridge.
+These rules fix the boundary for the M3c host bridge.
 
 - **Root props.** A Rust host supplies the root component's props.
   - `weft run`, `weft dev` and `weft snapshot` supply none, so every root prop takes its initializer or its type's default.
   - A root prop with neither, such as a prop of a record type without defaults, makes these commands fail before the first frame. The error names the prop: ``root component `App` requires prop `todo` ``.
-- **Value mapping.** `int` maps to `i64`, `float` to finite `f64`, `string` to UTF-8 text charged to the string budgets, and `bool` to `bool`. Lists map to sequences, and records to name-indexed field maps checked against the declared record type.
+- **Value mapping.** `int` maps to `i64`, `float` to finite `f64`, `string` to UTF-8 text charged to the string budgets, and `bool` to `bool`. Lists map to sequences, records to name-indexed field maps checked against the declared record type, and `option<T>` (M3b) to an optional value of the mapping of `T`.
 - **Events.** A root `action` prop is a host event.
   - The host binds root callback props when it creates the root instance. An unbound root callback does nothing when invoked, like an omitted callback prop, and queues no event.
   - Each successful invocation of a bound root callback queues an event with the prop's name and its argument values. The host receives the queue in invocation order once, after the outer action's batch completes.
   - Invocations that precede a failing statement are delivered too, like the assignments before it.
-- **Threading.** Host writes and event handling happen on the UI thread between frames. The asynchronous channels, task states and cancellation of the M3b host bridge build on this contract.
-- **M3a scope.** M3a implements root-prop defaults and the error above. It does not implement a public embedding API or host events, so every root callback is unbound.
+- **Threading.** Host writes and event handling happen on the UI thread between frames. The asynchronous channels, task states and cancellation of the M3c host bridge build on this contract.
+- **M3a scope.** M3a implements root-prop defaults and the error above. It does not implement a public embedding API or host events, so every root callback is unbound. M3b keeps this scope; M3c adds the embedding API and host events.
 
-### Option values (planned, M3b)
+### Option values (M3b)
 
-`option<T>`, with `none`, `some(x)` and a pattern-binding `if` form, is reserved for M3b with the host bridge. M3a reports `type.unknown` for `option`.
+M3a reports `type.unknown` for `option`. M3b implements option values:
+
+```ebnf
+primary = literal | "none" | "some" "(" expression ")"
+        | name [ call_args ] | list | "(" expression ")" | action ;
+if_node = "if" ( "some" "(" name ")" "=" expression | expression ) "{" { node } "}"
+          [ "else" ( if_node | "{" { node } "}" ) ] ;
+```
+
+- **Reserved words.** `none` and `some` become reserved words. They cannot name a declaration, a field, a record field, a loop name or a parameter. Using one as a name produces `syntax.expected`, as for the other reserved words.
+- **Type.** `option<T>` holds either no value, written `none`, or one value of type `T`, written `some(x)`. Its default is `none`.
+  - A bare `option`, or `option` with more than one type argument, produces `type.unknown`, as `list` does.
+  - `T` may be any type except an `action` type, which produces `action.context` as in every position other than the whole type of a `prop`, and the `theme` type of [RFC 0008](0008-theme-tokens.md), which produces `theme.context`.
+  - `option<T>` is one level deeper than `T` for the type nesting limit: `option<int>` has depth 1 and `list<option<int>>` depth 2 (`type.depth`). The limit also applies to inferred types (**Limits**).
+  - A record that contains itself through option types, such as `record Node { next: option<Node> = none }`, produces `type.recursive` like any other recursive record. Values therefore stay finite trees whose depth is bounded by the declared types.
+- **Construction.**
+  - `some(x)` takes exactly one positional argument. Another count produces `call.arity`, and a named argument produces `element.arity`.
+  - Without an expected type, `some(x)` has type `option<T>`, where `T` is the type of `x`. With an expected type `option<T>`, `x` is checked with `T` as its expected type, so an `int` converts to `float` and `some([])` takes its element type from `T`.
+  - `none` needs an expected type, like `[]`. Without one it produces `type.inference`.
+  - In a position that expects a type other than an option, `none` and `some(...)` produce `type.mismatch`, as a list literal does, and the argument of `some(...)` is then checked without producing further diagnostics about its type.
+  - The positions with an expected type are those listed for list literals under **Lists**, plus the argument of a `some(...)` that has an expected type and the argument of `unwrap_or`.
+  - `==` and `!=` treat `none`, `some(...)` and list literals alike. An operand of one of these forms takes the other operand's type as its expected type, on either side, unless the other operand also has one of these forms. Then both are typed without an expected type and their types must be equal:
+    - `some(1) == some(1.0)` and `[1] == some(1)` produce `type.mismatch`;
+    - `none == none`, `[] == some(1)` and `some(1) == []` produce `type.inference`.
+- **Methods.**
+
+| Method | Result |
+| --- | --- |
+| `o.is_some()` | `bool`, whether `o` holds a value |
+| `o.is_none()` | `bool`, whether `o` is `none` |
+| `o.unwrap_or(x)` | the value that `o` holds, or `x` when `o` is `none`; `x` is checked with `T` as its expected type |
+
+  As for list methods, an unknown method produces `call.unknown`, a wrong number of arguments produces `call.arity`, and a named argument produces `element.arity`.
+
+  `unwrap_or` evaluates its argument only when `o` is `none`, like the right operand of `||` ([RFC 0004](0004-expression-operators.md)): with `z = 0`, `some(1).unwrap_or(1 / z)` is `1`. A `derived` field still depends on every field the argument names.
+- **Equality.** `==` and `!=` compare two options of the same option type. `none` equals `none`, and `some(a)` equals `some(b)` when `a == b` under the rules for `T`. Operands of different option types, such as `option<int>` and `option<float>`, produce `type.mismatch`. Options are not ordered.
+- **Display.** An option used as a label or as a template placeholder produces `type.mismatch`, like a list or a record. A pattern branch or `unwrap_or` reads the value.
+- **Pattern branches.** In a view, `if some(x) = expr { ... }` is a branch taken when `expr` evaluates to `some(v)`, with `x` bound to `v` in its body. When `expr` is `none`, the branch is not taken, and the chain continues as after a `false` condition.
+  - `expr` must have an option type (`type.mismatch`). It has no expected type, so `if some(x) = none` produces `type.inference`.
+  - Any branch of an `if` / `else if` chain may be a pattern branch.
+  - After `if`, the five tokens `some`, `(`, a name, `)` and `=` start a pattern. Any other `some(` starts an expression, so `if some(1) == o { ... }` is a comparison.
+  - `x` has type `T` and is a read-only name in the branch's body only, not in the later branches. It follows the rules for loop names (RFC 0007):
+    - assigning to it produces `action.immutable`, and calling it as a statement produces `call.unknown`;
+    - a pattern name that repeats a field, an injected name, an enclosing loop name or an enclosing pattern name produces `name.duplicate` and is not bound again, and so does a loop name or a callback parameter that repeats an enclosing pattern name;
+    - it is readable anywhere in the body, including nested control flow, labels, element arguments, string templates, `prop` arguments, action blocks and slot content written in the body. Field initializers and style modifiers cannot read it.
+  - **Rendering.** Like any branch, a pattern branch adds no layout node, and calls in its body get sites like calls in other branches. The bound value is not part of instance identity: unlike a `for` key, it adds nothing to the identity of the instances created in the body or of a `Button` rendered there. While the branch stays selected, a change of the held value therefore disposes no instance and ends no press by itself. An instance survives while its identity is still rendered. A press follows RFC 0007 **Presses**: its release runs the action only if it hits the same button occurrence in the frame that is current at release. Both identities still include the keys of `for` nodes inside the body. In `if some(x) = selected { for k in [x] key k { Button(...) } }`, a change from `some(1)` to `some(2)` replaces the button, and a release over it while `some(2)` is displayed runs no action. When the held value changes, `x` updates, and so do the props that read it, as loop names do when a key stays and its value changes.
+  - **Staging.** The bound value is staged with the frame preparation and committed with the submission, like loop bindings. An action written in the body reads the value displayed by the submitted frame, and an abandoned preparation keeps the submitted value. The binding is retained like a loop binding (RFC 0007 **Limits**).
+- **Fields, records, lists and contexts.** An option can be the type of a `prop`, `state` or `derived` field, of a context, of a record field and of list elements. A record field of an option type is required unless it declares a default, such as `= none`. A `prop` of an option type defaults to `none`, so a component can take an optional record whose type has no default.
+- **Budgets.** A `some` value counts as one cell, like a record with one field: one element toward the size limit of one value and, when it is retained, one cell toward the generation's retained-cell budget. `none` counts nothing.
+- **Hot reload.** `option<T>` and `option<U>` are identical types when `T` and `U` are identical, so a `state` of an option type migrates under the rules of RFC 0007.
+- **Debug output.** `weft ir` prints option types, `none`, `some(...)`, the option methods and pattern branches. A program that uses none of them prints byte-identical output.
 
 ### Limits
 
 | Limit | Value | When exceeded |
 | --- | --- | --- |
 | List length | 65,536 elements | evaluation error |
-| Size of one value: list elements and record fields at every nesting level | 65,536 | evaluation error; a list literal is checked element by element, a record construction, record default or `.with` after its fields are evaluated |
-| Type nesting: lists and records inside one another | 32 levels | `type.depth`, at the first annotation, record declaration or expression whose type would exceed it |
+| Size of one value: list elements, record fields and `some` values (M3b) at every nesting level | 65,536 | evaluation error; a list literal is checked element by element, a record construction, record default or `.with` after its fields are evaluated, and a `some(...)` after its argument is evaluated |
+| Type nesting: lists, records and (M3b) options inside one another | 32 levels | `type.depth`, at the first annotation, record declaration or expression whose type would exceed it |
 | Callback invocation depth | 64 | evaluation error |
 | Callback invocations per outer action or hook | 65,536 | evaluation error, checked before the invocation |
-| Strings, lists and records retained by instances and stored defaults | the retained-value budgets of RFC 0007 | evaluation error |
+| Strings, lists, records and `some` values (M3b) retained by instances and stored defaults | the retained-value budgets of RFC 0007 | evaluation error |
 
-The type nesting limit applies to every resolved type, including types inferred from initializers: a chain such as `state a = [0]`, `state b = [a]` reports `type.depth` at the first expression whose type would exceed 32 levels. That expression's type is unknown afterwards, so no further diagnostics cascade from it.
+The type nesting limit applies to every resolved type, including types inferred from initializers: a chain such as `state a = [0]`, `state b = [a]`, or from M3b `state a = some(0)`, `state b = some(a)`, reports `type.depth` at the first expression whose type would exceed 32 levels. That expression's type is unknown afterwards, so no further diagnostics cascade from it.
 
 Equality, migration and dropping of a value never recurse deeper than the type nesting limit.
 
@@ -187,7 +237,9 @@ Valid M2.5 files keep their meaning, with these exceptions:
 - a file that declares a style and a component with the same name, or imports a style with the name of a local component, now produces `name.duplicate`;
 - `[`, `]` and `|` used to be `syntax.character` and are now tokens.
 
-The IR, `weft ir` output, the engine's value type and hot-reload identity gain record and list types. A `state` migrates only when its old and new types are identical. A record type is identical when its defining file, name, field names, field order and field types all match. JSON schema version 1 is unchanged. MSRV is unchanged.
+In M3b, `none` and `some` become reserved words, so a valid M3a file that uses either as a name stops parsing; no file in the repository does. `option` annotations, which produced `type.unknown`, become valid.
+
+The IR, `weft ir` output, the engine's value type and hot-reload identity gain record and list types, and in M3b option types. A `state` migrates only when its old and new types are identical. A record type is identical when its defining file, name, field names, field order and field types all match. JSON schema version 1 is unchanged. MSRV is unchanged.
 
 ## 5. Acceptance Tests
 
@@ -208,4 +260,23 @@ Each test belongs to the first work package of the M3a plan that can exercise it
 - **WP4.** A callback that assigns the caller's state within one batch, a forwarded callback, a failure inside a callback, and `prop` arguments as expected-type positions. A chain of components whose callbacks each invoke the parent's callback twice stops at the invocation budget, and the writes made before it stay committed.
 - **WP5.** Callbacks that capture loop bindings.
 - **WP6.** `action.context` for a context of an `action` type, `provide` as an expected-type position, and hooks as action positions: a valid hook, and a hook with parameters as `type.mismatch`.
-- **M3b.** Host events and option values. Two bound root callbacks of the same type, invoked in one action before a failing statement, deliver both events in order, each with its prop name.
+- **M3b, parser.** `none`, `some(e)`, and pattern branches in every position of an `if` / `else if` chain. `if some(1) == o { ... }` parses as a comparison. `some` with zero or two arguments and `some` with a named argument produce their diagnostics. `none` and `some` in every name position of the reserved-word test produce `syntax.expected`.
+- **M3b, compiler.**
+  - `option<T>` annotations, including nested and recursive forms: `type.depth` with option levels counted, also for an inferred chain of `some(...)` fields, which is valid at depth 32 and produces `type.depth` at depth 33; `type.recursive` through `option<Node>`, `option<action>` as `action.context`, and a bare `option`, `option<int, int>` and `option<Missing>` as `type.unknown`. The M3a compiler test and the language reference example that expect `type.unknown` for `option<int>` change accordingly.
+  - Expected types: `some(1)` as `option<float>`, `some([])` against `option<list<int>>`, `none` without an expected type, `o == none` and `none == o`, and each example of the comparison rule above, in both operand orders.
+  - Context and record field defaults as expected-type positions: `context selected: option<list<int>> = some([])` and a record field `pick: option<int> = none` are valid.
+  - The three methods, including `unwrap_or` with an expected type, an unknown method, a wrong count and a named argument.
+  - `none` and `some(1)` where an `int` is expected, as `type.mismatch`.
+  - An option label and an option placeholder as `type.mismatch`.
+  - Pattern branches: a non-option operand, `if some(x) = none`, assigning to and calling the pattern name, each `name.duplicate` case, the name out of scope in later branches, and a pattern name read in a slot content block and in a callback block.
+- **M3b, engine.**
+  - Equality of nested options, the three methods, and a `some` counted toward the value size limit and the retained-cell budget, including a `some` that holds a list when a reload migrates it.
+  - `unwrap_or` skipping an argument that would fail when the option holds a value.
+  - A pattern branch whose held value changes keeps its instances, and their props that read the pattern name update. A branch that switches between `some` and `none` creates and detaches its instances.
+  - An abandoned preparation keeps the submitted binding, and an action in the body reads the value displayed by the submitted frame.
+  - A `Button` in a pattern branch is pressed while the branch holds `some(1)`. A frame with `some(2)` is then submitted while the pointer stays on the button, and the release runs the action once, with `2`. When that preparation is abandoned instead, the release runs the action with `1`.
+  - A `Button` inside `for k in [x] key k` in a branch `if some(x) = selected` is pressed while the branch holds `some(1)`. After a submitted frame with `some(2)`, the release runs no action.
+  - Two `state` fields hold the same `some` value, which holds a nonempty string, and a reload migrates both under a string byte budget that fits the string once. The candidate charges the shared string once, and after the old generation is dropped its own budget still counts it.
+  - A `state` of type `option<Todo>` survives an unrelated reload and resets when `Todo` changes.
+- **M3b, CLI.** `weft ir` prints every new form, and its output for the unchanged sources of `examples/counter` and `examples/checklist` stays byte-identical.
+- **M3c.** Host events. Two bound root callbacks of the same type, invoked in one action before a failing statement, deliver both events in order, each with its prop name.

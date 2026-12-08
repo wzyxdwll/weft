@@ -3,8 +3,8 @@ use crate::{
     CompareOp, ComponentDecl, ContextDecl, Diagnostic, Document, ElementNode, Expr, ExprKind,
     FieldDecl, FieldKind, ForNode, HookDecl, HookKind, IfBranch, IfNode, ImportDecl, Lexer,
     LogicOp, MethodCallExpr, NamedArg, Node, ProvideDecl, RecordDecl, RecordFieldDecl, SlotNode,
-    SlotNodeKind, Span, StyleDecl, StyleEntry, StyleValue, Token, TokenKind, TypeExpr,
-    TypeExprKind, UnaryOp, ViewBlockState,
+    SlotNodeKind, Span, StyleDecl, StyleEntry, StyleValue, ThemeDecl, ThemeEntry, ThemeMemberDecl,
+    Token, TokenKind, TypeExpr, TypeExprKind, UnaryOp, ViewBlockState,
 };
 
 /// Default maximum syntactic nesting depth and AST expression height allowed by the parser.
@@ -90,6 +90,25 @@ fn wrap_prefixes(
     (expr, outer)
 }
 
+/// Whether `kind` is a reserved keyword token that cannot be used as an identifier.
+fn is_reserved_word(kind: &TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Component
+            | TokenKind::Prop
+            | TokenKind::State
+            | TokenKind::Derived
+            | TokenKind::View
+            | TokenKind::If
+            | TokenKind::Else
+            | TokenKind::For
+            | TokenKind::In
+            | TokenKind::None
+            | TokenKind::Some
+            | TokenKind::BoolLit(_)
+    )
+}
+
 /// One `.name` or `.name(args)` step of a postfix chain, before the nodes are built.
 struct PostfixStep {
     name: String,
@@ -125,6 +144,11 @@ impl Parser {
         ((self.keyword(offset, "style") || self.keyword(offset, "record"))
             && matches!(self.peek(offset + 1).kind, TokenKind::Ident(_))
             && self.peek(offset + 2).kind == TokenKind::LBrace)
+            || (self.keyword(offset, "theme")
+                && matches!(self.peek(offset + 1).kind, TokenKind::Ident(_))
+                && self.peek(offset + 2).kind == TokenKind::LBrace
+                && matches!(self.peek(offset + 3).kind, TokenKind::Ident(_))
+                && self.peek(offset + 4).kind == TokenKind::Colon)
             || (self.keyword(offset, "context")
                 && matches!(self.peek(offset + 1).kind, TokenKind::Ident(_))
                 && self.peek(offset + 2).kind == TokenKind::Colon)
@@ -406,9 +430,11 @@ impl Parser {
                 | TokenKind::IntLit(_)
                 | TokenKind::FloatLit(_)
                 | TokenKind::BoolLit(_)
+                | TokenKind::None
+                | TokenKind::Some
                 | TokenKind::InvalidNumber => {
                     self.bump();
-                    // A call such as `Name(...)` is one operand.
+                    // A call such as `Name(...)` or `some(...)` is one operand.
                     self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
                 }
                 _ => break,
@@ -450,6 +476,12 @@ impl Parser {
                 if let Some(context) = self.parse_context() {
                     document.contexts.push(context);
                 }
+            } else if self.keyword(0, "theme")
+                || (self.keyword(0, "pub") && self.keyword(1, "theme"))
+            {
+                if let Some(theme) = self.parse_theme() {
+                    document.themes.push(theme);
+                }
             } else if self.keyword(0, "style") || self.keyword(0, "pub") {
                 if let Some(style) = self.parse_style() {
                     document.styles.push(style);
@@ -457,7 +489,7 @@ impl Parser {
             } else {
                 let tok = self.bump();
                 self.parse_diagnostics.push(Diagnostic::new(
-                    "expected component, record, context, style or import declaration at top level",
+                    "expected component, record, context, style, theme or import declaration at top level",
                     tok.span,
                 ));
             }
@@ -516,7 +548,7 @@ impl Parser {
         if public {
             if !self.keyword(0, "style") {
                 self.parse_diagnostics.push(Diagnostic::new(
-                    "expected `style`, `record`, `context` or `component` after `pub`",
+                    "expected `style`, `theme`, `record`, `context` or `component` after `pub`",
                     self.current().span,
                 ));
                 return None;
@@ -554,6 +586,58 @@ impl Parser {
             .unwrap_or(self.prev_span());
         Some(StyleDecl {
             name,
+            public,
+            entries,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_theme(&mut self) -> Option<ThemeDecl> {
+        let public = self.keyword(0, "pub");
+        let start = self.bump().span; // `pub` or `theme`
+        if public {
+            self.bump(); // `theme`
+        }
+        let (name, name_span) = self.expect_ident("theme name")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut entries = Vec::new();
+        while !matches!(
+            self.current().kind,
+            TokenKind::RBrace | TokenKind::Component | TokenKind::Eof
+        ) && !self.at_new_declaration()
+        {
+            let Some((key, key_span)) = self.expect_ident("theme token") else {
+                self.bump();
+                continue;
+            };
+            if self.expect(&TokenKind::Colon, "':'").is_none() {
+                continue;
+            }
+            if self.current().kind == TokenKind::LParen {
+                let span = self.current().span;
+                self.parse_diagnostics.push(Diagnostic::new(
+                    "expected literal color or number value in theme entry",
+                    span,
+                ));
+                self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
+                continue;
+            }
+            let Some(value) = self.style_atom() else {
+                continue;
+            };
+            entries.push(ThemeEntry {
+                name: key,
+                name_span: key_span,
+                value,
+                span: key_span.merge(self.prev_span()),
+            });
+        }
+        let end = self
+            .expect(&TokenKind::RBrace, "'}'")
+            .unwrap_or_else(|| self.prev_span());
+        Some(ThemeDecl {
+            name,
+            name_span,
             public,
             entries,
             span: start.merge(end),
@@ -824,9 +908,29 @@ impl Parser {
     }
 
     fn style_atom(&mut self) -> Option<StyleValue> {
-        let negative = self.current().kind == TokenKind::Minus;
-        if negative {
-            self.bump();
+        let negative_span = (self.current().kind == TokenKind::Minus).then(|| self.bump().span);
+        let negative = negative_span.is_some();
+        if self.keyword(0, "theme") && self.peek(1).kind == TokenKind::Dot {
+            let start = self.bump().span; // `theme`
+            self.bump(); // '.'
+            if let Some(minus_span) = negative_span {
+                if matches!(self.current().kind, TokenKind::Ident(_)) && !self.at_new_declaration()
+                {
+                    self.bump();
+                }
+                self.parse_diagnostics.push(Diagnostic::new(
+                    "expected numeric literal after '-'",
+                    minus_span.merge(self.prev_span()),
+                ));
+                return Some(StyleValue::Error);
+            }
+            return match self.expect_ident("theme token name") {
+                Some((name, name_span)) => Some(StyleValue::Token {
+                    name,
+                    span: start.merge(name_span),
+                }),
+                None => Some(StyleValue::Error),
+            };
         }
         let sign = if negative { -1.0 } else { 1.0 };
         let value = match &self.current().kind {
@@ -897,6 +1001,7 @@ impl Parser {
 
         let mut fields = Vec::new();
         let mut provides = Vec::new();
+        let mut themes = Vec::new();
         let mut hooks = Vec::new();
         let mut view_state = ViewBlockState::Missing;
         let mut view = Vec::new();
@@ -953,6 +1058,11 @@ impl Parser {
                         hooks.push(hook);
                     }
                 }
+                _ if self.keyword(0, "theme") && self.peek(1).kind == TokenKind::Eq => {
+                    if let Some(theme) = self.parse_theme_member() {
+                        themes.push(theme);
+                    }
+                }
                 _ => {
                     let tok = self.bump();
                     self.parse_diagnostics.push(Diagnostic::new(
@@ -973,9 +1083,21 @@ impl Parser {
             public,
             fields,
             provides,
+            themes,
             hooks,
             view_state,
             view,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_theme_member(&mut self) -> Option<ThemeMemberDecl> {
+        let start = self.bump().span; // `theme`
+        self.bump(); // '='
+        let (value, _, _) = self.parse_expr()?;
+        let end = self.prev_span();
+        Some(ThemeMemberDecl {
+            value,
             span: start.merge(end),
         })
     }
@@ -1176,8 +1298,9 @@ impl Parser {
     fn parse_if_node(&mut self) -> Option<IfNode> {
         let start = self.bump().span; // `if`
         self.depth += 1;
-        let (condition, mut end, children) = self.parse_if_branch_tail();
+        let (pattern, condition, mut end, children) = self.parse_if_branch_tail();
         let mut branches = vec![IfBranch {
+            pattern,
             condition,
             children,
             span: start.merge(end),
@@ -1190,9 +1313,10 @@ impl Parser {
             match self.current().kind {
                 TokenKind::If => {
                     let branch_start = self.bump().span; // `if`
-                    let (condition, branch_end, children) = self.parse_if_branch_tail();
+                    let (pattern, condition, branch_end, children) = self.parse_if_branch_tail();
                     end = branch_end;
                     branches.push(IfBranch {
+                        pattern,
                         condition,
                         children,
                         span: branch_start.merge(branch_end),
@@ -1226,13 +1350,59 @@ impl Parser {
         })
     }
 
-    fn parse_if_branch_tail(&mut self) -> (Expr, Span, Vec<Node>) {
+    fn at_some_pattern(&self) -> bool {
+        self.peek(0).kind == TokenKind::Some
+            && self.peek(1).kind == TokenKind::LParen
+            && matches!(self.peek(2).kind, TokenKind::Ident(_))
+            && self.peek(3).kind == TokenKind::RParen
+            && self.peek(4).kind == TokenKind::Eq
+    }
+
+    fn at_reserved_some_pattern(&self) -> bool {
+        self.peek(0).kind == TokenKind::Some
+            && self.peek(1).kind == TokenKind::LParen
+            && is_reserved_word(&self.peek(2).kind)
+            && self.peek(3).kind == TokenKind::RParen
+            && self.peek(4).kind == TokenKind::Eq
+    }
+
+    fn parse_if_branch_tail(&mut self) -> (Option<(String, Span)>, Expr, Span, Vec<Node>) {
+        let mut bad_pattern = false;
+        let pattern = if self.at_some_pattern() {
+            self.bump(); // `some`
+            self.bump(); // '('
+            let ident_tok = self.bump();
+            let TokenKind::Ident(name) = ident_tok.kind else {
+                unreachable!("at_some_pattern checked for an identifier");
+            };
+            self.bump(); // ')'
+            self.bump(); // '='
+            Some((name, ident_tok.span))
+        } else if self.at_reserved_some_pattern() {
+            bad_pattern = true;
+            self.bump(); // `some`
+            self.bump(); // '('
+            let _ = self.expect_ident("pattern name");
+            self.bump(); // reserved word
+            self.bump(); // ')'
+            self.bump(); // '='
+            None
+        } else {
+            None
+        };
         let parsed_cond = self.parse_header_expr();
         let has_cond = parsed_cond.is_some();
-        let condition = parsed_cond.unwrap_or_else(|| {
-            let at = self.current().span.start;
-            Expr::new(ExprKind::Error, Span::new(at, at))
-        });
+        let condition = if bad_pattern {
+            let span = parsed_cond
+                .map(|e| e.span)
+                .unwrap_or_else(|| self.prev_span());
+            Expr::new(ExprKind::Error, span)
+        } else {
+            parsed_cond.unwrap_or_else(|| {
+                let at = self.current().span.start;
+                Expr::new(ExprKind::Error, Span::new(at, at))
+            })
+        };
         let (children, end) = if self.current().kind == TokenKind::LBrace {
             let (children, rbrace) = self.parse_node_block();
             (children, rbrace.unwrap_or_else(|| self.prev_span()))
@@ -1242,7 +1412,7 @@ impl Parser {
             }
             (Vec::new(), self.prev_span())
         };
-        (condition, end, children)
+        (pattern, condition, end, children)
     }
 
     fn recover_dangling_else(&mut self) {
@@ -1495,6 +1665,8 @@ impl Parser {
                 let before_pos = self.pos;
                 let is_named = matches!(self.peek(0).kind, TokenKind::Ident(_))
                     && matches!(self.peek(1).kind, TokenKind::Colon);
+                let is_reserved_named = is_reserved_word(&self.peek(0).kind)
+                    && matches!(self.peek(1).kind, TokenKind::Colon);
                 if is_named {
                     if let Some((arg_name, arg_start)) = self.expect_ident("argument name") {
                         self.bump(); // ':'
@@ -1507,6 +1679,11 @@ impl Parser {
                             });
                         }
                     }
+                } else if is_reserved_named {
+                    let _ = self.expect_ident("argument name");
+                    self.bump(); // reserved word
+                    self.bump(); // ':'
+                    let _ = self.parse_expr();
                 } else if let Some((expr, _, _)) = self.parse_expr() {
                     positional_args.push(expr);
                 }
@@ -1577,6 +1754,8 @@ impl Parser {
                 !self.at_new_declaration()
                     && !matches!(self.peek(1).kind, TokenKind::Eq | TokenKind::Colon)
             }
+            TokenKind::None => self.peek(1).kind != TokenKind::Colon,
+            TokenKind::Some => self.peek(1).kind == TokenKind::LParen,
             TokenKind::StringLit(_)
             | TokenKind::IntLit(_)
             | TokenKind::FloatLit(_)
@@ -1856,6 +2035,10 @@ impl Parser {
                     unreachable!()
                 }
             }
+            TokenKind::None => {
+                let span = self.bump().span;
+                Some((Expr::new(ExprKind::None, span), 1, span))
+            }
             TokenKind::InvalidNumber => {
                 let span = self.bump().span;
                 Some((Expr::new(ExprKind::Error, span), 1, span))
@@ -1878,6 +2061,7 @@ impl Parser {
             TokenKind::LBrace if self.allow_brace_expr => self.parse_action_block(),
             TokenKind::Pipe | TokenKind::OrOr => self.parse_action_block(),
             TokenKind::LBracket => self.parse_list_literal(),
+            TokenKind::Some => self.parse_some_expr(),
             TokenKind::Ident(_)
                 if !self.at_new_declaration() && self.peek(1).kind == TokenKind::LParen =>
             {
@@ -1885,6 +2069,40 @@ impl Parser {
             }
             _ => self.parse_atom(),
         }
+    }
+
+    /// `some(args)`. Kept small because it sits on the recursive path through nested argument lists.
+    #[inline(never)]
+    fn parse_some_expr(&mut self) -> Option<(Expr, usize, Span)> {
+        let tok = self.bump();
+        if self.current().kind != TokenKind::LParen {
+            self.expect(&TokenKind::LParen, "'('");
+            return Some((Expr::new(ExprKind::Error, tok.span), 1, tok.span));
+        }
+        let parsed = self.parse_call_args();
+        Some(self.finish_some(tok, parsed))
+    }
+
+    #[inline(never)]
+    fn finish_some(
+        &mut self,
+        tok: Token,
+        parsed: Option<(Vec<CallArg>, usize, Span)>,
+    ) -> (Expr, usize, Span) {
+        let Some((args, height, close)) = parsed else {
+            let span = tok.span.merge(self.prev_span());
+            return (Expr::new(ExprKind::Error, span), 1, span);
+        };
+        let span = tok.span.merge(close);
+        if height + 1 > self.max_depth {
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
+                format!("expression depth exceeds maximum ({})", self.max_depth),
+                span,
+            ));
+            return (Expr::new(ExprKind::Error, span), 1, span);
+        }
+        (Expr::new(ExprKind::Some(args), span), height + 1, span)
     }
 
     /// `name call_args`, a record construction. Kept small because it sits on the recursive path
@@ -2065,6 +2283,13 @@ impl Parser {
     /// `call_arg = [ name ":" ] expression`, raising `max_height` to the value's height.
     #[inline(never)]
     fn parse_call_arg(&mut self, max_height: &mut usize) -> Option<CallArg> {
+        if is_reserved_word(&self.peek(0).kind) && self.peek(1).kind == TokenKind::Colon {
+            let _ = self.expect_ident("argument name");
+            self.bump(); // reserved word
+            self.bump(); // ':'
+            let _ = self.parse_expr();
+            return None;
+        }
         let name = self.parse_arg_label();
         let (value, height, _) = self.parse_expr()?;
         *max_height = (*max_height).max(height);
@@ -2634,6 +2859,7 @@ mod tests {
                     | ExprKind::Int(_)
                     | ExprKind::Float(_)
                     | ExprKind::Bool(_)
+                    | ExprKind::None
                     | ExprKind::Error => heights.push(1),
                     ExprKind::Binary { lhs, rhs, .. }
                     | ExprKind::Compare { lhs, rhs, .. }
@@ -2671,6 +2897,10 @@ mod tests {
                                 }
                             }
                         }
+                    }
+                    ExprKind::Some(args) => {
+                        stack.push(Task::Finish(args.len()));
+                        stack.extend(args.iter().rev().map(|a| Task::Enter(&a.value)));
                     }
                     ExprKind::List(items) => {
                         stack.push(Task::Finish(items.len()));
@@ -2830,6 +3060,8 @@ mod tests {
             ExprKind::Int(v) => v.to_string(),
             ExprKind::Float(v) => format!("{v:?}"),
             ExprKind::Bool(v) => v.to_string(),
+            ExprKind::None => "none".to_string(),
+            ExprKind::Some(args) => format!("some({})", render_args(args)),
             ExprKind::String(s) => format!("{:?}", s.as_str()),
             ExprKind::Error => "<error>".to_string(),
             ExprKind::ActionBlock(_) => "<action>".to_string(),

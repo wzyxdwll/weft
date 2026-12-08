@@ -2,15 +2,15 @@
 
 **English** | [简体中文](language.zh-CN.md)
 
-This document describes the `.wf` language implemented today: M2.5, plus the M3a expression operators of [RFC 0004](rfcs/0004-expression-operators.md), the M3a type syntax, records, lists and callbacks of [RFC 0006](rfcs/0006-data-types-and-host-contract.md), and the M3a component invocation, reactive props, callbacks, slots, control flow, contexts and lifecycle hooks of [RFC 0007](rfcs/0007-components-and-control-flow.md). Planned features are listed in [Not Yet Implemented](#13-not-yet-implemented) and in the [roadmap](../ROADMAP.md). Every `.wf` example in this reference is verified against the compiler by `crates/weft-compiler/tests/language_reference.rs`.
+This document describes the `.wf` language implemented today: M0–M3b, including the M3a expression operators of [RFC 0004](rfcs/0004-expression-operators.md), the type syntax, records, lists, callbacks and M3b `option<T>` values of [RFC 0006](rfcs/0006-data-types-and-host-contract.md), the M3a component invocation, reactive props, callbacks, slots, control flow, contexts and lifecycle hooks of [RFC 0007](rfcs/0007-components-and-control-flow.md), the M3b theme tokens and reactive theme members of [RFC 0008](rfcs/0008-theme-tokens.md), and the M3b flex sizing and width-aware text measurement of [RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md). Planned features are listed in [Not Yet Implemented](#13-not-yet-implemented) and in the [roadmap](../ROADMAP.md). Every `.wf` example in this reference is verified against the compiler by `crates/weft-compiler/tests/language_reference.rs`.
 
 ## 1. Status and Scope
 
-The implemented `.wf` language supports file-level style, record, context and `pub component` declarations, cross-file style, record, context and component imports, component declarations with `prop`, `state`, `derived` and `inject` fields plus `provide` members and `on_mount`/`on_unmount` lifecycle hooks, component invocation with named `prop` arguments, reactive prop passing, callback bindings and default/named/forwarded slots, `if`/`else` and keyed `for` control flow, reactive contexts, and lifecycle hooks (components, slots, control flow, contexts and lifecycle hooks per [RFC 0007](rfcs/0007-components-and-control-flow.md)), a type syntax with list, record and callback (`action`) types, record and list values with their operations, action blocks with typed parameter lists, callback invocation statements and callback forwarding (types, records, lists and callbacks per [RFC 0006](rfcs/0006-data-types-and-host-contract.md)), arithmetic, comparison, logical and unary expressions (operators per [RFC 0004](rfcs/0004-expression-operators.md)), string templates, four built-in view elements (`Column`, `Row`, `Text`, `Button`), and leading style modifiers. The compiler validates the entire reachable module graph and lowers an error-free graph into an executable program.
+The implemented `.wf` language (M0–M3b) supports file-level style, theme, record, context and `pub component` declarations, cross-file style, theme, record, context and component imports, component declarations with `prop`, `state`, `derived` and `inject` fields plus `provide` members, reactive `theme = expr` members and `on_mount`/`on_unmount` lifecycle hooks, component invocation with named `prop` arguments, reactive prop passing, callback bindings and default/named/forwarded slots, `if`/`else` (including `if some(x) = expr` pattern branches) and keyed `for` control flow, reactive contexts, and lifecycle hooks (components, slots, control flow, contexts and lifecycle hooks per [RFC 0007](rfcs/0007-components-and-control-flow.md)), a type syntax with list, `option<T>`, `theme`, record and callback (`action`) types, record, list and option values with their operations, action blocks with typed parameter lists, callback invocation statements and callback forwarding (types, records, lists, options and callbacks per [RFC 0006](rfcs/0006-data-types-and-host-contract.md)), arithmetic, comparison, logical and unary expressions (operators per [RFC 0004](rfcs/0004-expression-operators.md)), string templates, four built-in view elements (`Column`, `Row`, `Text`, `Button`), leading style modifiers with six flex sizing properties (`grow`, `shrink`, `min_width`, `max_width`, `min_height`, `max_height`) and single-pass width-aware text measurement ([RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)), and theme token references (`theme.TOKEN`) with active-theme visual defaults ([RFC 0008](rfcs/0008-theme-tokens.md)). The compiler validates the entire reachable module graph and lowers an error-free graph into an executable program.
 
 Every `weft` code block in this document is a complete, import-free `.wf` file checked by `weft_compiler::analyze_source`. Each block is preceded by a marker comment stating either `ok` or the sorted diagnostic codes produced by the compiler.
 
-Planned work, including `option<T>` values, input controls and theme tokens, is summarized in section 13 and tracked in the [roadmap](../ROADMAP.md).
+Planned work for M3c, including host events, focus and keyboard activation, `TextInput`, `ScrollView` and the asynchronous host bridge, is summarized in section 13 and tracked in the [roadmap](../ROADMAP.md).
 
 The following example is a valid counter component combining fields, derived state, layout elements, modifiers and click actions (`weft check` reports no diagnostics):
 
@@ -48,13 +48,14 @@ Line comments begin with `//` and run to the next LF (`\n`) or the end of the fi
 
 Names are ASCII only and match `[A-Za-z_][A-Za-z0-9_]*`. A non-ASCII letter at the start of a token produces `syntax.character`; directly after `#`, it is consumed as part of the color token instead.
 
-The reserved words are `component`, `prop`, `state`, `derived`, `view`, `if`, `else`, `for`, `in`, `true` and `false`. They cannot be used as names. The type names `int`, `float`, `string`, `bool`, `list`, `option` and `action` are not reserved: a field or a style may use one of them as its name.
+The reserved words are `component`, `prop`, `state`, `derived`, `view`, `if`, `else`, `for`, `in`, `true`, `false`, `none` and `some`. They cannot be used as names. The type names `int`, `float`, `string`, `bool`, `theme`, `list`, `option` and `action` are not reserved: a field or a style may use one of them as its name.
 
 Declaration boundaries follow contextual rules:
 
-- At file scope, `import`, `style`, `record`, `context` and `pub` dispatch to the declaration parsers even when the following tokens are malformed.
-- Inside a declaration, `import` followed by a quoted path, `pub component`, `style NAME {`, `record NAME {`, `pub style NAME {`, `pub record NAME {`, `context NAME :` and `pub context NAME :` start a new declaration. The parser refuses a name at such a boundary, and component, view, element, slot, control-flow and record loops stop there, ending the enclosing construct early with `syntax.expected` (for example, `view { style Row {} }` produces four `syntax.expected` diagnostics).
-- Inside a declaration, in every other position, `import`, `pub`, `style`, `record` and `context` are ordinary names. A field may be named `style`, `record`, `context`, `import` or `use`.
+- At file scope, `import`, `style`, `theme`, `record`, `context` and `pub` dispatch to the declaration parsers even when the following tokens are malformed (`pub theme` dispatches to the theme declaration parser just like `pub style`).
+- Inside a declaration, `import` followed by a quoted path, `pub component`, `style NAME {`, `record NAME {`, `pub style NAME {`, `pub record NAME {`, `theme NAME { NAME :`, `pub theme NAME { NAME :`, `context NAME :` and `pub context NAME :` start a new declaration. The parser refuses a name at such a boundary, and component, view, element, slot, control-flow, theme and record loops stop there, ending the enclosing construct early with `syntax.expected` (for example, `view { style Row {} }` produces four `syntax.expected` diagnostics). Requiring the first `NAME :` entry for `theme` and `pub theme` keeps valid programs parsing: with a context named `theme`, `inject theme` followed by `on_mount { ... }` stays an injection; a component named `theme` called without arguments before `Row { ... }` stays a call; and with components named `pub` and `theme`, `pub theme Row { Text("ok") }` stays three calls. Inside an unclosed declaration, an empty theme or one whose first entry lacks `:` is therefore not recognized as a new declaration.
+- `theme` is contextual rather than reserved: at the start of a component member, `theme` followed by `=` starts a theme member (`theme = expr`); in a style value, `theme` followed by `.` starts a token reference (`theme.NAME`); everywhere else inside a declaration, `theme` is an ordinary name, so fields, contexts, styles and loop names called `theme` stay valid.
+- Inside a declaration, in every other position, `import`, `pub`, `style`, `record` and `context` are ordinary names. A field may be named `style`, `theme`, `record`, `context`, `import` or `use`.
 - `provide`, `inject`, `on_mount` and `on_unmount` are recognized only at the start of a component member and stay ordinary names everywhere else, so fields, record fields, loop names, callback parameters and styles may be named `context`, `provide`, `inject`, `on_mount` or `on_unmount`.
 - `use` is a style property name, not a reserved word.
 - `key` is contextual and stays usable as a name: it is recognized as a key-clause introducer only directly after the list expression of a `for` node. Everywhere else — including as a loop name, a field name, or inside the list or key expression — `key` is an ordinary identifier.
@@ -88,25 +89,30 @@ component Literals {
 ```ebnf
 (* Syntactic grammar over lexer tokens. Whitespace and comments may appear
    before, between and after tokens. *)
-file        = { import | style | record | context | component } ;
+file        = { import | style | record | context | theme | component } ;
 
 import      = "import" import_path "{" name { "," name } [ "," ] "}" ;
 style       = [ "pub" ] "style" name "{" { style_entry } "}" ;
 style_entry = name ":" ( style_value | style_args ) ;
 style_args  = "(" [ style_value { "," style_value } [ "," ] ] ")" ;
-style_value = [ "-" ] ( integer | float ) | color | boolean | name ;
+style_value = [ "-" ] ( integer | float ) | color | boolean | name | token_ref ;
+token_ref   = "theme" "." name ;
+
+theme       = [ "pub" ] "theme" name "{" { theme_entry } "}" ;
+theme_entry = name ":" style_value ;
 
 record       = [ "pub" ] "record" name "{" { record_field [ "," ] } "}" ;
 record_field = name ":" type [ "=" expression ] ;
 
 context     = [ "pub" ] "context" name ":" type [ "=" expression ] ;
 
-component   = [ "pub" ] "component" name "{" { member } "}" ;
-member      = field | view | provide | inject | hook ;
-field       = ( "prop" | "state" | "derived" ) name [ ":" type ] [ "=" expression ] ;
-provide     = "provide" name "=" expression ;
-inject      = "inject" name ;
-hook        = ( "on_mount" | "on_unmount" ) action ;
+component    = [ "pub" ] "component" name "{" { member } "}" ;
+member       = field | view | provide | inject | hook | theme_member ;
+field        = ( "prop" | "state" | "derived" ) name [ ":" type ] [ "=" expression ] ;
+provide      = "provide" name "=" expression ;
+inject       = "inject" name ;
+hook         = ( "on_mount" | "on_unmount" ) action ;
+theme_member = "theme" "=" expression ;
 type        = "action" [ "(" [ type { "," type } [ "," ] ] ")" ]
             | name [ "<" type ">" ] ;
 view        = "view" "{" { node } "}" ;
@@ -114,7 +120,7 @@ node        = slot_node | if_node | for_node | element ;
 element     = name [ "(" [ argument { "," argument } [ "," ] ] ")" ]
               { "." name style_args }
               [ "{" { node } "}" ] ;
-if_node     = "if" expression "{" { node } "}"
+if_node     = "if" ( "some" "(" name ")" "=" expression | expression ) "{" { node } "}"
               [ "else" ( if_node | "{" { node } "}" ) ] ;
 for_node    = "for" name [ "," name ] "in" expression [ "key" expression ] "{" { node } "}" ;
 slot_node   = "slot" [ "(" name ")" [ "{" { node } "}" ] ] ;
@@ -129,7 +135,8 @@ additive    = term { ( "+" | "-" ) term } ;
 term        = unary { ( "*" | "/" ) unary } ;
 unary       = { "-" | "!" } postfix ;
 postfix     = primary { "." name [ call_args ] } ;
-primary     = name [ call_args ] | integer | float | boolean | string
+primary     = "none" | "some" "(" expression ")"
+            | name [ call_args ] | integer | float | boolean | string
             | list | "(" expression ")" | action ;
 call_args   = "(" [ call_arg { "," call_arg } [ "," ] ] ")" ;
 call_arg    = [ name ":" ] expression ;
@@ -156,9 +163,9 @@ hex         = digit | "A" | ... | "F" | "a" | ... | "f" ;
 The following rules sit outside the EBNF notation:
 
 - **Tokens.** The syntactic productions operate over lexer tokens (section 2). Whitespace and comments may appear at the start and end of a file and between any two tokens.
-- **Declaration boundaries.** At file scope, `import`, `style`, `record`, `context` and `pub` start a declaration. Inside a declaration, `import` before a quoted path, `pub component`, `style NAME {`, `record NAME {`, `pub style NAME {`, `pub record NAME {`, `context NAME :` and `pub context NAME :` start a new declaration. A `name` in another production never begins such a sequence, so `view { style Row {} }` parses as an unclosed `view` followed by a `style` declaration rather than two elements, and reports `syntax.expected`. `provide`, `inject`, `on_mount` and `on_unmount` are recognized only at the start of a component `member` and stay ordinary names everywhere else.
+- **Declaration boundaries.** At file scope, `import`, `style`, `theme`, `record`, `context` and `pub` start a declaration. Inside a declaration, `import` before a quoted path, `pub component`, `style NAME {`, `record NAME {`, `pub style NAME {`, `pub record NAME {`, `theme NAME { NAME :`, `pub theme NAME { NAME :`, `context NAME :` and `pub context NAME :` start a new declaration. A `name` in another production never begins such a sequence, so `view { style Row {} }` parses as an unclosed `view` followed by a `style` declaration rather than two elements, and reports `syntax.expected`. `provide`, `inject`, `on_mount` and `on_unmount` are recognized only at the start of a component `member`, `theme =` starts a `theme_member` at the start of a `member`, and `theme .` starts a `token_ref` in a `style_value`; everywhere else they stay ordinary names.
 - **Slot nodes.** In `node` position, `slot` always starts a `slot_node` and never an `element`: bare `slot` is the default outlet, `slot(name)` is a named outlet, and `slot(name) { ... }` provides content for `name`. Writing `slot { ... }` produces `syntax.expected`.
-- **Control flow.** `key` is recognized only after the list expression of a `for_node`; elsewhere it is an ordinary `name`. Where an `if` condition, a `for` list expression or a `for` key expression is expected, a leading `{` begins the body block rather than an action block and reports `syntax.expected` for the missing expression.
+- **Control flow.** After `if`, the five tokens `some`, `(`, a `name`, `)` and `=` start an option pattern branch; any other `some(` starts an expression (so `if some(1) == o { ... }` parses as a comparison). `key` is recognized only after the list expression of a `for_node`; elsewhere it is an ordinary `name`. Where an `if` condition, pattern operand, `for` list expression or `for` key expression is expected, a leading `{` begins the body block rather than an action block and reports `syntax.expected` for the missing expression.
 - **Lexical rules not shown in the productions.**
   - A `"` directly after the name `import` starts an `import_path`.
   - A `color` consumes the entire run of `char::is_alphanumeric()` characters and `_` after `#`.
@@ -168,7 +175,7 @@ The following rules sit outside the EBNF notation:
 - **Scope.** The grammar describes valid syntax only; parser error recovery is not encoded in the productions. Semantic rules on top of the grammar are specified in sections 4 through 10.
 - **Precedence.** From tightest to loosest: field access `.name` and method calls `.name(...)`; prefix `-` and `!`; `*` and `/`; `+` and `-`; the comparison operators `==`, `!=`, `<`, `<=`, `>`, `>=`; `&&`; `||`. The arithmetic operators, `&&` and `||` are left-associative. Prefix operators nest from right to left, so `- - a` is `-(-a)`. For example, `-p.x` is `-(p.x)`, `-a * b` is `(-a) * b`, `a + 1 < b * 2` is `(a + 1) < (b * 2)`, and `a || b && c` is `a || (b && c)`.
 - **Operators.** Comparison operators do not chain: in `a < b < c` or `a == b == c`, the second comparison operator produces `syntax.expected` ("comparison operators cannot be chained; add parentheses"), the parser consumes the rest of the chain, and the whole chain becomes an error node. A parenthesized form such as `(a == b) == c` is a normal comparison. Prefix `-` and `!` may be repeated. In a `style_value`, a leading `-` before a number is unchanged: style values are literals, not expressions.
-- **Separators.** Argument lists, list literals, the parameter list of an `action` type, action block parameter lists and import lists require commas between items and allow one trailing comma. A type argument list `<...>` holds exactly one type and no comma. Inside an `action` block, commas between statements are optional, and so are commas between record fields. Style entries and component fields have no separator.
+- **Separators.** Argument lists, list literals, the parameter list of an `action` type, action block parameter lists and import lists require commas between items and allow one trailing comma. A type argument list `<...>` holds exactly one type and no comma. Inside an `action` block, commas between statements are optional, and so are commas between record fields. Style entries, theme entries and component fields have no separator.
 - **Modifiers.** Modifiers appear after the optional argument list and before any child block; a modifier after a child block is a syntax error. Each modifier requires parentheses, so `.bold` without `()` is a syntax error.
 - **Nesting limit.** `parse()` allows a maximum nesting depth of 64, covering element, slot-node and control-flow nesting, parenthesized expressions, list literals, argument lists, type arguments, action blocks and the height of an expression, in which every prefix operator, every `.name` or `.name(...)` step, every list literal and every record construction adds one level. An entire `if` / `else if` / `else` chain is parsed iteratively and counts as one nesting level. Exceeding this limit produces `syntax.depth`. `parse_with_max_depth` clamps caller-supplied depths to `1..=256`.
 
@@ -176,23 +183,23 @@ The following rules sit outside the EBNF notation:
 
 ### Declarations and Imports
 
-A `.wf` file contains `import`, `style`, `record`, `context` and `component` declarations in any order. A style, record, context or component may be referenced before its declaration in the same file. `pub context` and `pub component` make contexts and components importable from other files.
+A `.wf` file contains `import`, `style`, `theme`, `record`, `context` and `component` declarations in any order. A style, theme, record, context or component may be referenced before its declaration in the same file. `pub style`, `pub theme`, `pub record`, `pub context` and `pub component` make declarations importable from other files.
 
 `FileResolver` anchors project resolution at the directory of the canonical entry target (the entry path with symbolic links and junctions resolved). The entry file itself may have any file name (for example, `entry.txt` passes `weft check`).
 
-Each `import` declaration names a relative path and a nonempty brace-enclosed list of `pub style`, `pub record`, `pub context` and `pub component` names from the target module:
+Each `import` declaration names a relative path and a nonempty brace-enclosed list of `pub style`, `pub theme`, `pub record`, `pub context` and `pub component` names from the target module:
 
 - Every import path requires an explicit lowercase `.wf` extension (`import "a.WF"` produces `module.import`).
 - Paths resolve relative to the importing file. Both `/` and `\` separate path segments.
 - `.` and empty segments are ignored. `..` moves up one directory without escaping above the project root (`./sub/../a.wf` resolves, while `../a.wf` from the entry directory produces `module.import`).
 - The canonical target must remain inside the project root, including through symbolic links and junctions.
-- Only `pub style`, `pub record`, `pub context` and `pub component` definitions can be imported. Importing a private definition produces `module.private`, and an absent name produces `module.missing_export`. Imported names are local bindings in the importing module and are not re-exported.
-- Across the back edge of a `module.cycle`, an imported component or context stays unresolved without further diagnostics, and an imported component adds no edge to the component cycle check.
+- Only `pub style`, `pub theme`, `pub record`, `pub context` and `pub component` definitions can be imported. Importing a private definition produces `module.private`, and an absent name produces `module.missing_export`. Imported names are local bindings in the importing module and are not re-exported.
+- Across the back edge of a `module.cycle`, an imported component, context or theme stays unresolved without further diagnostics, and an imported component adds no edge to the component cycle check.
 - An empty import list (`{}`) is a syntax error.
 
 Path rules, portability restrictions and visibility details are specified in [Module resolution](rfcs/0002-wf-style-and-modules.md#module-resolution).
 
-For a complete two-file project that imports styles across files, see [examples/counter/](../examples/counter/), and for a three-file project importing styles, a record, a context and components, see [examples/checklist/](../examples/checklist/).
+For a complete two-file project that imports styles across files, see [examples/counter/](../examples/counter/), and for a three-file project importing styles, themes, a record, a context and components, see [examples/checklist/](../examples/checklist/).
 
 ### Entry Component and Namespaces
 
@@ -200,7 +207,7 @@ For a complete two-file project that imports styles across files, see [examples/
 
 `weft check` accepts files without components, such as style-only modules. Running a componentless file with `weft run` prints ``error: no component found in `PATH` `` and exits 1; `weft snapshot` reports `snapshot.component`.
 
-In one file, components, contexts, records and styles share a single namespace, imported names included. A name declared or imported twice produces `name.duplicate`, except that two styles keep producing `style.duplicate` (section 9). A record cannot take the name of a built-in type (`int`, `float`, `string`, `bool`, `list`, `option` or `action`), and a component cannot take the name of a built-in element (`Column`, `Row`, `Text`, `Button`) or `slot`; each produces `name.duplicate` at its name. Field names belong to a separate namespace in each component, so a field may share the name of its component, a context, a record, a style or `slot`.
+In one file, components, contexts, records, styles and themes share a single namespace, imported names included. A name declared or imported twice produces `name.duplicate`, except that two styles keep producing `style.duplicate` (section 9). A record cannot take the name of a built-in type (`int`, `float`, `string`, `bool`, `theme`, `list`, `option` or `action`), and a component cannot take the name of a built-in element (`Column`, `Row`, `Text`, `Button`) or `slot`; each produces `name.duplicate` at its name. Field names belong to a separate namespace in each component, so a field may share the name of its component, a context, a record, a style, a theme or `slot`.
 
 The following example gives a record, a style and a component the same name. The style and the component each produce `name.duplicate`:
 
@@ -213,7 +220,7 @@ component Card { view { Text("x") } }
 
 ## 5. Fields and Types
 
-A component declares `prop`, `state`, `derived` and `inject` fields, alongside optional `provide` members, `on_mount` and `on_unmount` lifecycle hooks (at most one of each kind, section 8), and a `view` block. `prop` and `state` hold values; `derived` computes a value from other fields; `inject` declares a read-only field populated from a context (section 8). Field names must be unique within a component (`name.duplicate`); hooks declare no name, so a field named `on_mount` or `on_unmount` can coexist with a hook of the same spelling.
+A component declares `prop`, `state`, `derived` and `inject` fields, alongside optional `provide` members, an optional `theme = expr` member (at most one, section 8), `on_mount` and `on_unmount` lifecycle hooks (at most one of each kind, section 8), and a `view` block. `prop` and `state` hold values; `derived` computes a value from other fields; `inject` declares a read-only field populated from a context (section 8). Field names must be unique within a component (`name.duplicate`); hooks and `theme = expr` declare no name, so a field named `on_mount`, `on_unmount` or `theme` can coexist with them.
 
 ### Types and Defaults
 
@@ -226,17 +233,19 @@ A type annotation names one of these types:
 | `string` | UTF-8 string | `""` |
 | `bool` | boolean (`true` or `false`) | `false` |
 | `list<T>` | immutable ordered sequence of `T` values (see [Lists](#lists)) | `[]` |
+| `option<T>` | no value (`none`) or one value of type `T` (`some(x)`) (see [Options](#options)) | `none` |
 | a record name | a value of that record type (see [Records](#records)) | the record built from its field defaults, if every field declares one; otherwise none |
+| `theme` | a declared theme value, valid only as the whole type of a field or context (see [Themes](#themes)) | none (no default) |
 | `action`, `action(T, ...)` | a callback taking the listed parameters, valid only as the whole type of a `prop` | a callback that does nothing (takes no initializer) |
 
 Type annotations follow these rules:
 
-- **Names.** Any name other than `int`, `float`, `string`, `bool`, `list` and `action` must be a record declared in the file or imported into it. An unknown type name, a `list` without exactly one `<...>` argument and an argument on any other type produce `type.unknown`. `option<T>` is planned for M3b and produces `type.unknown` today.
-- **Nesting.** Lists and records may contain one another up to 32 levels deep: `int` has depth 0, `list<int>` depth 1, and a record is one level deeper than its deepest field. The first annotation, record declaration or expression whose type would be deeper produces `type.depth`. A type inferred from an initializer counts too. An expression reported this way has no type afterwards, so nothing else is reported for it.
-- **Action types.** An `action` type declares a callback `prop`, such as `prop on_select: action(int)`. Anywhere else it produces `action.context`: as the type of a `state` or `derived` field, as a `context` type, as a record field type, as a list element type, and as a parameter type of another `action` type. A callback `prop` takes no initializer (`action.context`). Callback `prop`s can be invoked as statements inside action blocks, supplied by a caller with an action block or a forwarded callback `prop` of the identical `action` type (sections 8 and 10), or forwarded to `on_click` when parameterless. Reading a callback as a value or calling it in expression position produces `action.context`.
+- **Names.** Any name other than `int`, `float`, `string`, `bool`, `theme`, `list`, `option` and `action` must be a record declared in the file or imported into it. An unknown type name, a `list` or `option` without exactly one `<...>` argument, and a `<...>` argument on any other type produce `type.unknown`.
+- **Nesting.** Lists, options and records may contain one another up to 32 levels deep: `int` has depth 0, `list<int>` and `option<int>` have depth 1, `list<option<int>>` has depth 2, and a record is one level deeper than its deepest field. The first annotation, record declaration or expression whose type would be deeper produces `type.depth`. A type inferred from an initializer (including chains such as `state a = some(0)`, `state b = some(a)`) counts too. An expression reported this way has no type afterwards, so nothing else is reported for it.
+- **Action types.** An `action` type declares a callback `prop`, such as `prop on_select: action(int)`. Anywhere else it produces `action.context`: as the type of a `state` or `derived` field, as a `context` type, as a record field type, as a list element or option inner type, and as a parameter type of another `action` type. A callback `prop` takes no initializer (`action.context`). Callback `prop`s can be invoked as statements inside action blocks, supplied by a caller with an action block or a forwarded callback `prop` of the identical `action` type (sections 8 and 10), or forwarded to `on_click` when parameterless. Reading a callback as a value or calling it in expression position produces `action.context`.
 - **Inference.** A type annotation may be omitted on a field that has an initializer, in which case the type is inferred. A `prop` or `state` with neither an annotation nor an initializer produces `field.initializer`. A `derived` field requires an initializer, otherwise `field.initializer`. An `inject` field takes its type from the context it names and writes neither a type annotation nor an initializer.
-- **Defaults.** An annotated `prop` or `state` without an initializer receives the default value of its type. A `state` whose type has no default, such as a record with a required field, needs an initializer (`field.initializer`). A `prop` of such a type passes `weft check` on its declaration, and every component invocation must pass it (`prop.missing`). Nothing supplies the props of the entry component, so `weft run`, `weft dev` and `weft snapshot` fail before the first frame with an error that names the prop, such as ``root component `App` requires prop `todo` ``.
-- **Conversion.** The only implicit type conversion is `int` to `float`. It applies wherever a value is checked against an expected type: the initializer of an annotated field, a context default, a `provide` expression, an action assignment, a component `prop` argument, a callback invocation argument, a record construction or `with` argument, a list method argument, and each element of a list literal whose element type is `float`. Every other mismatch produces `type.mismatch` (for example, `state x: int = 1.5`). A list value never converts as a whole (see [Lists](#lists)).
+- **Defaults.** An annotated `prop` or `state` without an initializer receives the default value of its type. A `state` whose type has no default, such as `theme` or a record with a required field, needs an initializer (`field.initializer`). A `prop` of such a type passes `weft check` on its declaration, and every component invocation must pass it (`prop.missing`). Nothing supplies the props of the entry component, so `weft run`, `weft dev` and `weft snapshot` fail before the first frame with an error that names the prop, such as ``root component `App` requires prop `todo` ``.
+- **Conversion.** The only implicit type conversion is `int` to `float`. It applies wherever a value is checked against an expected type: the initializer of an annotated field, a record field or context default, a `provide` expression, an action assignment, a component `prop` argument, a callback invocation argument, a record construction or `with` argument, a list method argument, the argument of a `some(...)` that has an expected type, the argument of `unwrap_or`, and each element of a list literal whose element type is `float`. Every other mismatch produces `type.mismatch` (for example, `state x: int = 1.5`). A list or option value never converts as a whole (see [Lists](#lists) and [Options](#options)).
 
 The following example demonstrates default values, type inference and `int`-to-`float` conversion (`weft check` succeeds):
 
@@ -267,13 +276,19 @@ component Defaults {
 }
 ```
 
-The following example annotates a field with `option<int>`, producing `type.unknown`:
+The following example annotates a field with `option<int>`, reads it with a pattern branch and resets it with `none` (`weft check` succeeds):
 
-<!-- check: type.unknown -->
+<!-- check: ok -->
 ```weft
 component Optional {
     state picked: option<int>
-    view { Text("x") }
+    view {
+        if some(n) = picked {
+            Button("Picked {n}", on_click: { picked = none })
+        } else {
+            Button("Pick", on_click: { picked = some(1) })
+        }
+    }
 }
 ```
 
@@ -293,10 +308,10 @@ component Callbacks {
 
 A `record` declaration defines a named type with typed fields. `pub record` also makes it importable (section 4).
 
-- **Fields.** Each field has a name and a type, which may be a scalar, a list or another record. Field names are unique within a record (`name.duplicate`).
-- **Field defaults.** A field declared with `= expression` may be omitted when the record is constructed. A field without a default is required. A default is a constant expression: it may contain literals, operators, list literals and record constructions, and read fields and call methods of such values, but it cannot name a component field or any other name (`name.undefined`).
+- **Fields.** Each field has a name and a type, which may be a scalar, a list, an option or another record. Field names are unique within a record (`name.duplicate`).
+- **Field defaults.** A field declared with `= expression` may be omitted when the record is constructed. A field without a default is required (including a field of type `option<T>` without `= none`). A default is a constant expression: it may contain literals, operators, list literals, option values (`none`, `some(...)`) and record constructions, and read fields and call methods of such values, but it cannot name a component field or any other name (`name.undefined`), except a visible theme. A record field cannot hold a theme, so a theme name in a default is still an error, such as `type.mismatch` for `a: int = dark`.
 - **When defaults are evaluated.** The engine evaluates every field default once per program generation when a program starts or reloads, before it creates any component instance, including the defaults of records that are never used. All instances of the generation share the stored defaults, which are charged once to the generation's retained-value budgets; a construction that omits a field uses the stored value. A default that fails, for example with a computed division by zero or by exceeding a retained-value budget, stops `weft run`, `weft dev` and `weft snapshot` before the first frame. In `weft dev`, a reload with a failing default is rejected and the running program stays active.
-- **Recursion.** A record cannot contain itself through any chain of field types and list element types. Each record in such a cycle produces `type.recursive`. A record also depends on every record that one of its field defaults constructs, and a cycle of these dependencies, such as `record R { b: bool = R() == R() }`, produces `type.recursive` at the default. Both checks apply to records that are never used.
+- **Recursion.** A record cannot contain itself through any chain of field types, list element types and option inner types (for example, `record Node { next: option<Node> = none }`). Each record in such a cycle produces `type.recursive`. A record also depends on every record that one of its field defaults constructs, and a cycle of these dependencies, such as `record R { b: bool = R() == R() }`, produces `type.recursive` at the default. Both checks apply to records that are never used.
 - **Construction.** `Todo(id: 1, title: "Milk")` constructs a record from named arguments in any order. A missing required field or an unknown field produces `record.field`, a repeated field produces `argument.duplicate`, and a positional argument produces `element.arity`. Each argument is checked against its field type. In an expression, `Name(...)` must name a record: a callback there produces `action.context`, and any other name produces `name.undefined`.
 - **Access and update.** `todo.title` reads a field. An unknown field, or a field of a value that is not a record, produces `record.field`. `todo.with(done: true)` returns a copy with the named fields replaced. It follows the construction rules, except that every field is optional. A record has no other method (`call.unknown`).
 - **Equality.** `==` and `!=` compare two records of the same record type field by field (section 6). Records are not ordered.
@@ -380,11 +395,11 @@ A `list<T>` value is an immutable ordered sequence of `T` values. A list literal
 
 - **Element type.** Without an expected type, the element type of a list literal is the common type of its elements. A mix of `int` and `float` becomes `float`, and any other mix produces `type.mismatch`. An empty `[]`, also when nested as in `[[]]`, has no element type and produces `type.inference`.
 - **Expected types.** Where a `list<T>` is expected, each element of a list literal is checked against `T`. An empty `[]` is therefore valid there, and nested literals and record constructions are checked the same way. An `int` element of a `list<float>` converts after it is evaluated: `[7 / 2]` as a `list<float>` is `[3.0]`. These positions have an expected type:
-  - the initializer of an annotated field, a context default, a `provide` expression, and the value of an assignment to a field;
+  - the initializer of an annotated field, a record field or context default, a `provide` expression, and the value of an assignment to a field;
   - a record construction or `with` argument, a component `prop` argument, and a callback invocation argument;
-  - a list method argument, such as the `x` of `xs.append(x)`;
-  - a list literal operand of `==` or `!=` whose other operand is not a list literal: the other operand's type is the expected type, on either side.
-- **Equality.** `==` and `!=` compare two lists of the same list type element by element (section 6). When both operands are list literals, each is typed without an expected type and the two types must be equal, so `[1] == [1.0]` produces `type.mismatch` in either order. With `xs: list<int>`, `xs == []` and `[] == xs` are both valid. Lists are not ordered.
+  - a list method argument, such as the `x` of `xs.append(x)`, the argument of a `some(...)` that has an expected type, and the argument of `unwrap_or`;
+  - an operand of `==` or `!=` that is a list literal, `none` or `some(...)`, when the other operand does not have one of these three forms: the other operand's type is the expected type, on either side.
+- **Equality.** `==` and `!=` compare two lists of the same list type element by element (section 6). When both operands are list literals (or one is `none` or `some(...)`), each is typed without an expected type and the two types must be equal, so `[1] == [1.0]` produces `type.mismatch` in either order. With `xs: list<int>`, `xs == []` and `[] == xs` are both valid. Lists are not ordered.
 - **Invariance.** List types are invariant. A `list<int>` value never converts to `list<float>`; only the elements of a literal convert.
 - **Methods.** A list has the four methods below. They take positional arguments only (a named argument produces `element.arity`). An unknown method produces `call.unknown`, and a wrong number of arguments produces `call.arity`.
 
@@ -396,7 +411,7 @@ A `list<T>` value is an immutable ordered sequence of `T` values. A list literal
 | `xs.set_at(i, x)` | a new list with the element at index `i` replaced |
 
 - **Indexes.** Indexes are zero-based `int`s. An index outside `0..len` is an evaluation error: in an action, the window prints `action error: ...` and the list keeps its value.
-- **Limits.** A list holds at most 65,536 elements. One value holds at most 65,536 list elements and record fields, counted at every nesting level. Exceeding either limit is an evaluation error (section 12).
+- **Limits.** A list holds at most 65,536 elements. One value holds at most 65,536 list elements, record fields and `some` values, counted at every nesting level. Exceeding either limit is an evaluation error (section 12).
 - **Not available.** There is no index operator, `map` or `filter` (views iterate lists with `for`; see section 8).
 
 The following example keeps a list of records and edits it with the list methods. `ratios` shows that an `int` element converts after its own evaluation, so its first element is `3.0` (`weft check` succeeds):
@@ -457,9 +472,99 @@ component Calls {
 }
 ```
 
+### Options
+
+An `option<T>` value holds either no value (`none`) or one value of type `T` (`some(x)`).
+
+- **Type and restrictions.** A bare `option`, or `option` with more than one type argument, produces `type.unknown`. `T` may be any type except `action` (`action.context`) or `theme` (`theme.context`).
+- **Construction and expected types.**
+  - `some(x)` takes exactly one positional argument: any other count produces `call.arity`, and a named argument produces `element.arity`.
+  - Without an expected type, `some(x)` has type `option<T>`, where `T` is the type of `x`. With an expected type `option<T>`, `x` is checked against `T`, so an `int` converts to `float` and `some([])` takes its element type from `T`.
+  - `none` requires an expected option type, like `[]`. Without one it produces `type.inference`.
+  - Where a non-option type is expected, `none` and `some(...)` produce `type.mismatch`, and the argument of `some(...)` is checked without cascading type diagnostics.
+  - Expected-type positions are those listed for [Lists](#lists), including record field and context defaults, the argument of a `some(...)` with an expected type, and the argument of `unwrap_or`.
+  - `==` and `!=` treat `none`, `some(...)` and list literals alike: an operand of one of these forms takes the other operand's type as its expected type on either side unless the other operand also has one of these forms, in which case both are typed without an expected type and their types must match (`some(1) == some(1.0)` and `[1] == some(1)` produce `type.mismatch`; `none == none`, `[] == some(1)` and `some(1) == []` produce `type.inference`).
+- **Methods.** Option methods take positional arguments only (a named argument produces `element.arity`). An unknown method produces `call.unknown`, and a wrong argument count produces `call.arity`.
+
+| Method | Result |
+| --- | --- |
+| `o.is_some()` | `bool`, whether `o` holds a value |
+| `o.is_none()` | `bool`, whether `o` is `none` |
+| `o.unwrap_or(x)` | the value `o` holds, or `x` when `o` is `none`; `x` is checked with `T` as its expected type |
+
+  `unwrap_or` evaluates `x` only when `o` is `none`, short-circuiting like `||`: with `z = 0`, `some(1).unwrap_or(1 / z)` evaluates to `1`. A `derived` field still depends on every field `x` names.
+- **Equality.** `==` and `!=` compare two options of the same option type: `none == none`, and `some(a) == some(b)` when `a == b` under the rules for `T`. Operands of different option types (such as `option<int>` and `option<float>`) produce `type.mismatch`. Options are not ordered.
+- **Defaults.** The default of `option<T>` is `none`, so an annotated `prop`, `state` or `context` without an initializer defaults to `none` (allowing an optional `prop` of a record type that has no default). A record field of type `option<T>` is still required unless it declares a default such as `= none`.
+- **Type depth and recursion.** `option<T>` adds one level to type depth (`option<int>` has depth 1, `list<option<int>>` depth 2), and inferred chains such as `state a = some(0)`, `state b = some(a)` enforce the 32-level limit (`type.depth`). A record that contains itself through `option<T>` produces `type.recursive`.
+- **Display.** Using an option as a label or template placeholder produces `type.mismatch`. Unwrap it with a pattern branch (`if some(x) = expr`, section 8) or with `unwrap_or`.
+- **Budgets and hot reload.** `some(x)` counts as one cell toward the single-value size limit (65,536) and, when retained, one cell toward the generation's retained-cell budget (1,048,576), plus any nested allocations in `x`; `none` counts nothing. In `weft dev`, an `option<T>` state migrates when `T` is identical across generations.
+
+The following example uses `option<Task>`, `none`, `some(...)` with an expected list element type, all three option methods, `== none`, and a pattern branch (`weft check` succeeds):
+
+<!-- check: ok -->
+```weft
+record Task { id: int, title: string }
+
+component OptionDemo {
+    state picked: option<Task> = none
+    state scores: option<list<int>> = some([])
+    derived has_pick = picked.is_some()
+    derived empty_pick = picked.is_none()
+    derived heading = picked.unwrap_or(Task(id: 0, title: "None")).title
+    derived cleared = picked == none
+    view {
+        Column(gap: 8) {
+            Text("{has_pick} {empty_pick} {cleared} {heading}")
+            if some(task) = picked {
+                Text(task.title)
+            } else {
+                Text("Nothing selected")
+            }
+            Button("Select", on_click: { picked = some(Task(id: 1, title: "Draft")) })
+            Button("Clear", on_click: { picked = none })
+        }
+    }
+}
+```
+
+The following example writes `none` without an expected type (`type.inference`) and interpolates an option into a string template (`type.mismatch`):
+
+<!-- check: type.inference type.mismatch -->
+```weft
+component BadOption {
+    state unknown = none
+    state picked: option<int> = some(1)
+    view { Text("{picked}") }
+}
+```
+
+### Themes
+
+`theme` is a built-in type whose values are the `theme` declarations in the reachable module graph (section 9), each identified by its defining file and name.
+
+- **Positions.** `theme` is valid only as the whole type of a `prop`, `state`, `derived` field or a `context`. Anywhere else—as a record field type, `list<theme>`, `option<theme>`, an `action` parameter type, or an inferred type such as `[dark]` or `some(dark)`—it produces `theme.context`.
+- **Names and shadowing.** An expression refers to a visible theme (declared in the file or imported) by its bare name only when no loop name, pattern name, callback parameter or field of that name is in scope. Fields shadow themes according to each position's scope rules, so a field declared after a `state` initializer does not shadow a theme in that initializer. A theme value can be passed through a `prop` or `context` into a file that cannot name that theme directly.
+- **No default.** `theme` has no default value: a `state` or `context` of type `theme` without an initializer produces `field.initializer`, and a `prop` of type `theme` without an initializer must be passed by every caller (`prop.missing`) and fails startup if declared on the entry component.
+- **Operations.** `==` and `!=` compare two theme values by defining file and name. Themes are not ordered (`type.mismatch`). Using a theme value as a label or a `theme` field as a template placeholder produces `type.mismatch`; writing `"{dark}"` where `dark` is only a theme (and not a field, parameter, loop name or pattern name) produces `name.undefined`.
+- **Budgets and hot reload.** Theme values are not allocations and count toward no budget. During `weft dev`, a `theme`-typed `state` migrates only when the candidate program still declares a theme with the same defining file and name; otherwise it resets to its initializer.
+
+The following example omits an initializer on a `theme` state (`field.initializer`) and uses `theme` inside an `option` annotation and an inferred list (`theme.context` twice):
+
+<!-- check: field.initializer theme.context theme.context -->
+```weft
+theme dark { surface: #1e293b }
+
+component BadThemeTypes {
+    state missing: theme
+    state wrapped: option<theme> = none
+    derived list_len = [dark].len()
+    view { Text("{list_len}") }
+}
+```
+
 ### Initializer Order and Derived Dependencies
 
-A `prop` or `state` initializer may read only `prop` and `state` fields declared earlier in the same component. Reading a later field, any `derived` field or any `inject` field produces `name.undefined`.
+A `prop` or `state` initializer may read only `prop` and `state` fields declared earlier in the same component. Reading a later field, any `derived` field or any `inject` field produces `name.undefined`, unless a visible theme has that name: the initializer then names the theme (see Themes).
 
 In the following example, `total` reads `base` before `base` is declared, producing `name.undefined`:
 
@@ -544,16 +649,16 @@ Operand and result types are:
 | --- | --- | --- |
 | prefix `-` | `int` or `float` | the operand's type |
 | `!` | `bool` | `bool` |
-| `==`, `!=` | two numbers (`int` or `float`, in any mix), two `string` values, two `bool` values, two records of the same record type or two lists of the same list type | `bool` |
+| `==`, `!=` | two numbers (`int` or `float`, in any mix), two `string` values, two `bool` values, two `theme` values, two records of the same record type, two lists of the same list type or two options of the same option type | `bool` |
 | `<`, `<=`, `>`, `>=` | two numbers (`int` or `float`, in any mix) | `bool` |
 | `&&`, `\|\|` | two `bool` values | `bool` |
 
-Any other combination produces `type.mismatch` on the span of the operator expression. As with the arithmetic operators, an operand whose type is already unknown because of an earlier error produces no further diagnostic. Strings, records and lists are not ordered, and `bool` values are not numbers. A list literal operand of `==` or `!=` follows the rules in [Lists](#lists). A result can be used wherever a value of its type is accepted: `Text(count > 3)` displays `true` or `false`, whereas a `bool` in a numeric argument such as `gap` is a `type.mismatch`.
+Any other combination produces `type.mismatch` on the span of the operator expression. As with the arithmetic operators, an operand whose type is already unknown because of an earlier error produces no further diagnostic. Strings, themes, records, lists and options are not ordered, and `bool` values are not numbers. List literal, `none` and `some(...)` operands of `==` or `!=` follow the rules in [Lists](#lists) and [Options](#options). A result can be used wherever a value of its type is accepted: `Text(count > 3)` displays `true` or `false`, whereas a `bool` in a numeric argument such as `gap` is a `type.mismatch`.
 
 Evaluation follows these rules:
 
 - **Order and short-circuit.** Operands evaluate left to right. `a && b` evaluates `b` only when `a` is `true`, and `a || b` evaluates `b` only when `a` is `false`. An operand that is not evaluated cannot fail: when `zero` holds `0`, `false && 1 / zero == 0` is `false`. A short-circuit skips evaluating the operand, but the fields it names are still brought up to date, and an error that such a field holds does not reach the result. A `derived` field still depends on every field its expression names, so recomputing it when a skipped operand changes is harmless.
-- **Comparisons.** Two `int` operands compare exactly as signed 64-bit integers. When either operand is a `float`, an `int` operand converts to the nearest `f64` (ties to even) and the comparison is IEEE 754. Floats are always finite, so every comparison has a defined result, and `0.0 == -0.0` is `true`. Above 2^53 the conversion can round, so `9007199254740993 == 9007199254740992.0` is `true`. Mixed `int`/`float` equality is therefore not transitive above 2^53: `9007199254740993` and `9007199254740992` both equal `9007199254740992.0` but not each other. Strings compare by exact UTF-8 bytes and booleans by value. Records compare field by field and lists element by element, with these rules for the scalars inside them; lists of different lengths are not equal.
+- **Comparisons.** Two `int` operands compare exactly as signed 64-bit integers. When either operand is a `float`, an `int` operand converts to the nearest `f64` (ties to even) and the comparison is IEEE 754. Floats are always finite, so every comparison has a defined result, and `0.0 == -0.0` is `true`. Above 2^53 the conversion can round, so `9007199254740993 == 9007199254740992.0` is `true`. Mixed `int`/`float` equality is therefore not transitive above 2^53: `9007199254740993` and `9007199254740992` both equal `9007199254740992.0` but not each other. Strings compare by exact UTF-8 bytes, booleans by value, and themes by defining file and name. Records compare field by field, lists element by element (lists of different lengths are not equal), and options structurally (`none == none`, `some(a) == some(b)` when `a == b`), with these rules for the values inside them.
 - **Negation.** Integer negation saturates like the other integer operators, so the negation of `-9223372036854775807 - 1` is `9223372036854775807`. The literal `-9223372036854775808` cannot be written, because `9223372036854775808` is out of range for an integer literal. Float negation flips the sign and cannot fail; the negation of `0.0` is negative zero, which displays as `-0`.
 
 In the element arguments `gap`, `padding`, `width`, `height` and `size`, the compiler also folds prefix `-` (section 8). Comparisons and logical operators produce `bool` and do not take part in numeric folding.
@@ -643,7 +748,7 @@ When a value is displayed in a label or interpolated into a string template, it 
 
 ### Displayable Types
 
-Labels and string templates display `int`, `float`, `string` and `bool` values only. A list, a record or a callback used as a label or as a placeholder produces `type.mismatch`. To display part of such a value, use an expression of a displayable type as the label, such as `Text(todo.title)` or `Text(todos.len())`, or name a `derived` field of a displayable type in a placeholder.
+Labels and string templates display `int`, `float`, `string` and `bool` values only. A list, record, option, theme or callback used as a label or as a placeholder produces `type.mismatch`. To display part of such a value, use an expression of a displayable type as the label, such as `Text(todo.title)` or `Text(todos.len())`, unwrap an option with `if some(x) = expr` or `unwrap_or`, or name a `derived` field of a displayable type in a placeholder.
 
 The following example interpolates a list into a string template, producing `type.mismatch`:
 
@@ -657,9 +762,9 @@ component Shown {
 
 ## 7. String Templates
 
-Inside a string literal, `{` begins a placeholder that runs to the next `}`. If the text between the braces, with leading and trailing whitespace trimmed, matches an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`, including reserved word spellings), it is parsed as a placeholder name. Whitespace inside the braces is allowed, as in `{ count }`. A placeholder interpolates the current value of that field, action block parameter or enclosing loop variable, which must have a displayable type (section 6). The template expression has type `string`.
+Inside a string literal, `{` begins a placeholder that runs to the next `}`. If the text between the braces, with leading and trailing whitespace trimmed, matches an ASCII identifier (`[A-Za-z_][A-Za-z0-9_]*`, including reserved word spellings), it is parsed as a placeholder name. Whitespace inside the braces is allowed, as in `{ count }`. A placeholder interpolates the current value of that field, action block parameter, enclosing loop variable or enclosing option pattern binding, which must have a displayable type (section 6). The template expression has type `string`.
 
-A placeholder name that does not refer to a declared field, parameter or loop variable produces `name.undefined`. Because reserved words match the identifier pattern, `{true}`, `{view}` and `{for}` also produce `name.undefined`.
+A placeholder name that does not refer to a declared field, parameter, loop variable or option pattern binding produces `name.undefined` (including theme declaration names such as `"{dark}"` when no such local name is in scope). Because reserved words match the identifier pattern, `{true}`, `{view}` and `{for}` also produce `name.undefined`.
 
 Any other brace content remains literal text, including `{}`, `{1}` and `{count + 1}`. An unclosed `{` leaves the rest of the string literal.
 
@@ -736,7 +841,7 @@ Argument checking follows these rules:
 - On a known element, a named argument that the element does not accept produces `argument.unsupported`, including names unused by any element.
 - `argument.unknown` is emitted only on an unknown element, for an argument name that no element uses. The argument names recognized across built-in elements are `align`, `weight`, `gap`, `padding`, `width`, `height`, `size` and `on_click`.
 - Positional and named arguments may appear in any order.
-- Labels on `Text` and `Button` take a value of a displayable type: `int`, `float`, `string` or `bool`. Non-string values use the display format in section 6. A list, record or callback label produces `type.mismatch`.
+- Labels on `Text` and `Button` take a value of a displayable type: `int`, `float`, `string` or `bool`. Non-string values use the display format in section 6. A list, record, option, theme or callback label produces `type.mismatch`.
 - Numeric arguments (`gap`, `padding`, `width`, `height`, `size`) accept any `int` or `float` expression, including expressions reading fields. Non-numeric values produce `type.mismatch`. Constant-folded values, including prefix `-`, are validated against the style value ranges (section 9) at check time with `style.value`, including folded-zero division (section 6). For example, `width: -4` folds to a negative number and reports `style.value`, while `gap: -(2 - 4)` is valid. Expressions that read fields are validated when a frame is built.
 - Enum arguments take bare names: `align` accepts `start`, `center`, `end` or `stretch`; `weight` accepts `regular`, `medium` or `bold`. Strings or any other value produce `argument.enum`.
 - `on_click` takes an action block with no parameters or a forwarded parameterless callback `prop` (section 10).
@@ -826,7 +931,12 @@ A component's view may declare outlets where caller-supplied content renders:
 
 Views support conditional branches (`if`/`else if`/`else`) and loops (`for`).
 
-- **Conditions.** `if cond { ... }`, followed by any number of `else if cond { ... }` branches and an optional `else { ... }`. Each condition must have type `bool` (`type.mismatch` at the condition). The first branch whose condition evaluates to `true` renders; if none matches, the `else` branch renders if present, otherwise nothing renders.
+- **Conditions.** `if cond { ... }`, followed by any number of `else if cond { ... }` branches and an optional `else { ... }`. Each boolean condition must have type `bool` (`type.mismatch` at the condition). The first branch whose condition evaluates to `true` (or whose pattern matches) renders; if none matches, the `else` branch renders if present, otherwise nothing renders.
+- **Pattern branches.** Any `if` or `else if` branch may write `if some(x) = expr { ... }` (recognized by the five-token sequence `some`, `(`, name, `)`, `=`; any other `some(` starts an expression, so `if some(1) == o { ... }` is a comparison).
+  - `expr` must have an `option<T>` type (`type.mismatch`) and has no expected type, so `if some(x) = none` produces `type.inference`.
+  - When `expr` evaluates to `some(v)`, the branch is taken with `x` bound to `v` (of type `T`) in the branch's body only (out of scope in later branches). When `expr` is `none`, the branch is skipped and the chain continues.
+  - `x` follows the read-only and collision rules of loop names: assigning to `x` produces `action.immutable`, calling `x` produces `call.unknown`, repeating a field, injected name, enclosing loop name or enclosing pattern name produces `name.duplicate` (and likewise for a loop name or callback parameter repeating an enclosing pattern name), and `x` is readable anywhere in the body (including nested control flow, labels, arguments, templates, `prop` arguments, action blocks and slot content) but not in field initializers or style modifiers.
+  - **Identity and staging.** Like any branch, a pattern branch adds no layout node and no snapshot path step, and the bound value adds nothing to component instance identity or button press identity (unlike a `for` key, while keys of inner `for` loops still count). While the branch stays selected, changing the held value keeps surviving instances and button presses alive and updates `x` and `prop`s reading it; switching between `some` and `none` creates or detaches instances as for any branch. The bound value is staged with frame preparation, committed on submission and retained like a loop binding.
 - **Loops.** `for item in list { ... }` or `for item, index in list { ... }`, each optionally followed by `key expr` before `{`. A loop renders its body once per element of the list, in list order.
   - The list expression must have a `list<T>` type (`type.mismatch` at the expression). It has no expected type, so a list literal infers its element type and `[]` produces `type.inference`.
   - `item` receives type `T`, and the optional `index` receives type `int`.
@@ -938,7 +1048,7 @@ Contexts share reactive values down a rendered component subtree without passing
 
 - **Declaring.** `context name: type` or `context name: type = default` declares a context at file level; `pub context` makes it importable (section 4).
   - The type annotation is required and follows the field annotation rules (`type.unknown`, `type.depth`). An `action` type produces `action.context`.
-  - The optional default is a constant expression checked like a record field default, with the context's type as the expected type (`int` converts to `float`, list literals follow their rules, other mismatches produce `type.mismatch`, and any name produces `name.undefined`).
+  - The optional default is a constant expression checked like a record field default, with the context's type as the expected type (`int` converts to `float`, list literals follow their rules, other mismatches produce `type.mismatch`, and any name other than a visible theme produces `name.undefined`; `context fallback: theme = dark` is valid).
   - Without a default, the context's type must have one; otherwise the declaration produces `field.initializer`.
 - **Defaults.** The engine evaluates every context's default once per program generation, after record defaults and before any instance is created, including contexts that are never used. A default may construct records that use record defaults. Stored defaults belong to the generation: they are charged to its retained-value budgets when they are evaluated, and an instance that retains a value built from them shares their allocations at no cost. A failing default stops instantiation with ``default of context `NAME` failed: ...``, failing `weft run` and `weft snapshot` before the first frame and keeping the current generation interactive on reload in `weft dev`.
 - **Providing.** `provide name = expr` inside a component provides a reactive value for `name` to instances rendered below it.
@@ -1196,18 +1306,88 @@ component B { view { Panel { A() } } }
 component slot { view { Text("x") } }
 ```
 
+### Theme Members
+
+A component may declare at most one reactive theme member `theme = expr` (a second theme member in one component produces `name.duplicate`).
+
+- `expr` is checked with `theme` as its expected type (`type.mismatch`) and may read any field of the component (props, `state`, `derived` and `inject` fields), like a `provide` expression.
+- **Active theme inheritance.** Every component instance has an active theme: the current value of its own `theme` member if it declares one, otherwise its rendering parent's active theme, or the built-in theme for a root instance without a theme member. Every element resolves token references and visual defaults against the active theme of the instance that renders it (for slot content, the instance whose outlet renders it).
+- **Window background.** The window clear color is the `window_bg` token of the root instance's active theme.
+- **Live switching.** When a `theme` member's value changes, the next prepared frame resolves every token reference and token default (including layout tokens such as `gap`, `button_padding`, `font_size`, and flex bounds referencing numeric tokens) in each element's active theme. Switching themes itself creates and disposes no component instance and preserves all state; nested components with their own `theme` member keep their own theme, while any `if` condition or `for` list reading the theme state still updates normally.
+
+### Layout and Text Wrapping
+
+Every element is a flex item of its parent `Column` or `Row`, and every view root is a flex item of the window's centered root `Column`. Sizing follows CSS Flexbox as Taffy 0.16 implements it, without wrapping flex items onto multiple lines. A `border` is drawn inside the box and takes no layout space.
+
+| Rule | Behavior |
+| --- | --- |
+| **Base size** | `height` in a `Column` or `width` in a `Row`; otherwise the item's content size along the main axis (`flex-basis: auto`). Never below main-axis padding. |
+| **Grow** | Free main-axis space is distributed in proportion to each item's `grow` factor. When factors sum to less than 1, items share only that fraction of the free space (with a non-zero `gap`, Taffy 0.16 subtracts the line's total gap once more from the fractional share; without a gap it matches CSS). |
+| **Shrink** | Main-axis overflow is absorbed in proportion to each item's `shrink` times its inner base size (base size minus main-axis padding). |
+| **Automatic minimum** | Without `min_width` in a `Row` or `min_height` in a `Column`, an item does not shrink below its min-content size along the main axis, capped by its `width`/`height` and `max_width`/`max_height`. Setting `min_width: 0` (or `min_height: 0`) lets it shrink below min-content. |
+| **Bounds** | `min_width`, `max_width`, `min_height` and `max_height` clamp the border-box size on both axes after `width`, `height`, `grow`, `shrink` and `align: stretch`. When a minimum exceeds a maximum, the minimum wins. |
+| **Cross axis and free space** | `align` controls cross-axis placement; an unstretched label takes its fit-content width. When no item grows, children remain centered on the main axis. `width: 0` with `grow: 1` gives items equal shares of free space (adjusted for horizontal padding) or lets one item fill remaining row space without widening an auto-width parent. |
+
+- **Rows sized by their content.** A `Row` without `width` whose parent only offers it space (such as a view root or a child of a `Column` whose `align` is not `stretch`) sizes to the sum of its items' base sizes, gaps and padding, but at least its own `min_width`, even when the offer is smaller, so its items do not shrink (a label inside it wraps only if the label sets its own `width` or `max_width`). A `Row` is bounded when it sets `width` or `max_width`, is stretched by a `Column(align: stretch)`, or flexes inside an outer `Row`. When its items do not fit, they can then shrink and their labels can wrap; an item with `shrink: 0` keeps its base size.
+- **Label widths and heights.** `Text` and `Button` labels are measured during a single Taffy layout pass (no post-layout wrap pass or second layout):
+  - When layout fixes the label's border-box width (via `width`, `align: stretch` or flexing in a `Row`), its content width is that box's content width.
+  - Otherwise, its content width is `min(natural, max(min_content, offered))` (or `min_content` / `natural` when an ancestor measures its own min-content or max-content size), further clamped by the label's own `min_width` and `max_width` converted to its content box (so a label's `max_width` also caps its content-derived base size in a `Row`, unless its `min_width` or its horizontal padding is larger).
+  - Content height is the text wrapped at that content width (the natural height whenever content width is at or above natural width). A `height` sets preferred height, while the automatic minimum in a `Column` still uses the wrapped content height unless `min_height` is set.
+- **Line breaks and painting.** The system text engine uses Parley's default line breaking, which does not split words; a word wider than its box overflows and clips to the rounded content rectangle. Painting receives each label's final unrounded content width (`DrawText::wrap_width`) so pixel rounding of the layout box cannot add, remove or move line breaks.
+
+The following example uses flex bounds, `grow` and `shrink` inside a bounded `Column` and `Row` so the label fills remaining space and wraps when narrow while the button keeps its size (`weft check` succeeds):
+
+<!-- check: ok -->
+```weft
+component FlexWrap {
+    view {
+        Column(gap: 8, align: stretch).max_width(480).padding(16) {
+            Row(gap: 8, align: center) {
+                Text("A long title that grows to fill the row and wraps when narrow").grow(1).min_width(0)
+                Button("Keep").shrink(0).min_height(28).max_height(48)
+            }
+        }
+    }
+}
+```
+
 ### Defaults and Node Paths
 
-Unset visual properties use these defaults:
+Visual defaults come from the element's active theme (the built-in theme when no ancestor component declares a `theme` member). Every declared theme inherits the built-in value for any token it omits:
 
-- `gap`: 10 logical pixels.
-- Main axis: children are centered along the main axis.
+| Token | Kind | Built-in value | Default for |
+| --- | --- | --- | --- |
+| `window_bg` | color | `#181818` | window background (from the root instance's active theme) |
+| `text` | color | `#ffffff` | label color of `Text` and `Button` |
+| `button_bg` | color | `#505050` | `Button` idle background (see precedence below) |
+| `button_hover_bg` | color | `#606060` | `Button` hovered background (see precedence below) |
+| `button_pressed_bg` | color | `#404040` | `Button` hovered-and-pressed background (see precedence below) |
+| `surface` | color | `#242424` | none (for styles) |
+| `muted` | color | `#a3a3a3` | none (for styles) |
+| `accent` | color | `#3b82f6` | none (for styles) |
+| `on_accent` | color | `#ffffff` | none (for styles) |
+| `border` | color | `#3a3a3a` | none (for styles) |
+| `danger` | color | `#ef4444` | none (for styles) |
+| `gap` | number | `10` | `gap` of a `Column` or `Row` without `gap` |
+| `button_padding` | number | `8` | `padding_x` / `padding_y` of a `Button` unset on that axis |
+| `font_size` | number | `16` | font size of a `Text` or `Button` without `size` |
+| `button_radius` | number | `0` | corner `radius` of a `Button` without `radius` |
+
+A `Button`'s effective background is chosen in this precedence order:
+
+1. While the pointer is over the button (pressed or not), its `hover_bg` if set;
+2. Its `bg` if set;
+3. Otherwise from the button's active theme: `button_pressed_bg` while hovered and pressed, `button_hover_bg` while hovered, and `button_bg` otherwise.
+
+The remaining defaults are fixed and are not theme tokens:
+
+- Main axis: children are centered along the main axis; view roots are stacked vertically and centered in the window.
 - `align`: `start`.
-- Font size: 16 logical pixels; font weight: `regular`.
-- Padding: 8 logical pixels on `Button`, 0 logical pixels elsewhere.
-- Unstyled colors use neutral renderer defaults; `weft snapshot --node PATH` reports effective values. Visual defaults will be governed by the theme tokens RFC planned for M3b.
+- Font weight: `regular`; label text alignment: centered.
+- Padding and radius of non-buttons: `0` logical pixels.
+- Flex factors: `grow` is `0`, `shrink` is `1`, and `min_width`, `max_width`, `min_height` and `max_height` are unset.
 
-Snapshot node paths such as `view[0].3.2` index the rendered built-in element tree (components, `if`, `for` and slots add no path step). The `weft snapshot` index lists the rendered tree, and `--node` and `--explain` resolve through components, control flow and slots to each element's owning file, component, source span and module-local style bindings.
+Snapshot node paths such as `view[0].3.2` index the rendered built-in element tree (components, `if`, `for` and slots add no path step). The `weft snapshot` index lists the rendered tree and top-level `window` background and theme; `--node` reports each node's active `theme`, resolved style values and defaults; and `--explain` resolves through components, control flow and slots to the winning writer and supplying `token` (if any).
 
 ## 9. Styles and Modifiers
 
@@ -1217,28 +1397,103 @@ Snapshot node paths such as `view[0].3.2` index the rendered built-in element tr
 
 Leading modifiers `.property(literal, ...)` apply a single property to an element. `.use(name)` on an element and `use: name` inside a style block apply a named style.
 
-Style entries and modifier arguments accept literals or style names only, never component expressions. For reactive layout dimensions, use named element arguments such as `padding: pad`.
+Style entries and modifier arguments accept literals, theme token references (`theme.TOKEN`) or style names only, never component expressions. For reactive layout dimensions, use named element arguments such as `padding: pad`. The six flex sizing properties (`grow`, `shrink`, `min_width`, `max_width`, `min_height`, `max_height`) are style and modifier properties only and are not accepted as named element arguments.
 
 | Property | Value | Applies to |
 | --- | --- | --- |
-| `padding`, `padding_x`, `padding_y`, `width`, `height`, `radius` | number | all elements |
-| `bg` | color | all |
-| `border` | `(width, color)` | all |
-| `hover_bg` | color | `Button` |
-| `size` | number | `Text`, `Button` |
-| `color` | color | `Text`, `Button` |
+| `padding`, `padding_x`, `padding_y`, `width`, `height`, `radius` | number (literal or number token) | all elements |
+| `grow`, `shrink` | number factor in `[0, 1,000,000]` (literal or number token) | all elements |
+| `min_width`, `max_width`, `min_height`, `max_height` | dimension in `[0, 1,000,000]` (literal or number token) | all elements |
+| `bg` | color (literal or color token) | all |
+| `border` | `(width, color)` (literals or matching tokens) | all |
+| `hover_bg` | color (literal or color token) | `Button` |
+| `size` | number (literal or number token) | `Text`, `Button` |
+| `color` | color (literal or color token) | `Text`, `Button` |
 | `bold` | boolean; the modifier `.bold()` takes no argument | `Text`, `Button` |
 | `use` | style name | as for the properties it applies |
 
 ### Ranges, Precedence and Diagnostics
 
-Dimensions, padding, radius and border width must be finite and within `[0, 1,000,000]` logical pixels. Font size must be finite, greater than `0` after conversion to `f32`, and at most `10,000` logical pixels. An out-of-range value produces `style.value`, including inside unused style definitions.
+Dimensions, padding, radius, border width and `min_*`/`max_*` bounds must be finite and within `[0, 1,000,000]` logical pixels; `grow` and `shrink` must be finite and within `[0, 1,000,000]`. Font size must be finite, greater than `0` after conversion to `f32`, and at most `10,000` logical pixels. An out-of-range value produces `style.value`, including inside unused style definitions.
 
-An element starts from its named arguments. Style entries, modifiers and repeated `use` writes apply in source order, and a later write wins per property. `use` overlays the present properties of the referenced style at its position. `padding` writes both horizontal and vertical padding (`padding_x` and `padding_y`). The compiler validates every argument and style value, even when overridden later; `weft-engine` evaluates only surviving style bindings when preparing a frame.
+An element starts from its named arguments. Style entries, modifiers and repeated `use` writes apply in source order, and a later write wins per property. `use` overlays the present properties of the referenced style at its position. `padding` writes both horizontal and vertical padding (`padding_x` and `padding_y`). The compiler validates every argument and style value, even when overridden later; `weft-engine` evaluates only surviving style bindings and resolves surviving token references in the element's active theme when preparing a frame.
 
-Other style errors produce `style.target` (property unsupported on element), `style.unknown_property`, `style.signature` (wrong arity or value kind), `style.unknown_reference`, `style.cycle` (circular `use` inheritance) and `style.duplicate` (duplicate definition or imported binding).
+Other style errors produce `style.target` (property unsupported on element), `style.unknown_property`, `style.signature` (wrong arity or value kind), `style.unknown_reference`, `style.cycle` (circular `use` inheritance), `style.duplicate` (duplicate definition or imported binding), and `theme.token` (unknown token name).
 
-Full style rules, flattening steps and color channel semantics are specified in [RFC 0002](rfcs/0002-wf-style-and-modules.md).
+Full style, theme and flex rules are specified in [RFC 0002](rfcs/0002-wf-style-and-modules.md), [RFC 0008](rfcs/0008-theme-tokens.md) and [RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md).
+
+### Theme Declarations and Token References
+
+`theme name { token: value ... }` defines a module-private theme; `pub theme` makes it importable (section 4). Every token omitted by a theme takes its value from the built-in theme (section 8). Every theme in reachable modules is validated whether or not any component selects it.
+
+- **Theme entry values and ranges.** Color tokens take any 3-, 6- or 8-digit hex color literal. Numeric tokens take a number literal within the token's range: `gap`, `button_padding` and `button_radius` take the dimension range `[0, 1,000,000]`; `font_size` takes the font size range `(0, 10,000]` (positive after conversion to `f32`).
+- **Theme declaration errors.** An unknown token name produces `theme.token`; a value of the wrong kind (including a bare name or a `theme.TOKEN` reference) produces `style.signature`; an out-of-range or negative number produces `style.value`; setting the same token twice in one theme produces `name.duplicate` at the second entry.
+- **Token references.** `theme.TOKEN` is valid in any style entry or modifier argument where a literal of that token's kind is valid (color tokens for `bg`, `hover_bg`, `color` and border color; number tokens for `padding`, `padding_x`, `padding_y`, `width`, `height`, `radius`, `size`, border width, `grow`, `shrink`, `min_width`, `max_width`, `min_height` and `max_height`). Token references flatten like literals (`use` overlays them, later writes replace them) and resolve against each element's active theme during frame preparation. Named element arguments are expressions and cannot reference tokens (`Column(gap: theme.gap)` reads a field named `theme`).
+- **Graph-wide range checking.** An unknown token in `theme.TOKEN` produces `theme.token`, and a token of the wrong kind produces `style.signature`. For every numeric token reference, the compiler checks the property's range against the token's written `f64` value (before conversion to `f32`) in the built-in theme and in every declared theme of the reachable module graph, regardless of import order. If any theme is out of range, the reference produces one `style.value` naming the first offending theme (`built-in theme` first, then declared themes ordered by their root-relative `/` path as diagnostics display it and by source order; files whose displayed paths are equal, which needs paths that are not valid Unicode, keep the order in which the compiler processes their modules, which can depend on the order of imports). Thus `.size(theme.button_radius)` produces `style.value` even without any theme declaration because `button_radius` is `0` in `built-in theme`.
+
+The following example declares `dark` and `light` themes, references tokens in styles and modifiers, selects a reactive theme with `theme = skin`, and switches between them (`weft check` succeeds):
+
+<!-- check: ok -->
+```weft
+pub theme dark {
+    window_bg: #181818
+    surface: #1e293b
+    border: #334155
+    text: #f8fafc
+    accent: #0ea5e9
+    on_accent: #f8fafc
+    button_radius: 8
+}
+
+theme light {
+    window_bg: #f1f5f9
+    surface: #ffffff
+    border: #cbd5e1
+    text: #0f172a
+    accent: #0369a1
+    on_accent: #ffffff
+    button_radius: 8
+}
+
+style panel {
+    padding: 16
+    bg: theme.surface
+    border: (1, theme.border)
+    radius: theme.button_radius
+}
+
+component Themed {
+    state skin: theme = dark
+    theme = skin
+    view {
+        Column(gap: 10).use(panel) {
+            Text("Active theme").color(theme.text)
+            if skin == dark {
+                Button("Light", on_click: { skin = light }).bg(theme.accent).color(theme.on_accent)
+            } else {
+                Button("Dark", on_click: { skin = dark }).bg(theme.accent).color(theme.on_accent)
+            }
+        }
+    }
+}
+```
+
+The following example uses unknown tokens in a theme declaration and modifier (`theme.token` twice) and passes `theme.button_radius` to `.size(...)` (`style.value` against `built-in theme`):
+
+<!-- check: style.value theme.token theme.token -->
+```weft
+theme bad {
+    unknown_color: #112233
+}
+
+component BadThemeTokens {
+    view {
+        Column.bg(theme.missing) {
+            Text("Hi").size(theme.button_radius)
+        }
+    }
+}
+```
 
 The following example defines local and public styles, inherits with `use:`, and chains modifiers on elements (`weft check` succeeds):
 
@@ -1307,15 +1562,15 @@ An action block may start with a parameter list before `{`: `|a, b|`, `|a,|`, `|
 - The parameter count must match the expected callback signature (`on_click`, `on_mount` and `on_unmount` expect zero parameters; a component callback `prop` expects the parameter list of its `action(...)` type); a different count produces `type.mismatch` at the parameter list (or at the block when no parameter list is written), and the parameters are bound with unknown type so their uses do not cascade.
 - When the count matches, each parameter receives the corresponding type from the callback `prop`'s `action(...)` type and can be read in expressions, passed as callback or method arguments, and interpolated in string templates when its type is displayable.
 - Parameters are read-only local names. Assigning to a parameter produces `action.immutable`.
-- A parameter that repeats a component field name, an enclosing loop name or an earlier parameter produces `name.duplicate` at the parameter.
+- A parameter that repeats a component field name, an enclosing loop or pattern name, or an earlier parameter produces `name.duplicate` at the parameter.
 - Using an action block, with or without parameters, anywhere other than `on_click`, a component callback `prop` argument or a lifecycle hook produces `action.context`.
 
 ### Assignments and Call Statements
 
 Each statement inside an action block is either an assignment (`target = expression`) or a callback invocation (`callee(arg, ...)`):
 
-- **Assignments.** Each assignment target must be a `state` field. Assigning to a `prop` (including a callback `prop`), a `derived` field, an `inject` field, a block parameter or a loop variable produces `action.immutable`, and assigning to an unknown name produces `name.undefined`. The assigned expression is checked against the field's type, with the `int`-to-`float` conversion and the list literal rules of section 5; other mismatches produce `type.mismatch`.
-- **Call statements.** The callee must name a callback `prop` of the component. Arguments are positional only (a named argument produces `element.arity`), with an optional trailing comma. A wrong argument count produces `call.arity` at the callee name. Calling a defined name that is not a callback (a non-callback field including an `inject` field, a parameter, a loop variable or a record name) produces `call.unknown`, and calling an undefined name produces `name.undefined`. Each argument is checked with its parameter type as the expected type, so `int` converts to `float` and a list literal takes its element type from the parameter type; other mismatches produce `type.mismatch`.
+- **Assignments.** Each assignment target must be a `state` field. Assigning to a `prop` (including a callback `prop`), a `derived` field, an `inject` field, a block parameter, a loop variable or a pattern binding produces `action.immutable`, and assigning to an unknown name produces `name.undefined`. The assigned expression is checked against the field's type, with the `int`-to-`float` conversion and the list and option rules of section 5; other mismatches produce `type.mismatch`.
+- **Call statements.** The callee must name a callback `prop` of the component. Arguments are positional only (a named argument produces `element.arity`), with an optional trailing comma. A wrong argument count produces `call.arity` at the callee name. Calling a defined name that is not a callback (a non-callback field including an `inject` field, a parameter, a loop variable, a pattern binding or a record name) produces `call.unknown`, and calling an undefined name produces `name.undefined`. Each argument is checked with its parameter type as the expected type, so `int` converts to `float` and a list literal or option expression takes its expected type from the parameter type; other mismatches produce `type.mismatch`.
 
 ### Forwarding
 
@@ -1330,7 +1585,7 @@ Each callback invocation runs three steps in order inside the outer action's rea
 
 1. Check the per-action limits (which apply independently to each outer click action and to each lifecycle hook): invocation depth must not exceed 64, and total invocations in one outer action or hook must not exceed 65,536 (no-op invocations count too). Exceeding either limit is an evaluation error that stops the action or hook before arguments are evaluated.
 2. Evaluate the arguments from left to right in the invoking block's context (including its own parameters).
-3. Resolve the callee in the invoking instance and run the bound callback block in its authoring component instance, binding its parameters to the evaluated arguments. Assignments write the author instance's `state` fields and nested invocations resolve in the author instance; forwarded callbacks keep their original author instance. A callback block written in a loop body reads the current loop bindings of the component instance created by the call that received it (preserved when forwarded). An omitted callback prop or an unbound root callback does nothing (host event binding for root callbacks is planned for M3b), though its arguments are still evaluated, so a failing argument (such as division by zero) stops the outer action.
+3. Resolve the callee in the invoking instance and run the bound callback block in its authoring component instance, binding its parameters to the evaluated arguments. Assignments write the author instance's `state` fields and nested invocations resolve in the author instance; forwarded callbacks keep their original author instance. A callback block written in a loop or pattern body reads the current loop and pattern bindings of the component instance created by the call that received it (preserved when forwarded). An omitted callback prop or an unbound root callback does nothing (host event binding for root callbacks is planned for M3c), though its arguments are still evaluated, so a failing argument (such as division by zero) stops the outer action.
 
 If any statement fails at any depth during evaluation, the whole outer action stops while earlier assignments at every level remain committed. The running window prints `action error: ...` to stderr and stays interactive.
 
@@ -1467,35 +1722,37 @@ Each command places different requirements on the analyzed graph:
 | `module.import` | An import that cannot be resolved or read: an invalid, non-portable or escaping path, a missing or non-regular file, a file that is not UTF-8, or over the per-file, per-analysis, file-count or path-depth limit |
 | `module.limit` | Over the import-clause limit or the depth limit on a shared dependency path, or a single analyzed buffer over 1 MiB |
 | `module.cycle` | A circular import, including a self-import (also reported for cross-file component cycles) |
-| `module.private` | An imported style, record, context or component that is not `pub` |
-| `module.missing_export` | An imported name for which the target file declares no style, record, context or component |
+| `module.private` | An imported style, theme, record, context or component that is not `pub` |
+| `module.missing_export` | An imported name for which the target file declares no style, theme, record, context or component |
 | `module.resolver` | A parsed import declaration in a single buffer analyzed without a file resolver |
 | `style.cycle` | Circular `use` inheritance |
 | `style.duplicate` | Two styles with the same name in one file, declared or imported |
-| `style.signature` | The wrong number or kind of values for a property or modifier |
+| `style.signature` | The wrong number or kind of values for a property, modifier or theme token entry |
 | `style.target` | A property that the element does not support, or a style modifier applied to a component invocation |
 | `style.unknown_property` | An unknown property or modifier |
 | `style.unknown_reference` | A `use` of a style that is not visible in the file |
-| `style.value` | A style value or folded numeric argument out of range, or an arithmetic error while folding a numeric argument, such as a zero divisor, even when the numerator reads a field |
-| `name.duplicate` | A name used twice among the components, contexts, records and styles of one file, imported names included (two styles produce `style.duplicate`); a record named like a built-in type; a component named after a built-in element (`Column`, `Row`, `Text`, `Button`) or `slot`; a duplicate field in one component (including `inject`) or record; two `provide` members for the same context in one component; a second `on_mount` or `on_unmount` lifecycle hook in one component; a loop variable repeating the other variable of the same `for`, a field (including `inject`) or an enclosing loop variable; or an action parameter repeating a field (including `inject`), an enclosing loop variable or an earlier parameter |
-| `name.undefined` | An undefined name in an expression (including reading a loop's own `index` in its `key` clause, a name in a record or context default, or reading an `inject` field in a `prop` or `state` initializer), template placeholder, assignment target, call statement, or a `provide` / `inject` naming anything other than a visible context |
-| `type.unknown` | A type annotation that names no type: an unknown name, `option`, a `list` without exactly one type argument, or a type argument on any other type |
-| `type.depth` | A type that nests lists and records more than 32 levels deep, in an annotation, a record declaration or an inferred expression type |
-| `type.recursive` | A record that contains itself through its field types, or whose field defaults construct it again (one diagnostic per record in the cycle) |
-| `type.inference` | An empty list literal `[]` in a position without an expected type |
-| `type.mismatch` | An operand, initializer, context default, `provide` expression, argument, list element, assignment, `if` condition (must be `bool`), `for` list (must be `list`) or `for` key (must be `int` or `string`) of the wrong type, including a list, record or callback used as a label or placeholder, an action block whose parameter count differs from its expected callback type (including a lifecycle hook that declares parameters), a forwarded callback prop whose signature does not match, or a non-callback value passed to a callback prop |
-| `field.initializer` | A `prop` or `state` with neither type nor initializer, a `state` or `context` without a default expression whose type has no default, or a `derived` without an initializer |
+| `style.value` | A style value, theme token value, numeric token reference (out of range in the built-in theme or any reachable theme), or folded numeric argument out of range, or an arithmetic error while folding a numeric argument, such as a zero divisor, even when the numerator reads a field |
+| `theme.token` | An unknown theme token name in a theme declaration entry or a `theme.TOKEN` reference |
+| `theme.context` | A `theme` type (annotated or inferred, such as `[dark]` or `some(dark)`) anywhere other than the whole type of a `prop`, `state`, `derived` field or a `context` |
+| `name.duplicate` | A name used twice among the components, contexts, records, styles and themes of one file, imported names included (two styles produce `style.duplicate`); a record named like a built-in type (`int`, `float`, `string`, `bool`, `theme`, `list`, `option`, `action`); a component named after a built-in element (`Column`, `Row`, `Text`, `Button`) or `slot`; a duplicate field in one component (including `inject`) or record; a duplicate token in one theme; a second `theme = expr` member in one component; two `provide` members for the same context in one component; a second `on_mount` or `on_unmount` lifecycle hook in one component; a loop or pattern variable repeating the other variable of the same `for`, a field (including `inject`) or an enclosing loop or pattern variable; or an action parameter repeating a field (including `inject`), an enclosing loop or pattern variable, or an earlier parameter |
+| `name.undefined` | An undefined name in an expression (including reading a loop's own `index` in its `key` clause, a name in a record or context default, or reading an `inject` field in a `prop` or `state` initializer; in each case a visible theme of that name is named instead), template placeholder (including a theme declaration name when no local field, parameter, loop or pattern name matches), assignment target, call statement, or a `provide` / `inject` naming anything other than a visible context |
+| `type.unknown` | A type annotation that names no type: an unknown name, a `list` or `option` without exactly one type argument, or a type argument on any other type |
+| `type.depth` | A type that nests lists, options and records more than 32 levels deep, in an annotation, a record declaration or an inferred expression type |
+| `type.recursive` | A record that contains itself through its field types (including lists and options), or whose field defaults construct it again (one diagnostic per record in the cycle) |
+| `type.inference` | An empty list literal `[]` or `none` in a position without an expected type (including `if some(x) = none`) |
+| `type.mismatch` | An operand, initializer, context default, `provide` expression, `theme = expr` member expression, argument, list element, assignment, `if` condition (must be `bool`), `if some(x) = expr` operand (must be an option), `for` list (must be `list`) or `for` key (must be `int` or `string`) of the wrong type, including a list, record, option, theme or callback used as a label or placeholder, an action block whose parameter count differs from its expected callback type (including a lifecycle hook that declares parameters), a forwarded callback prop whose signature does not match, or a non-callback value passed to a callback prop |
+| `field.initializer` | A `prop` or `state` with neither type nor initializer, a `state` or `context` without a default expression whose type has no default (such as `theme` or a record with a required field), or a `derived` without an initializer |
 | `prop.missing` | A component invocation omitting a `prop` that has neither an initializer nor a type default (once per missing prop) |
 | `record.field` | A missing required field or an unknown field in a record construction or `with`, or a `.name` that is not a field of the value |
-| `call.unknown` | A method that the type of the value does not have, or a call statement naming a defined non-callback (a non-callback field including an `inject` field, a parameter, a loop variable or a record) |
-| `call.arity` | A list method or callback invocation called with the wrong number of arguments |
+| `call.unknown` | A method that the type of the value does not have, or a call statement naming a defined non-callback (a non-callback field including an `inject` field, a parameter, a loop or pattern variable, or a record) |
+| `call.arity` | `some(...)`, a list or option method, or a callback invocation called with the wrong number of arguments |
 | `reactive.cycle` | Derived fields that depend on each other (one diagnostic per field) |
 | `component.cycle` | Components that transitively invoke themselves through lexical call edges, branches, loop bodies and slot content included (once per component on the cycle) |
 | `number.division_by_zero` | Division by the literal `0` or `0.0`, optionally negated, in a numeric expression |
 | `view.missing` | A component without a `view` block |
 | `view.empty` | A present, well-formed combined `view` with no root element |
 | `element.unknown` | A node name that is neither a built-in element (`Column`, `Row`, `Text`, `Button`) nor a visible component |
-| `element.arity` | The wrong number of positional arguments on an element, a positional argument on a component invocation or in a record construction or `with`, or a named argument in a list method call or callback invocation |
+| `element.arity` | The wrong number of positional arguments on an element, a positional argument on a component invocation or in a record construction or `with`, or a named argument in `some(...)`, a list or option method call, or a callback invocation |
 | `element.children` | Children on `Text` or `Button`, or default content on a component invocation whose callee has no default `slot` outlet |
 | `slot.unknown` | A `slot(name) { ... }` provider for a name the called component has no outlet for |
 | `slot.duplicate` | Two outlets for the same slot name (default included) in one component, or two providers for the same slot name in one call |
@@ -1504,8 +1761,8 @@ Each command places different requirements on the analyzed graph:
 | `argument.unsupported` | A named argument that a known element does not accept, or a name that is not a `prop` of the called component (including `state` and `derived` fields) |
 | `argument.unknown` | An argument name that no element uses, on an unknown element |
 | `argument.enum` | An `align` or `weight` value that is not an allowed name |
-| `action.context` | An action block (with or without parameters) outside `on_click`, callback `prop` arguments and lifecycle hooks (`on_mount`, `on_unmount`), an `on_click` value that is neither an action block nor a forwarded callback `prop`, an `action` type that is not the whole type of a `prop` (including on a `context`), an initializer on a callback `prop`, or a callback used as a value or called in expression position |
-| `action.immutable` | An assignment to a `prop` (including a callback `prop`), a `derived` field, an `inject` field, an action block parameter or a loop variable |
+| `action.context` | An action block (with or without parameters) outside `on_click`, callback `prop` arguments and lifecycle hooks (`on_mount`, `on_unmount`), an `on_click` value that is neither an action block nor a forwarded callback `prop`, an `action` type that is not the whole type of a `prop` (including on a `context` or inside `option<T>`), an initializer on a callback `prop`, or a callback used as a value or called in expression position |
+| `action.immutable` | An assignment to a `prop` (including a callback `prop`), a `derived` field, an `inject` field, an action block parameter, a loop variable or a pattern binding |
 | `internal.lowering` | An internal compiler error that should not occur; report it |
 | `io.entry` | JSON output only: the entry file cannot be read, is over 1 MiB, or is not UTF-8 |
 | `snapshot.component` | The entry file has no component (`snapshot`) |
@@ -1531,14 +1788,14 @@ Each command places different requirements on the analyzed graph:
 | Modules | Files on one dependency path (entry included) | 64 |
 | Modules | Import clauses processed per analysis | 4,096 |
 | Modules | Bytes per import path | 1,024 |
-| Style values | Dimensions, padding, radius, border width | finite, `0..=1,000,000` logical pixels |
+| Style values | Dimensions, padding, radius, border width, flex factors (`grow`, `shrink`) and bounds (`min_*`, `max_*`) | finite, `0..=1,000,000` (logical pixels for dimensions/bounds; factor for `grow`/`shrink`) |
 | Style values | Font size | finite, `> 0` after conversion to `f32`, `<= 10,000` logical pixels |
-| Types | Nesting of lists and records inside one another | 32 levels |
+| Types | Nesting of lists, options and records inside one another | 32 levels |
 | Values | Elements in one list | 65,536 |
-| Values | List elements and record fields in one value, counted at every nesting level | 65,536 |
-| Values | List elements and record fields that one program generation retains, in its instances and its stored record and context defaults together | 1,048,576 |
+| Values | List elements, record fields and `some` values in one value, counted at every nesting level | 65,536 |
+| Values | List elements, record fields and `some` values that one program generation retains, in its instances and its stored record and context defaults together | 1,048,576 |
 | Strings | Single evaluated plain literal or constructed template | 1 MiB of UTF-8 |
-| Strings | Retained strings per component instance, including strings inside lists and records | 4 MiB |
+| Strings | Retained strings per component instance, including strings inside lists, records and `some` values | 4 MiB |
 | Strings | Retained strings across all instances and stored record and context defaults of one program generation together | 16 MiB |
 | Instances | Live component instances per program generation (root, detached and provisional instances included) | 10,000 |
 | Instances | Component instance nesting depth (root at depth 1) | 256 |
@@ -1548,12 +1805,14 @@ Each command places different requirements on the analyzed graph:
 | Frame | Rendered built-in elements per frame | 20,000 |
 | Frame | Rendered built-in element nesting depth (root elements at depth 1) | 256 |
 | Frame | Label text per frame | 512 KiB |
+| Frame | Measured label size | finite, `0..=1,000,000` logical pixels per axis |
+| Frame | Distinct positive wrap widths measured per label occurrence per preparation | 16 (plus 2 pre-measures at natural and zero width = at most 18 host calls) |
 
-Retained string, list and record allocations—including values held by `for` keys, component loop bindings and the loop bindings held by the hit map—are charged once, when an instance first retains them or the generation stores them as record or context defaults, shared across later retentions at no extra cost, and released when no retained value refers to them any more. String bytes count toward that instance's budget and the generation's total; list elements and record fields count only toward the generation's total. During frame preparation, newly staged retentions are charged alongside the last submitted frame (with shared allocations charged once); an abandoned preparation releases the charges that only its staged state held, and a submission releases charges held only by the replaced frame. Memos are not staged: a surviving memo that computed from a staged binding keeps its value and charge until it recomputes or its instance is disposed. Record and context defaults are stored once per generation and count only toward the generation's totals. Dropping the generation releases its references to them, and each charge is released when the last retained reference to the allocation is dropped. Full budgets, enforcement locations and threat-model assumptions are listed in [Resource Budgets](threat-model.md#5-resource-budgets).
+Retained string, list, record and `some` allocations—including values held by `for` keys, component loop/pattern bindings and the loop/pattern bindings held by the hit map—are charged once, when an instance first retains them or the generation stores them as record or context defaults, shared across later retentions at no extra cost, and released when no retained value refers to them any more. String bytes count toward that instance's budget and the generation's total; list elements, record fields and `some` cells count only toward the generation's total. `none` and `theme` values are not allocations and count toward no budget. During frame preparation, newly staged retentions are charged alongside the last submitted frame (with shared allocations charged once); an abandoned preparation releases the charges that only its staged state held, and a submission releases charges held only by the replaced frame. Memos are not staged: a surviving memo that computed from a staged binding keeps its value and charge until it recomputes or its instance is disposed. Record and context defaults are stored once per generation and count only toward the generation's totals. Dropping the generation releases its references to them, and each charge is released when the last retained reference to the allocation is dropped. Full budgets, enforcement locations and threat-model assumptions are listed in [Resource Budgets](threat-model.md#5-resource-budgets).
 
 ## 13. Not Yet Implemented
 
-- **Planned in M3b**: `option<T>` values, host events, `TextInput`, `ScrollView`, focus and keyboard activation, theme tokens, and flex grow/shrink with width-aware text measurement.
+- **Planned in M3c**: host events for bound root `action` props, focus and keyboard activation, `TextInput`, `ScrollView`, the public embedding API, and the asynchronous host data bridge.
 - **Not scheduled**: block comments, exponent and leading-dot float literals, a string `+` operator, and an escape for literal `{name}`.
 - **Known gaps** (current behavior, not intended features):
   - repeated `view` blocks inside a component are accepted and their root elements are concatenated;

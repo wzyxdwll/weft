@@ -18,40 +18,57 @@ const GOLDEN_560X380_AFTER_CLICKS: &str =
     include_str!("testdata/counter_560x380_after_clicks.golden");
 const GOLDEN_320X240_INITIAL: &str = include_str!("testdata/counter_320x240_initial.golden");
 
-/// Deterministic font-independent text measurer matching `TextEngine::measure`'s whole-pixel
-/// output contract (`crates/weft-render/src/lib.rs`):
-/// - natural width = ceil(char_count * size * 0.5 (* 1.1 for bold or heavier)).max(1.0)
-/// - line height   = size * 1.25
-/// - if `max_width` is given and `natural_width > max_width`:
-///   width = floor(max_width) (whole pixels, no larger than `max_width`),
-///   height = ceil(ceil(natural_width / max_width) * line_height).max(line_height)
-/// - otherwise:
-///   width = natural_width,
-///   height = ceil(line_height).max(line_height).
+/// Deterministic font-independent word-based text measurer matching `TextEngine::measure`'s
+/// whole-pixel output contract (`crates/weft-render/src/lib.rs`) and RFC 0009:
+/// - character width `c = size * 0.5` (`* 1.1` for bold);
+/// - text split on single spaces: word of `n` chars is `n * c`, space is `c`;
+/// - `None`: one line, width `ceil(text_chars * c).max(1.0)`, height `ceil(size * 1.25)`;
+/// - `Some(w)`: greedy line filling (word that does not fit starts a new line, word wider than `w`
+///   takes a line of its own), width `ceil(widest_line).max(1.0)`, height `ceil(lines * size * 1.25)`;
+/// - `Some(0.0)`: one word per line, width `ceil(widest_word).max(1.0)`,
+///   height `ceil(words * size * 1.25)`.
 pub(super) fn fake_measure(
     text: &str,
     size: f32,
     weight: FontWeight,
     max_width: Option<f32>,
 ) -> Size {
-    let char_count = text.chars().count() as f32;
     let weight_factor = match weight {
         FontWeight::Regular | FontWeight::Medium => 1.0,
         FontWeight::Bold => 1.1,
     };
-    let natural_width = (char_count * size * 0.5 * weight_factor).ceil().max(1.0);
+    let char_w = size * 0.5 * weight_factor;
     let line_height = size * 1.25;
     match max_width {
-        Some(max) if max > 0.0 && natural_width > max => Size {
-            width: max.floor(),
-            height: ((natural_width / max).ceil() * line_height)
-                .ceil()
-                .max(line_height),
+        None => Size {
+            width: (text.chars().count() as f32 * char_w).ceil().max(1.0),
+            height: line_height.ceil(),
         },
-        _ => Size {
-            width: natural_width,
-            height: line_height.ceil().max(line_height),
-        },
+        Some(max) => {
+            let limit = max.max(0.0);
+            let mut lines = 1usize;
+            let mut line_w = 0.0_f32;
+            let mut max_line_w = 0.0_f32;
+            let mut has_word = false;
+            for word in text.split(' ') {
+                let word_w = word.chars().count() as f32 * char_w;
+                if !has_word {
+                    line_w = word_w;
+                    has_word = true;
+                } else if limit > 0.0 && line_w + char_w + word_w <= limit {
+                    line_w += char_w + word_w;
+                } else {
+                    max_line_w = max_line_w.max(line_w);
+                    lines += 1;
+                    line_w = word_w;
+                }
+            }
+            max_line_w = max_line_w.max(line_w);
+            Size {
+                width: max_line_w.ceil().max(1.0),
+                height: (lines as f32 * line_height).ceil(),
+            }
+        }
     }
 }
 
@@ -170,6 +187,7 @@ fn serialize_frame(list: &DisplayList, hit_buttons: &[HitButton]) -> String {
             }
             PaintCommand::DrawText {
                 rect,
+                wrap_width: _,
                 text,
                 font_size,
                 weight,
@@ -356,7 +374,7 @@ impl ParityValue {
             Value::Float(f) => Self::Float(f),
             Value::String(s) => Self::Str(s.as_str().to_owned()),
             Value::Bool(b) => Self::Bool(b),
-            Value::List(_) | Value::Record(_) => {
+            Value::Theme(_) | Value::List(_) | Value::Record(_) | Value::None | Value::Some(_) => {
                 panic!("the parity table covers scalar values only")
             }
         }

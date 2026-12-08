@@ -9,16 +9,17 @@ use std::sync::Arc;
 
 use weft_compiler::program::{
     Action, ActionId, ActionStmt, CallViewNode, Component, ComponentId, ContextId, FieldId,
-    LoopVarId, NodeId, PropArgValue, Provide, TemplatePart, TypedExpr, TypedExprKind,
+    LoopVarId, NodeId, PropArgValue, Provide, TemplatePart, ThemeId, ThemeMember, TypedExpr,
+    TypedExprKind,
 };
-use weft_compiler::{ExecutableProgram, Number, RecordId, ValueType};
+use weft_compiler::{ExecutableProgram, Number, RecordId, ThemeValues, ValueType};
 use weft_runtime::{Runtime, ScopeId, SignalId, UntypedSignalId};
 use weft_syntax::{CompareOp, FieldKind, LogicOp, UnaryOp};
 
 use crate::reload::MigrationContext;
 use crate::value::{
     check_list_len, check_value_size, Compound, EvalError, ExclusiveSlotRef, GenerationBudget,
-    SharedStr, StringMemoryBudget, Value, DEFAULT_MAX_INTERPOLATED_STRING_BYTES,
+    SharedStr, StringMemoryBudget, ThemeIdentity, Value, DEFAULT_MAX_INTERPOLATED_STRING_BYTES,
     DEFAULT_MAX_TOTAL_RETAINED_STRING_BYTES,
 };
 
@@ -285,7 +286,8 @@ impl Hash for LoopKey {
     }
 }
 
-/// One enclosing `for` iteration on a persistent [`LoopEnv`] chain.
+/// One enclosing `for` iteration or `if some(...)` pattern binding on a persistent [`LoopEnv`]
+/// chain. Pattern frames carry `key: None`, so they add nothing to instance or button-hit keys.
 #[derive(Debug)]
 struct LoopFrame {
     parent: Option<Rc<LoopFrame>>,
@@ -293,10 +295,11 @@ struct LoopFrame {
     item: RefCell<Value>,
     index_var: Option<LoopVarId>,
     index: i64,
-    key: RefCell<LoopKey>,
+    key: Option<RefCell<LoopKey>>,
 }
 
-/// Persistent `O(1)`-extendable chain of enclosing `for` iterations for an owner's view walk.
+/// Persistent `O(1)`-extendable chain of enclosing `for` iterations and `if some(...)` pattern
+/// bindings for an owner's view walk.
 ///
 /// When a retention charges an item or key for the first time, it writes the retained allocation
 /// back into the frame so later retentions in the same iteration share it at zero extra cost.
@@ -329,7 +332,21 @@ impl LoopEnv {
                 item: RefCell::new(item),
                 index_var,
                 index,
-                key: RefCell::new(key),
+                key: Some(RefCell::new(key)),
+            })),
+        }
+    }
+
+    /// Bind an `if some(var) = expr` pattern name without adding an identity key.
+    pub(crate) fn extend_pattern(&self, var: LoopVarId, value: Value) -> Self {
+        Self {
+            top: Some(Rc::new(LoopFrame {
+                parent: self.top.clone(),
+                item_var: var,
+                item: RefCell::new(value),
+                index_var: None,
+                index: 0,
+                key: None,
             })),
         }
     }
@@ -376,7 +393,7 @@ impl LoopEnv {
         }
         self.frames_outermost_first()
             .into_iter()
-            .map(|frame| frame.key.borrow().clone())
+            .filter_map(|frame| frame.key.as_ref().map(|k| k.borrow().clone()))
             .collect()
     }
 }
@@ -638,7 +655,9 @@ fn collect_expr_fields(expr: &TypedExpr, out: &mut Vec<FieldId>) {
         | TypedExprKind::Bool(_)
         | TypedExprKind::String(_)
         | TypedExprKind::ParamRead(_)
-        | TypedExprKind::LoopRead(_) => {}
+        | TypedExprKind::LoopRead(_)
+        | TypedExprKind::Theme(_)
+        | TypedExprKind::None => {}
         TypedExprKind::FieldRead(fid) => out.push(*fid),
         TypedExprKind::Binary { lhs, rhs, .. }
         | TypedExprKind::Compare { lhs, rhs, .. }
@@ -651,7 +670,10 @@ fn collect_expr_fields(expr: &TypedExpr, out: &mut Vec<FieldId>) {
         | TypedExprKind::FieldGet {
             target: operand, ..
         }
-        | TypedExprKind::ListLen(operand) => collect_expr_fields(operand, out),
+        | TypedExprKind::ListLen(operand)
+        | TypedExprKind::Some(operand)
+        | TypedExprKind::OptionIsSome(operand)
+        | TypedExprKind::OptionIsNone(operand) => collect_expr_fields(operand, out),
         TypedExprKind::Template(parts) => {
             for part in parts {
                 if let TemplatePart::Field { field, .. } = part {
@@ -688,6 +710,10 @@ fn collect_expr_fields(expr: &TypedExpr, out: &mut Vec<FieldId>) {
             collect_expr_fields(index, out);
             collect_expr_fields(item, out);
         }
+        TypedExprKind::OptionUnwrapOr { option, default } => {
+            collect_expr_fields(option, out);
+            collect_expr_fields(default, out);
+        }
     }
 }
 
@@ -699,7 +725,9 @@ fn collect_expr_loop_vars(expr: &TypedExpr, out: &mut Vec<LoopVarId>) {
         | TypedExprKind::Bool(_)
         | TypedExprKind::String(_)
         | TypedExprKind::FieldRead(_)
-        | TypedExprKind::ParamRead(_) => {}
+        | TypedExprKind::ParamRead(_)
+        | TypedExprKind::Theme(_)
+        | TypedExprKind::None => {}
         TypedExprKind::LoopRead(var) => out.push(*var),
         TypedExprKind::Binary { lhs, rhs, .. }
         | TypedExprKind::Compare { lhs, rhs, .. }
@@ -712,7 +740,10 @@ fn collect_expr_loop_vars(expr: &TypedExpr, out: &mut Vec<LoopVarId>) {
         | TypedExprKind::FieldGet {
             target: operand, ..
         }
-        | TypedExprKind::ListLen(operand) => collect_expr_loop_vars(operand, out),
+        | TypedExprKind::ListLen(operand)
+        | TypedExprKind::Some(operand)
+        | TypedExprKind::OptionIsSome(operand)
+        | TypedExprKind::OptionIsNone(operand) => collect_expr_loop_vars(operand, out),
         TypedExprKind::Template(parts) => {
             for part in parts {
                 if let TemplatePart::Loop { var, .. } = part {
@@ -748,6 +779,10 @@ fn collect_expr_loop_vars(expr: &TypedExpr, out: &mut Vec<LoopVarId>) {
             collect_expr_loop_vars(list, out);
             collect_expr_loop_vars(index, out);
             collect_expr_loop_vars(item, out);
+        }
+        TypedExprKind::OptionUnwrapOr { option, default } => {
+            collect_expr_loop_vars(option, out);
+            collect_expr_loop_vars(default, out);
         }
     }
 }
@@ -793,6 +828,8 @@ fn action_reads_loop_vars(action: &Action) -> bool {
 pub(crate) struct RecordDefaults {
     /// Indexed by record, then by field. `None` for a field without a default.
     fields: Vec<Box<[Option<Value>]>>,
+    /// Theme identities of the program generation, indexed by `ThemeId`.
+    themes: Box<[ThemeIdentity]>,
     #[cfg(test)]
     eval_count: usize,
 }
@@ -807,12 +844,21 @@ impl RecordDefaults {
         string_budget: &StringMemoryBudget,
     ) -> Result<Self, String> {
         let types = program.types();
+        let themes = program
+            .themes()
+            .iter()
+            .map(|theme| ThemeIdentity {
+                file: theme.file_arc().cloned(),
+                name: Arc::from(theme.name()),
+            })
+            .collect();
         let mut defaults = Self {
             fields: types
                 .records()
                 .iter()
                 .map(|record| vec![None; record.fields().len()].into_boxed_slice())
                 .collect(),
+            themes,
             #[cfg(test)]
             eval_count: 0,
         };
@@ -856,6 +902,13 @@ impl RecordDefaults {
             .get(record.index())
             .map(|fields| &**fields)
             .ok_or_else(|| EvalError::Runtime("unknown record type".to_string()))
+    }
+
+    fn theme(&self, id: ThemeId) -> Result<ThemeIdentity, EvalError> {
+        self.themes
+            .get(id.index())
+            .cloned()
+            .ok_or_else(|| EvalError::Runtime(format!("unknown theme `{id}`")))
     }
 }
 
@@ -943,6 +996,7 @@ fn default_value(ty: ValueType, defaults: &RecordDefaults) -> Result<Option<Valu
         ValueType::String => Value::String(SharedStr::empty()),
         ValueType::Bool => Value::Bool(false),
         ValueType::List(_) => Value::List(Compound::new(Vec::new(), 0)),
+        ValueType::Option(_) => Value::None,
         ValueType::Record(record) => {
             let stored: Option<Vec<Value>> = defaults.of(record)?.iter().cloned().collect();
             let Some(items) = stored else {
@@ -952,7 +1006,7 @@ fn default_value(ty: ValueType, defaults: &RecordDefaults) -> Result<Option<Valu
             check_value_size(size)?;
             Value::Record(Compound::new(items, size))
         }
-        ValueType::Action(_) => return Ok(None),
+        ValueType::Action(_) | ValueType::Theme => return Ok(None),
     }))
 }
 
@@ -975,6 +1029,9 @@ enum MemoExprSource {
     Provide {
         component_id: ComponentId,
         provide_index: usize,
+    },
+    Theme {
+        component_id: ComponentId,
     },
 }
 
@@ -1025,6 +1082,11 @@ impl MemoCalculation {
                 .provides()
                 .get(provide_index)
                 .map(Provide::expr),
+            MemoExprSource::Theme { component_id } => self
+                .program
+                .component(component_id)
+                .theme()
+                .map(ThemeMember::expr),
         }
     }
 
@@ -1044,7 +1106,14 @@ impl MemoCalculation {
             }
             match rt.get(id).as_ref().ok()? {
                 Value::String(s) => Some(s.as_str().len()),
-                scalar => Some(scalar.to_string().len()),
+                Value::Int(v) => Some(v.to_string().len()),
+                Value::Float(v) => Some(v.to_string().len()),
+                Value::Bool(v) => Some(v.to_string().len()),
+                Value::Theme(_)
+                | Value::List(_)
+                | Value::Record(_)
+                | Value::None
+                | Value::Some(_) => None,
             }
         };
         let lookup_loop = |var: LoopVarId| {
@@ -1079,6 +1148,7 @@ pub(crate) struct Instance {
     pub(crate) loop_bindings: Box<[(LoopVarId, SignalCell)]>,
     pub(crate) callbacks: Vec<Option<CallbackBinding>>,
     pub(crate) providers: ProviderTable,
+    pub(crate) theme_source: Option<SignalCell>,
     pub(crate) rendering_parent: Option<InstanceId>,
     pub(crate) owner: Option<InstanceId>,
     pub(crate) call_node: Option<NodeId>,
@@ -1140,6 +1210,8 @@ pub struct LiveComponent {
     /// Shared empty provider table for the root instance (and any descendant chain that provides
     /// nothing).
     empty_providers: ProviderTable,
+    /// Resolved token tables of every theme declared in this generation, keyed by identity.
+    theme_values: HashMap<ThemeIdentity, ThemeValues>,
     /// Reactive epoch bumped whenever tracked string or cell memory is released in this
     /// generation, allowing quota-failed memos across all instances to re-evaluate once space
     /// frees up.
@@ -1197,6 +1269,27 @@ impl LiveComponent {
     ) -> Option<(InstanceId, NodeId)> {
         let inst = self.instances.get(instance_id);
         Some((inst.owner?, inst.call_node?))
+    }
+
+    /// Resolve the active theme identity (or `None` for the built-in theme) and token values of
+    /// `instance_id`.
+    pub(crate) fn active_theme(
+        &mut self,
+        instance_id: InstanceId,
+    ) -> Result<(Option<ThemeIdentity>, ThemeValues), String> {
+        let Some(sig_id) = self.instances.get(instance_id).theme_source else {
+            return Ok((None, ThemeValues::BUILTIN));
+        };
+        let value = self.eval_with_reclaim(instance_id, |rt, _, _, _| rt.get(sig_id).clone())?;
+        let Value::Theme(identity) = value else {
+            return Err(format!("active theme expected `theme`, found `{value}`"));
+        };
+        let values = self
+            .theme_values
+            .get(&identity)
+            .copied()
+            .ok_or_else(|| format!("unknown active theme `{}`", identity.name))?;
+        Ok((Some(identity), values))
     }
 
     pub(crate) fn has_open_preparation(&self) -> bool {
@@ -1416,6 +1509,12 @@ impl LiveComponent {
             &defaults,
         )?);
         let empty_providers = Rc::new(HashMap::new());
+        let theme_values: HashMap<ThemeIdentity, ThemeValues> = defaults
+            .themes
+            .iter()
+            .zip(program.themes())
+            .map(|(identity, theme)| (identity.clone(), *theme.values()))
+            .collect();
         let component_keys: Box<[ComponentKey]> = program
             .components()
             .iter()
@@ -1440,6 +1539,7 @@ impl LiveComponent {
             defaults,
             context_defaults,
             empty_providers,
+            theme_values,
             quota_epoch,
             last_synced_release_epoch,
             #[cfg(test)]
@@ -1539,14 +1639,17 @@ impl LiveComponent {
             return Ok(Box::new([]));
         }
         let frames = env.frames_outermost_first();
-        let mut keys = Vec::with_capacity(frames.len());
+        let mut keys = Vec::new();
         for frame in frames {
-            let raw = frame.key.borrow().clone();
+            let Some(key_cell) = frame.key.as_ref() else {
+                continue;
+            };
+            let raw = key_cell.borrow().clone();
             let retained = if raw.is_already_retained() {
                 raw
             } else {
                 let retained = self.retain_key_with_reclaim(budget, raw.clone())?;
-                *frame.key.borrow_mut() = retained.clone();
+                *key_cell.borrow_mut() = retained.clone();
                 if let (LoopKey::String(old_k), LoopKey::String(new_k)) = (&raw, &retained) {
                     let mut item = frame.item.borrow_mut();
                     if matches!(&*item, Value::String(s) if s.ptr_eq(old_k)) {
@@ -1581,9 +1684,11 @@ impl LiveComponent {
         let retained = self.retain_value_with_reclaim(budget, raw.clone())?;
         *frame.item.borrow_mut() = retained.clone();
         if let (Value::String(old_s), Value::String(new_s)) = (&raw, &retained) {
-            let mut key = frame.key.borrow_mut();
-            if matches!(&*key, LoopKey::String(k) if k.ptr_eq(old_s)) {
-                *key = LoopKey::String(new_s.clone());
+            if let Some(key_cell) = frame.key.as_ref() {
+                let mut key = key_cell.borrow_mut();
+                if matches!(&*key, LoopKey::String(k) if k.ptr_eq(old_s)) {
+                    *key = LoopKey::String(new_s.clone());
+                }
             }
         }
         Ok(retained)
@@ -1787,6 +1892,8 @@ impl LiveComponent {
             || Rc::clone(&self.empty_providers),
             |pid| Rc::clone(&self.instances.get(pid).providers),
         );
+        let parent_theme_source =
+            rendering_parent.and_then(|pid| self.instances.get(pid).theme_source);
         let quota_epoch = self.quota_epoch;
         let existing_string_memos = &self.string_memos;
         let generation = &self.string_budget.generation;
@@ -2264,7 +2371,71 @@ impl LiveComponent {
                 Rc::new(table)
             };
 
-            // 4. Verify all passed-prop, derived, and provide memos initialized without error.
+            let own_theme_memo = match comp.theme() {
+                Some(theme_member) => {
+                    let mut dep_fields = Vec::new();
+                    collect_expr_fields(theme_member.expr(), &mut dep_fields);
+                    dep_fields.sort_unstable();
+                    dep_fields.dedup();
+                    let mut dep_signals = Vec::with_capacity(dep_fields.len());
+                    let mut static_dep_ids = Vec::with_capacity(dep_fields.len());
+                    for dep_field_id in dep_fields {
+                        let Some(handle) = signal_slots[dep_field_id.index()] else {
+                            return Err(format!(
+                                "theme of component `{}` depends on uninitialized field `{}`",
+                                comp.name(),
+                                comp.field(dep_field_id).name()
+                            ));
+                        };
+                        dep_signals.push((dep_field_id, handle));
+                        static_dep_ids.push(handle.untyped());
+                    }
+                    let budget_clone = instance_budget.clone();
+                    let calculation = Rc::new(MemoCalculation {
+                        program: Arc::clone(&program),
+                        defaults: Arc::clone(&defaults),
+                        source: MemoExprSource::Theme { component_id },
+                        inputs: dep_signals.into_boxed_slice(),
+                        loop_inputs: Box::new([]),
+                        cached_string: RefCell::new(None),
+                    });
+                    let calc = Rc::clone(&calculation);
+                    let memo_id = rt.create_memo_with_deps(&static_dep_ids, move |rt| {
+                        let res = match calc.expr() {
+                            Some(expr) => eval_expr(
+                                expr,
+                                rt,
+                                calc.inputs.as_ref(),
+                                &[],
+                                &NoLoops,
+                                &budget_clone,
+                                &calc.defaults,
+                            )
+                            .and_then(|v| match v {
+                                Value::Theme(id) => Ok(Value::Theme(id)),
+                                other => Err(EvalError::Runtime(format!(
+                                    "theme member expected `theme`, found `{other}`"
+                                ))),
+                            }),
+                            None => Err(EvalError::Runtime(
+                                "theme expression is missing".to_string(),
+                            )),
+                        };
+                        if res.as_ref().is_err_and(EvalError::is_retained_quota) {
+                            for &(_, dep_id) in calc.inputs.iter() {
+                                let _ = rt.get(dep_id);
+                            }
+                            let _ = rt.get(quota_epoch);
+                        }
+                        res
+                    });
+                    Some(memo_id)
+                }
+                None => None,
+            };
+            let theme_source = own_theme_memo.or(parent_theme_source);
+
+            // 4. Verify all passed-prop, derived, provide, and theme memos initialized without error.
             let mut pull_memo = |id: SignalCell| -> Result<(), EvalError> {
                 let mut waves = 0_usize;
                 let mut candidates = Vec::new();
@@ -2323,12 +2494,26 @@ impl LiveComponent {
                     ));
                 }
             }
+            if let Some(memo_id) = own_theme_memo {
+                if let Err(err) = pull_memo(memo_id) {
+                    return Err(format!(
+                        "theme of component `{}` failed: {err}",
+                        comp.name()
+                    ));
+                }
+            }
 
-            Ok((signal_slots, loop_bindings, callbacks, child_providers))
+            Ok((
+                signal_slots,
+                loop_bindings,
+                callbacks,
+                child_providers,
+                theme_source,
+            ))
         });
 
         match init_result {
-            Ok((signals, loop_bindings, callbacks, providers)) => {
+            Ok((signals, loop_bindings, callbacks, providers, theme_source)) => {
                 self.string_memos.extend(new_string_memos);
                 #[cfg(test)]
                 if is_root {
@@ -2342,6 +2527,7 @@ impl LiveComponent {
                     loop_bindings,
                     callbacks,
                     providers,
+                    theme_source,
                     rendering_parent,
                     owner,
                     call_node,
@@ -2954,6 +3140,7 @@ fn eval_expr(
             .cloned()
             .ok_or_else(|| EvalError::Runtime(format!("undefined parameter `{param_id}`"))),
         TypedExprKind::LoopRead(loop_var_id) => loops.lookup_loop(*loop_var_id, runtime),
+        TypedExprKind::Theme(theme_id) => Ok(Value::Theme(defaults.theme(*theme_id)?)),
         TypedExprKind::Binary { op, lhs, rhs } => {
             let l = eval_expr(
                 lhs,
@@ -3273,6 +3460,101 @@ fn eval_expr(
             items[index] = item;
             Ok(Value::List(Compound::new(items, size)))
         }
+        TypedExprKind::None => Ok(Value::None),
+        TypedExprKind::Some(inner) => {
+            let value = eval_expr(
+                inner,
+                runtime,
+                signals,
+                params,
+                loops,
+                string_budget,
+                defaults,
+            )?;
+            let size = 1usize.saturating_add(value.size());
+            check_value_size(size)?;
+            Ok(Value::Some(Compound::new(vec![value], size)))
+        }
+        TypedExprKind::OptionIsSome(option) => match eval_option(
+            option,
+            runtime,
+            signals,
+            params,
+            loops,
+            string_budget,
+            defaults,
+        )? {
+            Some(_) => Ok(Value::Bool(true)),
+            None => Ok(Value::Bool(false)),
+        },
+        TypedExprKind::OptionIsNone(option) => match eval_option(
+            option,
+            runtime,
+            signals,
+            params,
+            loops,
+            string_budget,
+            defaults,
+        )? {
+            Some(_) => Ok(Value::Bool(false)),
+            None => Ok(Value::Bool(true)),
+        },
+        TypedExprKind::OptionUnwrapOr { option, default } => match eval_option(
+            option,
+            runtime,
+            signals,
+            params,
+            loops,
+            string_budget,
+            defaults,
+        )? {
+            Some(inner) => Ok(inner),
+            None => eval_expr(
+                default,
+                runtime,
+                signals,
+                params,
+                loops,
+                string_budget,
+                defaults,
+            ),
+        },
+    }
+}
+
+/// Evaluate an operand that the compiler has typed as an option.
+fn eval_option(
+    operand: &TypedExpr,
+    runtime: &mut Runtime,
+    signals: &(impl SignalLookup + ?Sized),
+    params: &[Value],
+    loops: &(impl LoopLookup + ?Sized),
+    string_budget: &StringMemoryBudget,
+    defaults: &RecordDefaults,
+) -> Result<Option<Value>, EvalError> {
+    match eval_expr(
+        operand,
+        runtime,
+        signals,
+        params,
+        loops,
+        string_budget,
+        defaults,
+    )? {
+        Value::None => Ok(None),
+        Value::Some(cells) => cells
+            .items()
+            .first()
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| EvalError::Runtime("malformed `some` value".to_string())),
+        Value::Theme(id) => Err(EvalError::Runtime(format!(
+            "expected an option, found `<theme {}>`",
+            id.name
+        ))),
+        other => Err(EvalError::Runtime(format!(
+            "expected an option, found `{other}`"
+        ))),
     }
 }
 
@@ -3415,14 +3697,23 @@ fn apply_comparison<T: PartialOrd + ?Sized>(op: CompareOp, a: &T, b: &T) -> bool
 fn compare_values(op: CompareOp, l: &Value, r: &Value) -> Result<bool, EvalError> {
     let equality = matches!(op, CompareOp::Eq | CompareOp::Ne);
     match (l, r) {
-        (Value::List(a), Value::List(b)) | (Value::Record(a), Value::Record(b)) if equality => {
+        (Value::List(a), Value::List(b))
+        | (Value::Record(a), Value::Record(b))
+        | (Value::Some(a), Value::Some(b))
+            if equality =>
+        {
             Ok((a == b) == (op == CompareOp::Eq))
+        }
+        (Value::None, Value::None) if equality => Ok(op == CompareOp::Eq),
+        (Value::None, Value::Some(_)) | (Value::Some(_), Value::None) if equality => {
+            Ok(op == CompareOp::Ne)
         }
         (Value::Int(a), Value::Int(b)) => Ok(apply_comparison(op, a, b)),
         (Value::String(a), Value::String(b)) if equality => {
             Ok(apply_comparison(op, a.as_str(), b.as_str()))
         }
         (Value::Bool(a), Value::Bool(b)) if equality => Ok(apply_comparison(op, a, b)),
+        (Value::Theme(a), Value::Theme(b)) if equality => Ok((a == b) == (op == CompareOp::Eq)),
         _ => match (l.number(), r.number()) {
             (Some(a), Some(b)) => Ok(apply_comparison(op, &a.as_f64(), &b.as_f64())),
             _ => Err(EvalError::Runtime(format!(

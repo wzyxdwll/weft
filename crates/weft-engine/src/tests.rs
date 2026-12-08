@@ -734,30 +734,31 @@ fn wrapped_labels_follow_their_padded_width_and_reactive_parent() {
         }
     }"#;
     let analysis = analyze_source(src);
+    let codes: Vec<&str> = analysis.diagnostics.iter().map(|d| d.code).collect();
     assert!(
-        analysis.diagnostics.is_empty(),
-        "{:?}",
-        analysis.diagnostics
+        codes.is_empty(),
+        "unexpected diagnostics: {}",
+        codes.join(", ")
     );
     let mut live = live_from(analysis).unwrap();
     let viewport = Size {
         width: 400.0,
         height: 300.0,
     };
-    for (parent_width, auto_height) in [(64.0, 20.0), (160.0, 10.0)] {
-        let mut remeasured = Vec::new();
-        let (list, hits) = build_frame(&mut live, viewport, None, None, |text, _, _, limit| {
-            let natural = text.len() as f32 * 8.0;
-            if let Some(width) = limit {
-                assert_eq!(width, 56.0);
-                remeasured.push(text.to_owned());
-            }
-            let width = limit.unwrap_or(natural);
-            Size {
-                width: width.min(natural),
-                height: (natural / width).ceil() * 10.0,
-            }
-        })
+    for (parent_width, auto_height) in [(64.0, 40.0), (160.0, 20.0)] {
+        let mut height_queries = Vec::new();
+        let (list, hits) = build_frame(
+            &mut live,
+            viewport,
+            None,
+            None,
+            |text, size, weight, limit| {
+                if let Some(width) = limit.filter(|&w| w > 0.0) {
+                    height_queries.push((text.to_owned(), width));
+                }
+                baseline_tests::fake_measure(text, size, weight, limit)
+            },
+        )
         .unwrap();
         let text_boxes: Vec<_> = list
             .commands()
@@ -768,25 +769,41 @@ fn wrapped_labels_follow_their_padded_width_and_reactive_parent() {
             })
             .collect();
         let [auto, fixed, button, next, short, empty] = text_boxes[..] else {
-            panic!("expected six labels, got {text_boxes:?}");
+            panic!("expected six labels, got {}", text_boxes.len());
         };
         assert_eq!((auto.width, auto.height), (parent_width - 8.0, auto_height));
-        assert_eq!((fixed.width, fixed.height), (56.0, 20.0));
+        assert_eq!((fixed.width, fixed.height), (56.0, 40.0));
         assert_eq!(fixed.y, auto.y + auto.height + 4.0);
         assert_eq!(button, hits[0].rect.inset(4.0, 2.0));
-        assert_eq!((button.width, button.height), (56.0, 20.0));
+        assert_eq!((button.width, button.height), (56.0, 40.0));
         assert_eq!(hits[0].rect.y, fixed.y + fixed.height + 2.0);
         assert_eq!(next.y, hits[0].rect.y + hits[0].rect.height);
         assert_eq!(hit_test_buttons(&hits, button.x, next.y - 1.0), Some(0));
         assert_eq!(hit_test_buttons(&hits, button.x, next.y), None);
         assert_eq!(short.height, 8.0);
         assert_eq!(empty.width, 0.0);
-        let expected: &[&str] = if parent_width == 64.0 {
-            &["auto text", "fixed text", "save file"]
+        // Zero content width takes the pre-measured `Some(0.0)` height (2 words = 40px) without
+        // a positive-width callback.
+        assert_eq!(empty.height, 40.0);
+        let expected: &[(&str, f32)] = if parent_width == 64.0 {
+            &[
+                ("auto text", 56.0),
+                ("fixed text", 56.0),
+                ("save file", 56.0),
+                ("fixed height", 32.0),
+            ]
         } else {
-            &["fixed text", "save file"]
+            &[
+                ("fixed text", 56.0),
+                ("save file", 56.0),
+                ("fixed height", 32.0),
+            ]
         };
-        assert_eq!(remeasured, expected);
+        let actual: Vec<(&str, f32)> = height_queries
+            .iter()
+            .map(|(t, w)| (t.as_str(), *w))
+            .collect();
+        assert_eq!(actual, expected);
         live.run_action(hits[0].action.unwrap()).unwrap();
     }
 }
@@ -1253,6 +1270,8 @@ fn frame_text_budget_counts_shared_text_and_button_uses_before_measure() {
     let mut three_live = live_from(three_an).unwrap();
     assert_eq!(three_live.string_budget.retained(), 32);
     let measure_calls = Cell::new(0usize);
+    let natural_calls = Cell::new(0usize);
+    let zero_calls = Cell::new(0usize);
     let err = build_frame_with_text_budget(
         &mut three_live,
         vp,
@@ -1261,15 +1280,20 @@ fn frame_text_budget_counts_shared_text_and_button_uses_before_measure() {
         64,
         |text, size, weight, width| {
             measure_calls.set(measure_calls.get() + 1);
+            match width {
+                None => natural_calls.set(natural_calls.get() + 1),
+                Some(0.0) => zero_calls.set(zero_calls.get() + 1),
+                Some(_) => {}
+            }
             dummy_measure(text, size, weight, width)
         },
     )
     .unwrap_err();
     assert!(err.contains("frame text presentation budget"), "{err}");
     assert_eq!(
-        measure_calls.get(),
-        2,
-        "3rd element must fail before invoking measure_text"
+        (measure_calls.get(), natural_calls.get(), zero_calls.get()),
+        (4, 2, 2),
+        "each accepted label makes natural + zero-width pre-measures; 3rd element must fail before measure_text"
     );
 
     // 3. Multi-byte UTF-8 text ("中文测试" = 12 UTF-8 bytes) + coordinator preserves old
@@ -2127,7 +2151,12 @@ fn production_redraw_syncs_dpi_before_zero_size_and_device_recovery() {
             }
         }
 
-        fn present_frame(&mut self, _: &DisplayList, _: f64) -> Result<FrameStatus, String> {
+        fn present_frame(
+            &mut self,
+            _: &DisplayList,
+            _: Color,
+            _: f64,
+        ) -> Result<FrameStatus, String> {
             self.present_calls += 1;
             self.present_result.clone()
         }

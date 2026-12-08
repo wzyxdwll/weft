@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **Experimental prototype · M0–M3a**. Desktop GPU examples include a two-file counter and a three-file checklist. M3a adds components with props, callbacks and slots, `if`/`else` and keyed `for`, records and lists, contexts, lifecycle hooks, and expression operators. The compiler validates the module graph, resolves style inheritance and imports, and produces an executable program; a windowless engine evaluates it with scoped Signals and Taffy, and Vello paints the native window.
+> **Experimental prototype · M0–M3b**. Desktop GPU examples include a two-file counter and a three-file checklist. M3a adds components with props, callbacks and slots, `if`/`else` and keyed `for`, records and lists, contexts, lifecycle hooks, and expression operators; M3b adds `option<T>` values, flex sizing with width-aware text wrapping, and theme tokens with a reactive theme member. The compiler validates the module graph, resolves style inheritance and imports, and produces an executable program; a windowless engine evaluates it with scoped Signals and Taffy, and Vello paints the native window.
 
 **Weft** is an open-source (**MIT OR Apache-2.0**) effort to build a **GPU-first declarative UI framework** and dedicated **`.wf` UI language** in **Rust**, targeting desktop productivity tools, data-intensive software, and cross-platform apps.
 
@@ -35,13 +35,13 @@ cargo run --locked -p weft-cli -- ast examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
 
-The counter's view and click actions live in [app.wf](examples/counter/app.wf), with colors, borders and spacing in [styles.wf](examples/counter/styles.wf). The checklist spans [app.wf](examples/checklist/app.wf), [widgets.wf](examples/checklist/widgets.wf) and [styles.wf](examples/checklist/styles.wf): try toggling, removing and adding tasks, clicking `Hide Done` / `Show All` to watch the mounted and unmounted row counters update, and clicking `Scope: Work` to switch the context badge injected into every row. `check`, `ir`, `snapshot` and `run` validate the entry and its dependencies. `ast` shows the syntax tree of the named file.
+The counter's view and click actions live in [app.wf](examples/counter/app.wf), with colors, borders and spacing in [styles.wf](examples/counter/styles.wf). The checklist spans [app.wf](examples/checklist/app.wf), [widgets.wf](examples/checklist/widgets.wf) and [styles.wf](examples/checklist/styles.wf): try toggling, removing and adding tasks, clicking `Hide Done` / `Show All` to watch the mounted and unmounted row counters update, and clicking `Scope: Work` to switch the context badge injected into every row. Click `Light Theme` / `Dark Theme` to switch themes without unmounting rows, click a task title to show the selected task through an `option`, and narrow the window to watch long task titles wrap cleanly inside their rows. `check`, `ir`, `snapshot` and `run` validate the entry and its dependencies. `ast` shows the syntax tree of the named file.
 
 **Current scope**
 
 - The four elements are `Column`, `Row`, `Text` and `Button`. Each redraw reads resolved styles and reactive values and rebuilds the layout tree and display list.
 - The M2a and M2b implementations passed Windows, Ubuntu, macOS and Rust 1.89 MSRV CI. Native GPU validation of both examples runs locally on Windows x64. [M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
-- In `weft dev`, click +1 and change the card background in `styles.wf`. The window repaints with the current count. An invalid save prints a file diagnostic and the buttons keep working. M2.5 moved execution onto the validated program and a windowless `weft-engine` crate, without changing the language or the visuals. M3a added component composition, slots, control flow, records, lists, callbacks, contexts and lifecycle hooks; M3b covers `option<T>` values, host events, input, scrolling and themes. See the [roadmap](ROADMAP.md).
+- In `weft dev`, click +1 and change the card background in `styles.wf`. The window repaints with the current count. An invalid save prints a file diagnostic and the buttons keep working. M2.5 moved execution onto the validated program and a windowless `weft-engine` crate, without changing the language or the visuals. M3a added component composition, slots, control flow, records, lists, callbacks, contexts and lifecycle hooks, and M3b added `option<T>` values, flex sizing with width-aware text wrapping, and theme tokens; M3c covers focus and keyboard activation, `TextInput`, `ScrollView`, host events and the asynchronous data bridge. See the [roadmap](ROADMAP.md).
 
 ## Headless debugging
 
@@ -152,7 +152,7 @@ weft/
 │   ├── language.md / language.zh-CN.md
 │   ├── threat-model.md / threat-model.zh-CN.md
 │   ├── benchmarks/      # Recorded hot-reload timing samples
-│   └── rfcs/            # README.md, 0000-template.md, RFCs 0001–0007
+│   └── rfcs/            # README.md, 0000-template.md, RFCs 0001–0009
 ├── AGENTS.md            # Shared engineering guidelines for AI/human contributors
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md

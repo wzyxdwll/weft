@@ -5,12 +5,13 @@ use weft_compiler::program::{
     Action, ActionId, ActionParam, ActionStmt, Align, Assignment, BindingId, CallViewNode,
     Component, ComponentId, ElementViewNode, ExecutableProgram, Field, FieldId, ForViewNode,
     IfBranch, IfViewNode, Invocation, LoopVar, LoopVarId, NodeId, NodeLength, NodeStyle,
-    OutletViewNode, ParamId, PropArg, PropArgValue, SlotContent, StyleBinding, TemplatePart,
-    TypedExpr, TypedExprKind, ViewNode, ViewNodeKind,
+    OutletViewNode, ParamId, PropArg, PropArgValue, SlotContent, StyleBinding, TemplatePart, Theme,
+    ThemeEntry, ThemeId, ThemeMember, TypedExpr, TypedExprKind, ViewNode, ViewNodeKind,
 };
 use weft_compiler::{
     analyze_entry, analyze_entry_with_style_sources, analyze_file, analyze_module, analyze_source,
-    BuiltinElement, MemoryResolver, Number, StyleProperty, ValueType,
+    BuiltinElement, MemoryResolver, Number, StyleColor, StyleNumber, StyleProperty, ThemeToken,
+    ThemeTokenKind, ThemeTokenSpec, ThemeTokenValue, ThemeValues, ValueType,
 };
 use weft_syntax::{BinOp, FieldKind, Span, UnaryOp};
 
@@ -32,7 +33,9 @@ fn expr_mentions_field(expr: &TypedExpr, target: FieldId) -> bool {
         | TypedExprKind::Bool(_)
         | TypedExprKind::String(_)
         | TypedExprKind::ParamRead(_)
-        | TypedExprKind::LoopRead(_) => false,
+        | TypedExprKind::LoopRead(_)
+        | TypedExprKind::Theme(_)
+        | TypedExprKind::None => false,
         TypedExprKind::FieldRead(id) => *id == target,
         TypedExprKind::Binary { lhs, rhs, .. }
         | TypedExprKind::Compare { lhs, rhs, .. }
@@ -70,6 +73,12 @@ fn expr_mentions_field(expr: &TypedExpr, target: FieldId) -> bool {
                 || expr_mentions_field(index, target)
                 || expr_mentions_field(item, target)
         }
+        TypedExprKind::Some(inner)
+        | TypedExprKind::OptionIsSome(inner)
+        | TypedExprKind::OptionIsNone(inner) => expr_mentions_field(inner, target),
+        TypedExprKind::OptionUnwrapOr { option, default } => {
+            expr_mentions_field(option, target) || expr_mentions_field(default, target)
+        }
     }
 }
 
@@ -100,6 +109,7 @@ fn eval_numeric_ir(expr: &TypedExpr) -> Result<Number, &'static str> {
         | TypedExprKind::FieldRead(_)
         | TypedExprKind::ParamRead(_)
         | TypedExprKind::LoopRead(_)
+        | TypedExprKind::Theme(_)
         | TypedExprKind::Template(_)
         | TypedExprKind::List(_)
         | TypedExprKind::Record { .. }
@@ -108,7 +118,12 @@ fn eval_numeric_ir(expr: &TypedExpr) -> Result<Number, &'static str> {
         | TypedExprKind::ListLen(_)
         | TypedExprKind::ListAppend { .. }
         | TypedExprKind::ListRemoveAt { .. }
-        | TypedExprKind::ListSetAt { .. } => Err("non-numeric constant expression"),
+        | TypedExprKind::ListSetAt { .. }
+        | TypedExprKind::None
+        | TypedExprKind::Some(_)
+        | TypedExprKind::OptionIsSome(_)
+        | TypedExprKind::OptionIsNone(_)
+        | TypedExprKind::OptionUnwrapOr { .. } => Err("non-numeric constant expression"),
     }
 }
 
@@ -150,6 +165,17 @@ fn executable_program_and_all_ir_types_are_send_sync_static() {
     assert_send_sync_static::<ViewNode>();
     assert_send_sync_static::<Field>();
     assert_send_sync_static::<Component>();
+    assert_send_sync_static::<ThemeId>();
+    assert_send_sync_static::<ThemeEntry>();
+    assert_send_sync_static::<Theme>();
+    assert_send_sync_static::<ThemeMember>();
+    assert_send_sync_static::<ThemeToken>();
+    assert_send_sync_static::<ThemeTokenKind>();
+    assert_send_sync_static::<ThemeTokenSpec>();
+    assert_send_sync_static::<ThemeTokenValue>();
+    assert_send_sync_static::<ThemeValues>();
+    assert_send_sync_static::<StyleColor>();
+    assert_send_sync_static::<StyleNumber>();
 }
 
 // ============================================================================

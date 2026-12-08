@@ -1,0 +1,27 @@
+program file=app.wf runnable=c0
+context x0 fallback: theme file=app.wf @89..120 = t1:theme@115..120
+theme t0 pub dark file=themes.wf @0..80
+  token window_bg = #111111ff @19..34
+  token text = #f8fafcff @37..50
+  token gap = 12 @53..60
+  token font_size = 14.5 @63..78
+theme t1 light file=app.wf @36..88
+  token window_bg = #ffffffff @52..70
+  token text = #111111ff @73..86
+component c0 App @121..530
+  field f0 state current: theme @139..166 = t0:theme@162..166
+  field f1 inject fallback: theme @169..184 from x0
+  field f2 derived is_dark: bool @187..220 deps=[f0] = (f0:theme@205..212 == t0:theme@216..220):bool@205..220
+  provide x0 fallback = f0:theme@242..249 @223..249
+  theme = f0:theme@260..267 @252..267
+  derived_order [f2]
+  action a0 @425..444 [f0 = t1:theme@437..442 @427..442]
+  node n0 view[0] Column @281..524 style={padding_x=theme.button_padding, padding_y=theme.button_padding, bg=theme.surface, radius=theme.button_radius, border=(theme.gap, theme.border), max_width=theme.gap}
+    node n1 view[0].0 Text @306..363 label=template([f2@313..320]):string@311..322 style={size=theme.font_size, color=theme.text}
+    node n2 call c1 Panel site=0 @370..391 args=[f0(skin)=f1:theme@382..390 @376..390]
+    node n3 view[0].2 Button @398..518 label="Switch":string@405..413 on_click=a0 style={bg=theme.accent, hover_bg=theme.button_hover_bg, border=(1, theme.border)}
+component c1 Panel @531..615
+  field f0 prop skin: theme @551..567 = default
+  theme = f0:theme@578..582 @570..582
+  derived_order []
+  node n0 view[0] Text @596..609 label="panel":string@601..608 style={}

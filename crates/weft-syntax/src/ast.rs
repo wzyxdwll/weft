@@ -4,6 +4,7 @@ use crate::Span;
 pub struct Document {
     pub components: Vec<ComponentDecl>,
     pub styles: Vec<StyleDecl>,
+    pub themes: Vec<ThemeDecl>,
     pub records: Vec<RecordDecl>,
     pub contexts: Vec<ContextDecl>,
     pub imports: Vec<ImportDecl>,
@@ -75,6 +76,25 @@ pub struct StyleDecl {
     pub span: Span,
 }
 
+/// A file-level `theme` declaration: `[pub] theme name { { token: value } }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub public: bool,
+    pub entries: Vec<ThemeEntry>,
+    pub span: Span,
+}
+
+/// One `name: value` entry inside a [`ThemeDecl`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeEntry {
+    pub name: String,
+    pub name_span: Span,
+    pub value: StyleValue,
+    pub span: Span,
+}
+
 /// One ordered property write, shared by style blocks and element modifiers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StyleEntry {
@@ -93,6 +113,7 @@ pub enum StyleValue {
     Color(Rgba8),
     Name(String),
     Bool(bool),
+    Token { name: String, span: Span },
     Error,
 }
 
@@ -110,9 +131,17 @@ pub struct ComponentDecl {
     pub public: bool,
     pub fields: Vec<FieldDecl>,
     pub provides: Vec<ProvideDecl>,
+    pub themes: Vec<ThemeMemberDecl>,
     pub hooks: Vec<HookDecl>,
     pub view_state: ViewBlockState,
     pub view: Vec<Node>,
+    pub span: Span,
+}
+
+/// A component-level `theme = expr` member.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeMemberDecl {
+    pub value: Expr,
     pub span: Span,
 }
 
@@ -211,6 +240,8 @@ impl Node {
 /// One `if` or `else if` branch of an [`IfNode`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct IfBranch {
+    /// Bound pattern name for `if some(name) = expr`, or `None` for a boolean condition.
+    pub pattern: Option<(String, Span)>,
     pub condition: Expr,
     pub children: Vec<Node>,
     pub span: Span,
@@ -513,6 +544,11 @@ pub enum ExprKind {
         rhs: Box<Expr>,
     },
     ActionBlock(Box<ActionBlock>),
+    /// `none`.
+    None,
+    /// `some(args)`: parsed with the call-argument grammar so the compiler diagnoses arity and
+    /// named arguments.
+    Some(Vec<CallArg>),
     /// `[a, b, c]`.
     List(Vec<Expr>),
     /// `Name(args)`: a record construction in expression position.
@@ -540,7 +576,11 @@ impl Expr {
             match &expr.kind {
                 ExprKind::Ident(name) => out.push(name.clone()),
                 ExprKind::String(s) => extract_interpolations(s, out),
-                ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Error => {}
+                ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Bool(_)
+                | ExprKind::None
+                | ExprKind::Error => {}
                 ExprKind::Binary { lhs, rhs, .. }
                 | ExprKind::Compare { lhs, rhs, .. }
                 | ExprKind::Logical { lhs, rhs, .. } => {
@@ -548,6 +588,9 @@ impl Expr {
                     stack.push(lhs);
                 }
                 ExprKind::Unary { operand, .. } => stack.push(operand),
+                ExprKind::Some(args) => {
+                    stack.extend(args.iter().rev().map(|a| &a.value));
+                }
                 ExprKind::List(items) => stack.extend(items.iter().rev()),
                 ExprKind::Call(call) => {
                     stack.extend(call.args.iter().rev().map(|a| &a.value));

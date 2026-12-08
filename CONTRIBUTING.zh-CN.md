@@ -58,7 +58,7 @@ cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 
 - **锁文件策略**：根 `Cargo.lock` 纳入 Git 跟踪以保证可复现构建，仅在有意变更依赖时更新。
 - **回归测试**：修复 `weft-syntax`、`weft-compiler`、`weft-runtime`、`weft-engine`、`weft-layout` 或 `weft-render` 的缺陷时，请补充对应的单元测试。
-- **GPU 冒烟测试**：涉及 `weft-render`（`gpu` feature）或 `winit` 事件循环的改动，请在桌面环境实测 `weft run examples/counter/app.wf` 并在 PR 中注明系统与 GPU 后端。
+- **GPU 冒烟测试**：涉及 `weft-render`（`gpu` feature）或 `winit` 事件循环的改动，请在桌面环境实测 `weft run examples/counter/app.wf` 并在 PR 中注明系统与 GPU 后端。布局或文本测量的改动，还应把 `weft run examples/checklist/app.wf` 的窗口宽度从 900 逻辑像素调到 360 再调回：较长的任务标题应换成更多行，调回后画面应与最初一致。主题相关的改动，还应在 `weft run` 和 `weft dev` 中切换清单示例的主题。
 
 ---
 

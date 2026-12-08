@@ -1,33 +1,60 @@
+pub theme dark {
+    window_bg: #181818
+    text: #f8fafc
+    button_bg: #334155
+    button_hover_bg: #475569
+    button_pressed_bg: #1e293b
+    surface: #1e293b
+    muted: #94a3b8
+    accent: #0ea5e9
+    on_accent: #f8fafc
+    border: #334155
+    danger: #991b1b
+    button_radius: 8
+}
+
+pub theme light {
+    window_bg: #f1f5f9
+    text: #0f172a
+    button_bg: #e2e8f0
+    button_hover_bg: #cbd5e1
+    button_pressed_bg: #94a3b8
+    surface: #ffffff
+    muted: #475569
+    accent: #0369a1
+    on_accent: #ffffff
+    border: #cbd5e1
+    danger: #dc2626
+    button_radius: 8
+}
+
 pub style card {
     padding_x: 20
     padding_y: 16
-    width: 480
-    bg: #1e293b
+    max_width: 480
+    bg: theme.surface
     radius: 16
-    border: (1, #334155)
+    border: (1, theme.border)
 }
 
 pub style row_card {
     padding_x: 10
     padding_y: 6
-    bg: #0f172a
+    bg: theme.window_bg
     radius: 10
-    border: (1, #334155)
+    border: (1, theme.border)
 }
 
 pub style btn {
-    radius: 8
-    padding_x: 12
+    padding_x: 10
     padding_y: 6
     size: 13
-    color: #f8fafc
-    bg: #334155
-    hover_bg: #475569
 }
 
 pub style btn_primary {
     use: btn
-    bg: #0ea5e9
+    color: theme.on_accent
+    bg: theme.accent
     hover_bg: #38bdf8
 }
 
@@ -36,30 +63,51 @@ pub style btn_compact {
     padding_x: 8
     padding_y: 4
     width: 40
+    shrink: 0
     size: 12
 }
 
 pub style btn_done {
     use: btn_compact
-    bg: #0ea5e9
+    color: theme.on_accent
+    bg: theme.accent
     hover_bg: #38bdf8
 }
 
 pub style btn_danger {
     use: btn_compact
     width: 44
-    bg: #991b1b
+    color: theme.on_accent
+    bg: theme.danger
     hover_bg: #b91c1c
+}
+
+pub style title_btn {
+    width: 0
+    grow: 1
+    padding_x: 6
+    padding_y: 4
+    radius: 6
+    size: 14
+    color: theme.text
+    bg: theme.window_bg
+    hover_bg: theme.button_bg
+}
+
+pub style title_btn_done {
+    use: title_btn
+    color: theme.muted
 }
 
 pub style badge {
     width: 58
+    shrink: 0
     size: 12
-    color: #38bdf8
+    color: theme.accent
     bold: true
 }
 
 pub style muted {
     size: 12
-    color: #94a3b8
+    color: theme.muted
 }

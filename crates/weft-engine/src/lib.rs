@@ -31,11 +31,17 @@ mod data_tests;
 #[cfg(test)]
 mod default_budget_tests;
 #[cfg(test)]
+mod flex_tests;
+#[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod option_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod theme_tests;
 
 use std::io::{self, Write};
 
@@ -44,9 +50,13 @@ pub use coordinator::{
 };
 #[cfg(feature = "test-support")]
 pub use frame::{build_frame, HitButton};
-pub use frame::{prepare_frame, PreparedFrame, PreparedNode, DEFAULT_MAX_FRAME_TEXT_BYTES};
+pub use frame::{
+    prepare_frame, PreparedFrame, PreparedNode, ResolvedBorder, ResolvedNodeStyle,
+    DEFAULT_MAX_FRAME_TEXT_BYTES,
+};
 pub use live::LiveComponent;
 pub use reload::{ReloadUpdate, Revision};
+pub use value::ThemeIdentity;
 
 pub(crate) fn write_diag_safe(writer: &mut impl Write, message: &str) {
     match writeln!(writer, "{message}") {

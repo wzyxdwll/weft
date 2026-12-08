@@ -178,7 +178,12 @@ fn revision_published_during_layout_supersedes_candidate_before_submission() {
         fn take_reload(&mut self, _: &mut impl Write) -> Option<ReloadUpdate> {
             self.mailbox.take()
         }
-        fn present_frame(&mut self, _: &DisplayList, _: f64) -> Result<FrameStatus, String> {
+        fn present_frame(
+            &mut self,
+            _: &DisplayList,
+            _: Color,
+            _: f64,
+        ) -> Result<FrameStatus, String> {
             self.submissions += 1;
             Ok(FrameStatus::Rendered)
         }
