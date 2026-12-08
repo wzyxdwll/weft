@@ -74,13 +74,13 @@ All six items are implemented and pass the local validation matrix on Windows x6
 
 All six items are implemented and pass the local validation matrix on Windows x64. The native `run` and `dev` smoke tests of the counter and the checklist passed on Windows x64 with AMD Radeon graphics on Vulkan. The same four CI jobs passed on the merged result at `38da3b0`. [M3a CI](https://github.com/wzyxdwll/weft/actions/runs/47485052361)
 
-### M3b — Options, Flex Layout & Themes
+### M3b — Options, Flex Layout & Themes ✅
 - [x] **Option Values**: `option<T>` (`none`, `some(x)`, `is_some`/`is_none`/`unwrap_or`, and pattern-binding `if some(x) = expr`) ([RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md))
 - [x] **Flex Layout & Text Measurement**: Flex `grow`/`shrink` and `min_*`/`max_*` bounds with single-pass width-aware text measurement ([RFC 0009](docs/rfcs/0009-flex-sizing-and-text-measurement.md))
 - [x] **Theme Tokens**: Reactive `theme` declarations, 15 built-in visual tokens, token references in styles, and component `theme = expr` members for live theme switching without rebuilding the component tree, moving current visual defaults into the theme ([RFC 0008](docs/rfcs/0008-theme-tokens.md))
 - [x] **Definition of Done**: The checklist example with a light/dark theme switch, an `option` selection, and wrapping task rows
 
-All four items are implemented and pass the local validation matrix on Windows x64. The native `run` and `dev` smoke tests of the counter and the checklist, including the checklist's theme switch and a window narrowed to 360 logical pixels, passed on Windows x64 with an NVIDIA GeForce RTX 3080 Laptop GPU on Vulkan. CI for M3b is pending; the milestone is marked complete when CI passes on the merged result.
+All four items are implemented and pass the local validation matrix on Windows x64. The native `run` and `dev` smoke tests of the counter and the checklist, including the checklist's theme switch and a window narrowed to 360 logical pixels, passed on Windows x64 with an NVIDIA GeForce RTX 3080 Laptop GPU on Vulkan. The same four CI jobs passed on the merged result at `eb11e91`. [M3b CI](https://github.com/wzyxdwll/weft/actions/runs/48006178086)
 
 ### M3c — Interaction, Input, Scroll & Host Bridge
 - [ ] **Host Events**: Host event delivery for bound root `action` props ([RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md))

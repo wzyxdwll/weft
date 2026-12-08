@@ -74,13 +74,13 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 
 六项均已实现，并在 Windows x64 上通过本地验证矩阵。计数器与清单示例的原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。合并结果 `38da3b0` 已通过上述四项 CI。[M3a CI](https://github.com/wzyxdwll/weft/actions/runs/47485052361)
 
-### M3b — 可选值、弹性布局与主题
+### M3b — 可选值、弹性布局与主题 ✅
 - [x] **可选值**：`option<T>`（`none`、`some(x)`、`is_some`/`is_none`/`unwrap_or` 与模式绑定 `if some(x) = expr`）（[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md)）
 - [x] **弹性布局与文本测量**：Flex `grow`/`shrink` 与 `min_*`/`max_*` 边界配合单遍宽度感知文本测量（[RFC 0009](docs/rfcs/0009-flex-sizing-and-text-measurement.md)）
 - [x] **主题令牌**：响应式 `theme` 声明、15 项内置视觉令牌、样式中的令牌引用以及组件 `theme = expr` 成员，支持不重建组件树实时切换主题并将当前视觉默认值迁入主题（[RFC 0008](docs/rfcs/0008-theme-tokens.md)）
 - [x] **验收标准**：带亮/暗色主题切换、`option` 选中状态与可换行任务行的清单示例
 
-四项均已实现，并在 Windows x64 上通过本地验证矩阵。计数器与清单示例的原生 `run` 与 `dev` 冒烟测试（包括清单的主题切换和把窗口缩窄到 360 逻辑像素）已在 Windows x64（NVIDIA GeForce RTX 3080 Laptop GPU，Vulkan 后端）上通过。M3b 的 CI 尚待运行；合并结果通过 CI 后，本里程碑再标记为完成。
+四项均已实现，并在 Windows x64 上通过本地验证矩阵。计数器与清单示例的原生 `run` 与 `dev` 冒烟测试（包括清单的主题切换和把窗口缩窄到 360 逻辑像素）已在 Windows x64（NVIDIA GeForce RTX 3080 Laptop GPU，Vulkan 后端）上通过。合并结果 `eb11e91` 已通过上述四项 CI。[M3b CI](https://github.com/wzyxdwll/weft/actions/runs/48006178086)
 
 ### M3c — 交互、输入、滚动与宿主桥接
 - [ ] **宿主事件**：已绑定根组件 `action` prop 的宿主事件投递（[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md)）
