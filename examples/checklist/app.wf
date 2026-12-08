@@ -1,7 +1,9 @@
-import "./styles.wf" { btn, btn_primary, muted }
+import "./styles.wf" { btn, btn_primary, dark, light, muted }
 import "./widgets.wf" { Panel, Task, TaskRow, scope_tag }
 
 component ChecklistApp {
+    state skin: theme = dark
+    state selected: option<Task> = none
     state ready: bool = false
     state hide_done: bool = false
     state tag: string = "Work"
@@ -10,7 +12,7 @@ component ChecklistApp {
     state unmounted_rows: int = 0
     state tasks: list<Task> = [
         Task(id: 1, title: "Write RFC", done: true),
-        Task(id: 2, title: "Add examples"),
+        Task(id: 2, title: "Update checklist themes and wrapping rows"),
         Task(id: 3, title: "Run checks"),
     ]
 
@@ -19,6 +21,7 @@ component ChecklistApp {
     derived active_rows: int = mounted_rows + unmount_delta
 
     provide scope_tag = tag
+    theme = skin
 
     on_mount {
         ready = true
@@ -26,7 +29,15 @@ component ChecklistApp {
 
     view {
         Panel(title: "Weft Checklist") {
-            Row(gap: 8, align: center) {
+            slot(header) {
+                if skin == dark {
+                    Button("Light Theme", on_click: { skin = light }).use(btn).shrink(0)
+                } else {
+                    Button("Dark Theme", on_click: { skin = dark }).use(btn).shrink(0)
+                }
+            }
+
+            Row(gap: 6, align: center) {
                 Button("+ Add", on_click: {
                     tasks = tasks.append(Task(id: next_id, title: "Task {next_id}"))
                     next_id = next_id + 1
@@ -44,9 +55,20 @@ component ChecklistApp {
                 Text("Tasks: {total}").use(muted)
             }
 
+            Text("Click a task title to select it, switch themes, or narrow the window to wrap long task titles.").use(muted)
+
+            if some(item) = selected {
+                Row(gap: 6, align: center) {
+                    Text("Selected:").use(muted).shrink(0)
+                    Text(item.title).size(12).color(theme.accent).width(0).grow(1)
+                }
+            } else {
+                Text("Nothing selected").use(muted)
+            }
+
             Column(gap: 6, align: stretch) {
                 if total == 0 {
-                    Text("No tasks left").size(14).color(#94a3b8)
+                    Text("No tasks left").size(14).color(theme.muted)
                 } else {
                     for task, idx in tasks key task.id {
                         if !hide_done || !task.done {
@@ -56,8 +78,12 @@ component ChecklistApp {
                                 on_toggle: |i, next_done| {
                                     tasks = tasks.set_at(i, task.with(done: next_done))
                                 },
+                                on_select: |picked| {
+                                    selected = some(picked)
+                                },
                                 on_remove: |i| {
                                     tasks = tasks.remove_at(i)
+                                    selected = none
                                 },
                                 on_row_mount: { mounted_rows = mounted_rows + 1 },
                                 on_row_unmount: { unmounted_rows = unmounted_rows + 1 },
@@ -70,7 +96,7 @@ component ChecklistApp {
             slot(footer) {
                 Row(gap: 10, align: center) {
                     if ready && total > 0 {
-                        Text("Ready").size(12).bold().color(#38bdf8)
+                        Text("Ready").size(12).bold().color(theme.accent)
                     } else if ready {
                         Text("Ready (empty)").use(muted)
                     } else {

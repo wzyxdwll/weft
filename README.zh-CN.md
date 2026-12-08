@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-> **实验性原型 · M0–M3a**　桌面 GPU 示例包含双文件计数器与三文件清单应用。M3a 新增带 `prop`、回调与插槽的组件组合、`if`/`else` 与带键 `for` 控制流、记录与列表、上下文、生命周期钩子及表达式运算符。编译器校验模块图、解析样式继承与模块导入并产出可执行程序，无窗口引擎用带作用域的 Signals 和 Taffy 求值构帧，Vello 负责绘制原生窗口。
+> **实验性原型 · M0–M3b**　桌面 GPU 示例包含双文件计数器与三文件清单应用。M3a 新增带 `prop`、回调与插槽的组件组合、`if`/`else` 与带键 `for` 控制流、记录与列表、上下文、生命周期钩子及表达式运算符；M3b 新增 `option<T>` 可选值、支持宽度感知文本换行的弹性尺寸，以及带响应式主题成员的主题令牌。编译器校验模块图、解析样式继承与模块导入并产出可执行程序，无窗口引擎用带作用域的 Signals 和 Taffy 求值构帧，Vello 负责绘制原生窗口。
 
 **Weft** 是一个采用 **MIT OR Apache-2.0** 彻底开源的项目，使用 **Rust** 构建 **GPU 优先的声明式 UI 框架** 与专属 **`.wf` UI 语言**，长期面向桌面生产力工具、数据密集型软件与多端跨平台应用。
 
@@ -35,13 +35,13 @@ cargo run --locked -p weft-cli -- ast examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
 ```
 
-计数器的视图和点击动作位于 [app.wf](examples/counter/app.wf)，配色、边框和内边距位于 [styles.wf](examples/counter/styles.wf)。清单示例由 [app.wf](examples/checklist/app.wf)、[widgets.wf](examples/checklist/widgets.wf) 和 [styles.wf](examples/checklist/styles.wf) 组成：可尝试勾选、删除和新增任务，点击 `Hide Done` / `Show All` 观察已挂载与已卸载行计数变化，以及点击 `Scope: Work` 切换注入到每一行的上下文标签。`check`、`ir`、`snapshot` 和 `run` 会校验入口及其依赖。`ast` 展示指定文件的语法树。
+计数器的视图和点击动作位于 [app.wf](examples/counter/app.wf)，配色、边框和内边距位于 [styles.wf](examples/counter/styles.wf)。清单示例由 [app.wf](examples/checklist/app.wf)、[widgets.wf](examples/checklist/widgets.wf) 和 [styles.wf](examples/checklist/styles.wf) 组成：可尝试勾选、删除和新增任务，点击 `Hide Done` / `Show All` 观察已挂载与已卸载行计数变化，以及点击 `Scope: Work` 切换注入到每一行的上下文标签。还可以点击 `Light Theme` / `Dark Theme` 在不卸载任务行的前提下切换主题，点击任务标题通过 `option` 显示当前选中任务，以及收窄窗口观察长任务标题在行内自动换行。`check`、`ir`、`snapshot` 和 `run` 会校验入口及其依赖。`ast` 展示指定文件的语法树。
 
 **当前范围**
 
 - 支持 `Column`、`Row`、`Text`、`Button`。每次重绘读取已拍平的样式和响应式值，重建 Taffy 布局树和显示列表。
 - M2a 与 M2b 的实现均已通过 Windows、Ubuntu、macOS 及 Rust 1.89 MSRV CI。两个示例的原生 GPU 均在 Windows x64 本地验证。[M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
-- 在 `weft dev` 中点击 +1，再修改 `styles.wf` 的卡片背景，窗口会带着当前计数重绘。保存无效样式时，终端会报告文件位置，按钮仍可操作。M2.5 在不改变语言与视觉表现的前提下，将执行迁至经校验的可执行程序和无窗口 `weft-engine` crate；M3a 新增了组件组合、插槽、控制流、记录、列表、回调、上下文与生命周期钩子，后续 M3b 规划 `option<T>` 值、宿主事件、输入、滚动和主题。详见[路线图](ROADMAP.zh-CN.md)。
+- 在 `weft dev` 中点击 +1，再修改 `styles.wf` 的卡片背景，窗口会带着当前计数重绘。保存无效样式时，终端会报告文件位置，按钮仍可操作。M2.5 在不改变语言与视觉表现的前提下，将执行迁至经校验的可执行程序和无窗口 `weft-engine` crate；M3a 新增了组件组合、插槽、控制流、记录、列表、回调、上下文与生命周期钩子，M3b 新增了 `option<T>` 可选值、带宽度感知文本换行的弹性尺寸和主题令牌，后续 M3c 规划焦点与键盘激活、`TextInput`、`ScrollView`、宿主事件及异步数据桥接。详见[路线图](ROADMAP.zh-CN.md)。
 
 ## 无头调试
 
@@ -152,7 +152,7 @@ weft/
 │   ├── language.md / language.zh-CN.md
 │   ├── threat-model.md / threat-model.zh-CN.md
 │   ├── benchmarks/      # 热重载实测耗时样本
-│   └── rfcs/            # README.md、0000-template.md、RFC 0001–0007
+│   └── rfcs/            # README.md、0000-template.md、RFC 0001–0009
 ├── AGENTS.md            # 人机共享工程规范
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md

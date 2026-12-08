@@ -5,17 +5,20 @@ use weft_compiler::program::{
     ActionId, Align, CallViewNode, Component, ComponentId, ElementViewNode, LoopVarId, NodeId,
     NodeLength, NodeStyle, TypedExpr, ViewNodeKind,
 };
-use weft_compiler::{BuiltinElement, ExecutableProgram, PixelRange, StyleWeight, MAX_LAYOUT_DIM};
+use weft_compiler::{
+    BuiltinElement, ExecutableProgram, PixelRange, StyleColor, StyleNumber, StyleWeight,
+    ThemeValues, MAX_LAYOUT_DIM,
+};
 use weft_layout::{
     compute_layout, AlignItems, FlexDirection, JustifyContent, LayoutNodeResult, LayoutNodeSpec,
-    LayoutStyle, Rect, Size,
+    LayoutStyle, LeafContent, Rect, Size, TextLeaf,
 };
 use weft_render::{Color, DisplayList, FontWeight, PaintCommand, TextAlign};
 use weft_syntax::Rgba8;
 
 use crate::live::{InstanceId, LiveComponent, LoopEnv, LoopKey};
 use crate::reload::MigrationContext;
-use crate::value::{Compound, Value};
+use crate::value::{Compound, ThemeIdentity, Value};
 
 /// Maximum cumulative UTF-8 text bytes presented across all `Text` and `Button` elements in a
 /// single frame (checked before text measurement / shaping, independent of component storage).
@@ -112,11 +115,303 @@ fn validate_rect(element_tag: &str, rect: Rect) -> Result<Rect, String> {
     Ok(rect)
 }
 
+/// Maximum distinct positive wrap widths below natural width cached per label occurrence in
+/// one frame preparation (RFC 0009 Host measurement contract).
+pub(crate) const MAX_MEASURE_WIDTHS_PER_LABEL: usize = 16;
+
+type MeasureTextFn<'a> = dyn FnMut(&str, f32, FontWeight, Option<f32>) -> Size + 'a;
+
+pub(crate) struct LabelMeasureEntry {
+    tag: &'static str,
+    text: Arc<str>,
+    font_size: f32,
+    weight: FontWeight,
+    natural: Size,
+    cached_heights: HashMap<u32, f32>,
+}
+
+impl LabelMeasureEntry {
+    pub(crate) fn new(
+        tag: &'static str,
+        text: Arc<str>,
+        font_size: f32,
+        weight: FontWeight,
+        natural: Size,
+    ) -> Self {
+        Self {
+            tag,
+            text,
+            font_size,
+            weight,
+            natural,
+            cached_heights: HashMap::new(),
+        }
+    }
+}
+
+pub(crate) struct LabelHeightCache {
+    labels: Vec<LabelMeasureEntry>,
+    first_error: Option<String>,
+}
+
+impl LabelHeightCache {
+    pub(crate) fn new(labels: Vec<LabelMeasureEntry>) -> Self {
+        Self {
+            labels,
+            first_error: None,
+        }
+    }
+
+    pub(crate) fn measure_height(
+        &mut self,
+        id: usize,
+        width: f32,
+        measure: &mut MeasureTextFn<'_>,
+    ) -> f32 {
+        let Some(entry) = self.labels.get_mut(id) else {
+            if self.first_error.is_none() {
+                self.first_error = Some(format!("missing label measurement entry {id}"));
+            }
+            return 0.0;
+        };
+        if self.first_error.is_some() {
+            return entry.natural.height;
+        }
+        let key = width.to_bits();
+        if let Some(&cached) = entry.cached_heights.get(&key) {
+            return cached;
+        }
+        if entry.cached_heights.len() >= MAX_MEASURE_WIDTHS_PER_LABEL {
+            self.first_error = Some(format!(
+                "element `{}` exceeded per-frame text width measurement limit ({MAX_MEASURE_WIDTHS_PER_LABEL} distinct widths)",
+                entry.tag
+            ));
+            return entry.natural.height;
+        }
+        let raw = measure(&entry.text, entry.font_size, entry.weight, Some(width));
+        match validate_measured_size(entry.tag, raw) {
+            Ok(size) => {
+                entry.cached_heights.insert(key, size.height);
+                size.height
+            }
+            Err(err) => {
+                self.first_error = Some(err);
+                entry.natural.height
+            }
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), String> {
+        match self.first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Concrete border values after resolving any theme token references.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedBorder {
+    pub width: f32,
+    pub color: Rgba8,
+}
+
+/// Concrete style values for a rendered element after resolving theme token references against
+/// the element's active theme.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedNodeStyle {
+    padding_x: Option<NodeLength>,
+    padding_y: Option<NodeLength>,
+    width: Option<NodeLength>,
+    height: Option<NodeLength>,
+    bg: Option<Rgba8>,
+    hover_bg: Option<Rgba8>,
+    radius: Option<f32>,
+    border: Option<ResolvedBorder>,
+    size: Option<NodeLength>,
+    weight: Option<StyleWeight>,
+    color: Option<Rgba8>,
+    grow: Option<f32>,
+    shrink: Option<f32>,
+    min_width: Option<f32>,
+    max_width: Option<f32>,
+    min_height: Option<f32>,
+    max_height: Option<f32>,
+}
+
+impl ResolvedNodeStyle {
+    pub const fn padding_x(&self) -> Option<NodeLength> {
+        self.padding_x
+    }
+
+    pub const fn padding_y(&self) -> Option<NodeLength> {
+        self.padding_y
+    }
+
+    pub const fn width(&self) -> Option<NodeLength> {
+        self.width
+    }
+
+    pub const fn height(&self) -> Option<NodeLength> {
+        self.height
+    }
+
+    pub const fn bg(&self) -> Option<Rgba8> {
+        self.bg
+    }
+
+    pub const fn hover_bg(&self) -> Option<Rgba8> {
+        self.hover_bg
+    }
+
+    pub const fn radius(&self) -> Option<f32> {
+        self.radius
+    }
+
+    pub const fn border(&self) -> Option<ResolvedBorder> {
+        self.border
+    }
+
+    pub const fn size(&self) -> Option<NodeLength> {
+        self.size
+    }
+
+    pub const fn weight(&self) -> Option<StyleWeight> {
+        self.weight
+    }
+
+    pub const fn color(&self) -> Option<Rgba8> {
+        self.color
+    }
+
+    pub const fn grow(&self) -> Option<f32> {
+        self.grow
+    }
+
+    pub const fn shrink(&self) -> Option<f32> {
+        self.shrink
+    }
+
+    pub const fn min_width(&self) -> Option<f32> {
+        self.min_width
+    }
+
+    pub const fn max_width(&self) -> Option<f32> {
+        self.max_width
+    }
+
+    pub const fn min_height(&self) -> Option<f32> {
+        self.min_height
+    }
+
+    pub const fn max_height(&self) -> Option<f32> {
+        self.max_height
+    }
+}
+
+fn resolve_color(value: StyleColor, theme: &ThemeValues) -> Result<Rgba8, String> {
+    match value {
+        StyleColor::Literal(rgba) => Ok(rgba),
+        StyleColor::Token(token) => theme
+            .color(token)
+            .ok_or_else(|| format!("internal error: non-color theme token `{token}`")),
+    }
+}
+
+fn resolve_number(value: StyleNumber, theme: &ThemeValues) -> Result<f32, String> {
+    match value {
+        StyleNumber::Literal(n) => Ok(n),
+        StyleNumber::Token(token) => theme
+            .number(token)
+            .ok_or_else(|| format!("internal error: non-numeric theme token `{token}`")),
+    }
+}
+
+fn resolve_length(value: NodeLength, theme: &ThemeValues) -> Result<NodeLength, String> {
+    match value {
+        NodeLength::Px(px) => Ok(NodeLength::Px(px)),
+        NodeLength::Token(token) => theme
+            .number(token)
+            .map(NodeLength::Px)
+            .ok_or_else(|| format!("internal error: non-numeric theme token `{token}`")),
+        NodeLength::Binding(id) => Ok(NodeLength::Binding(id)),
+    }
+}
+
+/// Resolve every token reference in `style` against `theme`.
+pub(crate) fn resolve_node_style(
+    style: NodeStyle,
+    theme: &ThemeValues,
+) -> Result<ResolvedNodeStyle, String> {
+    let border = match style.border() {
+        Some(b) => Some(ResolvedBorder {
+            width: resolve_number(b.width, theme)?,
+            color: resolve_color(b.color, theme)?,
+        }),
+        None => None,
+    };
+    Ok(ResolvedNodeStyle {
+        padding_x: style
+            .padding_x()
+            .map(|v| resolve_length(v, theme))
+            .transpose()?,
+        padding_y: style
+            .padding_y()
+            .map(|v| resolve_length(v, theme))
+            .transpose()?,
+        width: style
+            .width()
+            .map(|v| resolve_length(v, theme))
+            .transpose()?,
+        height: style
+            .height()
+            .map(|v| resolve_length(v, theme))
+            .transpose()?,
+        bg: style.bg().map(|v| resolve_color(v, theme)).transpose()?,
+        hover_bg: style
+            .hover_bg()
+            .map(|v| resolve_color(v, theme))
+            .transpose()?,
+        radius: style
+            .radius()
+            .map(|v| resolve_number(v, theme))
+            .transpose()?,
+        border,
+        size: style.size().map(|v| resolve_length(v, theme)).transpose()?,
+        weight: style.weight(),
+        color: style.color().map(|v| resolve_color(v, theme)).transpose()?,
+        grow: style.grow().map(|v| resolve_number(v, theme)).transpose()?,
+        shrink: style
+            .shrink()
+            .map(|v| resolve_number(v, theme))
+            .transpose()?,
+        min_width: style
+            .min_width()
+            .map(|v| resolve_number(v, theme))
+            .transpose()?,
+        max_width: style
+            .max_width()
+            .map(|v| resolve_number(v, theme))
+            .transpose()?,
+        min_height: style
+            .min_height()
+            .map(|v| resolve_number(v, theme))
+            .transpose()?,
+        max_height: style
+            .max_height()
+            .map(|v| resolve_number(v, theme))
+            .transpose()?,
+    })
+}
+
 pub(crate) struct RenderElement {
     tag: &'static str,
     component_id: ComponentId,
     node_id: NodeId,
-    style: NodeStyle,
+    theme: Option<ThemeIdentity>,
+    theme_values: ThemeValues,
+    style: ResolvedNodeStyle,
+    unresolved_style: NodeStyle,
     padding: (f32, f32),
     content: RenderContent,
 }
@@ -144,6 +439,35 @@ impl RenderElement {
         rect.inset(self.padding.0, self.padding.1)
     }
 
+    fn is_button(&self) -> bool {
+        matches!(
+            self.content,
+            RenderContent::Label {
+                button: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn radius(&self) -> f32 {
+        self.style.radius().unwrap_or_else(|| {
+            if self.is_button() {
+                self.theme_values.button_radius
+            } else {
+                0.0
+            }
+        })
+    }
+
+    fn label_color(&self) -> Option<Rgba8> {
+        match &self.content {
+            RenderContent::Label { .. } => {
+                Some(self.style.color().unwrap_or(self.theme_values.text))
+            }
+            RenderContent::Children(_) => None,
+        }
+    }
+
     fn background(
         &self,
         hovered_button: Option<usize>,
@@ -156,18 +480,18 @@ impl RenderElement {
             return self.style.bg();
         };
         let hovered = hovered_button == Some(btn.index);
-        let neutral = if hovered && pressed_button == Some(btn.index) {
-            64
+        let default_bg = if hovered && pressed_button == Some(btn.index) {
+            self.theme_values.button_pressed_bg
         } else if hovered {
-            96
+            self.theme_values.button_hover_bg
         } else {
-            80
+            self.theme_values.button_bg
         };
         self.style
             .hover_bg()
             .filter(|_| hovered)
             .or(self.style.bg())
-            .or(Some(Rgba8([neutral, neutral, neutral, 255])))
+            .or(Some(default_bg))
     }
 }
 
@@ -219,6 +543,8 @@ pub struct PreparedFrame {
     elements: Vec<RenderElement>,
     spec: LayoutNodeSpec,
     layout: LayoutNodeResult,
+    window_theme: Option<ThemeIdentity>,
+    window_background: Rgba8,
 }
 
 /// Borrowed read-only view of a node inside a [`PreparedFrame`].
@@ -230,6 +556,16 @@ pub struct PreparedNode<'a> {
 }
 
 impl PreparedFrame {
+    /// Resolved window background color (`window_bg` of the root instance's active theme).
+    pub fn window_background(&self) -> Rgba8 {
+        self.window_background
+    }
+
+    /// Active theme of the root instance, or `None` for the built-in theme.
+    pub fn window_theme(&self) -> Option<&ThemeIdentity> {
+        self.window_theme.as_ref()
+    }
+
     pub fn roots(&self) -> impl ExactSizeIterator<Item = PreparedNode<'_>> {
         self.elements
             .iter()
@@ -425,12 +761,18 @@ impl<'a> PreparedNode<'a> {
     }
 
     pub fn label_color(&self) -> Option<Rgba8> {
-        match &self.element.content {
-            RenderContent::Label { .. } => {
-                Some(self.element.style.color().unwrap_or(Rgba8([255; 4])))
-            }
-            RenderContent::Children(_) => None,
-        }
+        self.element.label_color()
+    }
+
+    /// Active theme of this element, or `None` for the built-in theme.
+    pub fn theme(&self) -> Option<&'a ThemeIdentity> {
+        self.element.theme.as_ref()
+    }
+
+    /// Effective corner radius of this element, including the active theme's `button_radius`
+    /// default for unstyled buttons.
+    pub fn radius(&self) -> f32 {
+        self.element.radius()
     }
 
     pub fn button_index(&self) -> Option<usize> {
@@ -440,8 +782,13 @@ impl<'a> PreparedNode<'a> {
         }
     }
 
-    pub fn style(&self) -> NodeStyle {
+    pub fn style(&self) -> ResolvedNodeStyle {
         self.element.style
+    }
+
+    /// Unresolved IR style of this element, preserving theme token references before resolution.
+    pub fn unresolved_style(&self) -> NodeStyle {
+        self.element.unresolved_style
     }
 
     pub fn padding(&self) -> (f32, f32) {
@@ -454,6 +801,30 @@ impl<'a> PreparedNode<'a> {
 
     pub fn requested_height(&self) -> Option<f32> {
         self.spec.style.height
+    }
+
+    pub fn grow(&self) -> f32 {
+        self.spec.style.grow
+    }
+
+    pub fn shrink(&self) -> f32 {
+        self.spec.style.shrink
+    }
+
+    pub fn min_width(&self) -> Option<f32> {
+        self.spec.style.min_width
+    }
+
+    pub fn max_width(&self) -> Option<f32> {
+        self.spec.style.max_width
+    }
+
+    pub fn min_height(&self) -> Option<f32> {
+        self.spec.style.min_height
+    }
+
+    pub fn max_height(&self) -> Option<f32> {
+        self.spec.style.max_height
     }
 
     pub fn validated_rect(&self) -> Result<Rect, String> {
@@ -528,6 +899,22 @@ pub(crate) fn prepare_frame_with_migration<M>(
 where
     M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
 {
+    prepare_frame_dyn(
+        component,
+        viewport,
+        max_frame_text_bytes,
+        &mut measure_text,
+        migration,
+    )
+}
+
+fn prepare_frame_dyn(
+    component: &mut LiveComponent,
+    viewport: Size,
+    max_frame_text_bytes: usize,
+    measure_text: &mut MeasureTextFn<'_>,
+    migration: Option<&mut MigrationContext<'_>>,
+) -> Result<PreparedFrame, String> {
     component.open_preparation();
     let result = (|| -> Result<PreparedFrame, String> {
         if !viewport.width.is_finite()
@@ -542,20 +929,27 @@ where
         }
 
         let program = Arc::clone(&component.program);
+        let (window_theme, root_theme_values) = component.active_theme(InstanceId::ROOT)?;
+        let window_background = root_theme_values.window_bg;
+        let mut active_themes = HashMap::new();
+        active_themes.insert(InstanceId::ROOT, (window_theme.clone(), root_theme_values));
         let mut builder = FrameBuilder {
             live: component,
             migration,
             call_envs: HashMap::new(),
+            active_themes,
             next_button: 0,
             element_count: 0,
             loop_iterations: 0,
             text_bytes: 0,
             text_limit: max_frame_text_bytes,
-            measure: &mut measure_text,
+            labels: Vec::new(),
+            measure: measure_text,
         };
         let (root_children_specs, root_children_elems) = builder.build(&program)?;
+        let mut height_cache = LabelHeightCache::new(builder.labels);
 
-        let mut viewport_spec = LayoutNodeSpec {
+        let viewport_spec = LayoutNodeSpec {
             style: LayoutStyle {
                 direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
@@ -564,77 +958,27 @@ where
                 fill_height: true,
                 ..Default::default()
             },
-            intrinsic_size: None,
+            leaf: LeafContent::None,
             children: root_children_specs,
         };
 
-        let mut layout_result = compute_layout(&viewport_spec, viewport)?;
-        if update_wrapped_heights(
-            &root_children_elems,
-            &mut viewport_spec.children,
-            &layout_result.children,
-            &mut measure_text,
-        )? {
-            layout_result = compute_layout(&viewport_spec, viewport)?;
-        }
+        let layout_result = compute_layout(&viewport_spec, viewport, |id, width| {
+            height_cache.measure_height(id, width, measure_text)
+        })?;
+        height_cache.finish()?;
 
         Ok(PreparedFrame {
             elements: root_children_elems,
             spec: viewport_spec,
             layout: layout_result,
+            window_theme,
+            window_background,
         })
     })();
     if result.is_err() {
         component.abandon_preparation();
     }
     result
-}
-
-fn update_wrapped_heights(
-    elements: &[RenderElement],
-    specs: &mut [LayoutNodeSpec],
-    layout: &[LayoutNodeResult],
-    measure: &mut impl FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
-) -> Result<bool, String> {
-    let mut changed = false;
-    let mut stack: Vec<(&[RenderElement], &mut [LayoutNodeSpec], &[LayoutNodeResult])> =
-        vec![(elements, specs, layout)];
-    while let Some((elems, specs, nodes)) = stack.pop() {
-        for ((element, spec), node) in elems.iter().zip(specs).zip(nodes) {
-            match &element.content {
-                RenderContent::Children(children) => {
-                    if !children.is_empty() {
-                        stack.push((children, &mut spec.children, &node.children));
-                    }
-                }
-                RenderContent::Label {
-                    text,
-                    font_size,
-                    weight,
-                    ..
-                } => {
-                    let intrinsic = spec
-                        .intrinsic_size
-                        .as_mut()
-                        .ok_or("label is missing its intrinsic size")?;
-                    let width = element.content_rect(node.rect).width;
-                    if spec.style.height.is_none() && width > 0.0 && width < intrinsic.width {
-                        let wrapped = validate_measured_size(
-                            element.tag,
-                            measure(text, *font_size, *weight, Some(width)),
-                        )?;
-                        // Widths in the supported Flexbox rows and columns do not depend on
-                        // height. Keep the natural width so the final layout uses this same box.
-                        if wrapped.height != intrinsic.height {
-                            intrinsic.height = wrapped.height;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(changed)
 }
 
 #[derive(Clone, Copy)]
@@ -692,7 +1036,10 @@ struct ContainerFrame {
     tag: &'static str,
     component_id: ComponentId,
     node_id: NodeId,
-    style: NodeStyle,
+    theme: Option<ThemeIdentity>,
+    theme_values: ThemeValues,
+    style: ResolvedNodeStyle,
+    unresolved_style: NodeStyle,
     padding: (f32, f32),
     layout_style: LayoutStyle,
     child_layouts: Vec<LayoutNodeSpec>,
@@ -721,21 +1068,36 @@ enum WalkFrame {
     FinishContainer,
 }
 
-struct FrameBuilder<'a, 'm, M> {
+struct FrameBuilder<'a, 'm> {
     live: &'a mut LiveComponent,
     migration: Option<&'a mut MigrationContext<'m>>,
     /// Providing call's loop environment for each child instance reached in this frame, used when
     /// that child's outlets render slot content and dropped as soon as `build` finishes.
     call_envs: HashMap<InstanceId, LoopEnv>,
+    /// Per-frame active theme cache keyed by rendering instance id.
+    active_themes: HashMap<InstanceId, (Option<ThemeIdentity>, ThemeValues)>,
     next_button: usize,
     element_count: usize,
     loop_iterations: usize,
     text_bytes: usize,
     text_limit: usize,
-    measure: &'a mut M,
+    labels: Vec<LabelMeasureEntry>,
+    measure: &'a mut MeasureTextFn<'a>,
 }
 
-impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, M> {
+impl FrameBuilder<'_, '_> {
+    fn active_theme(
+        &mut self,
+        instance_id: InstanceId,
+    ) -> Result<(Option<ThemeIdentity>, ThemeValues), String> {
+        if let Some(cached) = self.active_themes.get(&instance_id) {
+            return Ok(cached.clone());
+        }
+        let resolved = self.live.active_theme(instance_id)?;
+        self.active_themes.insert(instance_id, resolved.clone());
+        Ok(resolved)
+    }
+
     fn build(
         &mut self,
         program: &ExecutableProgram,
@@ -768,13 +1130,16 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
                     let layout = LayoutNodeSpec {
                         style: done.layout_style,
                         children: done.child_layouts,
-                        intrinsic_size: None,
+                        leaf: LeafContent::None,
                     };
                     let element = RenderElement {
                         tag: done.tag,
                         component_id: done.component_id,
                         node_id: done.node_id,
+                        theme: done.theme,
+                        theme_values: done.theme_values,
                         style: done.style,
+                        unresolved_style: done.unresolved_style,
                         padding: done.padding,
                         content: RenderContent::Children(done.child_elements),
                     };
@@ -893,9 +1258,15 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
 
                             let kind = el.element();
                             let tag = kind.name();
-                            let style = *el.style();
+                            let unresolved_style = *el.style();
+                            let (theme_id, theme_values) = self.active_theme(rendering)?;
+                            let style = resolve_node_style(unresolved_style, &theme_values)?;
                             let is_button = kind == BuiltinElement::Button;
-                            let fallback_padding = if is_button { 8.0 } else { 0.0 };
+                            let fallback_padding = if is_button {
+                                theme_values.button_padding
+                            } else {
+                                0.0
+                            };
                             let px = self
                                 .length(
                                     owner,
@@ -938,6 +1309,12 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
                                     style.height(),
                                     PixelRange::Dimension,
                                 )?,
+                                min_width: style.min_width(),
+                                max_width: style.max_width(),
+                                min_height: style.min_height(),
+                                max_height: style.max_height(),
+                                grow: style.grow().unwrap_or(0.0),
+                                shrink: style.shrink().unwrap_or(1.0),
                                 ..Default::default()
                             };
                             match kind {
@@ -956,7 +1333,7 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
                                             expr,
                                             PixelRange::Dimension,
                                         )?,
-                                        None => 10.0,
+                                        None => theme_values.gap,
                                     };
                                     layout_style.justify_content = JustifyContent::Center;
                                     layout_style.align_items = match el.align() {
@@ -969,7 +1346,10 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
                                         tag,
                                         component_id: owner_comp_id,
                                         node_id,
+                                        theme: theme_id,
+                                        theme_values,
                                         style,
+                                        unresolved_style,
                                         padding: (px, py),
                                         layout_style,
                                         child_layouts: Vec::new(),
@@ -1010,17 +1390,29 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
                                             style.size(),
                                             PixelRange::FontSize,
                                         )?
-                                        .unwrap_or(16.0);
+                                        .unwrap_or(theme_values.font_size);
                                     let weight =
                                         match style.weight().unwrap_or(StyleWeight::Regular) {
                                             StyleWeight::Bold => FontWeight::Bold,
                                             StyleWeight::Medium => FontWeight::Medium,
                                             StyleWeight::Regular => FontWeight::Regular,
                                         };
-                                    let intrinsic = validate_measured_size(
+                                    let natural = validate_measured_size(
                                         tag,
                                         (self.measure)(&text, font_size, weight, None),
                                     )?;
+                                    let zero_width = validate_measured_size(
+                                        tag,
+                                        (self.measure)(&text, font_size, weight, Some(0.0)),
+                                    )?;
+                                    let label_id = self.labels.len();
+                                    self.labels.push(LabelMeasureEntry::new(
+                                        tag,
+                                        Arc::clone(&text),
+                                        font_size,
+                                        weight,
+                                        natural,
+                                    ));
                                     let button =
                                         if is_button {
                                             let (keys, loop_values) = self
@@ -1041,13 +1433,20 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
                                     let layout = LayoutNodeSpec {
                                         style: layout_style,
                                         children: Vec::new(),
-                                        intrinsic_size: Some(intrinsic),
+                                        leaf: LeafContent::Text(TextLeaf {
+                                            id: label_id,
+                                            natural,
+                                            zero_width,
+                                        }),
                                     };
                                     let element = RenderElement {
                                         tag,
                                         component_id: owner_comp_id,
                                         node_id,
+                                        theme: theme_id,
+                                        theme_values,
                                         style,
+                                        unresolved_style,
                                         padding: (px, py),
                                         content: RenderContent::Label {
                                             text,
@@ -1131,8 +1530,25 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
                         ViewNodeKind::If(if_node) => {
                             let mut matched = false;
                             let mut selected_slice = None;
+                            let mut selected_env = env.clone();
                             for (branch_idx, branch) in if_node.branches().iter().enumerate() {
-                                let cond =
+                                let taken = if let Some(binding_var) = branch.binding() {
+                                    match self.live.eval_in_env(owner, &env, branch.condition())? {
+                                        Value::None => false,
+                                        Value::Some(cells) => {
+                                            let inner = cells.items().first().cloned().ok_or_else(
+                                                || "malformed `some` value".to_string(),
+                                            )?;
+                                            selected_env = env.extend_pattern(binding_var, inner);
+                                            true
+                                        }
+                                        other => {
+                                            return Err(format!(
+                                                "`if some(...)` expected an option, found `{other}`"
+                                            ));
+                                        }
+                                    }
+                                } else {
                                     match self.live.eval_in_env(owner, &env, branch.condition())? {
                                         Value::Bool(b) => b,
                                         other => {
@@ -1140,8 +1556,9 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
                                                 "`if` condition expected `bool`, found `{other}`"
                                             ));
                                         }
-                                    };
-                                if cond {
+                                    }
+                                };
+                                if taken {
                                     matched = true;
                                     if !branch.nodes().is_empty() {
                                         selected_slice = Some(NodeSlice::IfBranch(
@@ -1160,7 +1577,7 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
                                 stack.push(WalkFrame::Nodes {
                                     owner,
                                     rendering,
-                                    env,
+                                    env: selected_env,
                                     slice,
                                     next: 0,
                                 });
@@ -1218,6 +1635,9 @@ impl<M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size> FrameBuilder<'_, '_, 
         match length {
             None => Ok(None),
             Some(NodeLength::Px(px)) => Ok(Some(px)),
+            Some(NodeLength::Token(token)) => Err(format!(
+                "internal error: unresolved theme token `{token}` on element `{tag}`"
+            )),
             Some(NodeLength::Binding(binding_id)) => {
                 let binding = owner_comp
                     .bindings()
@@ -1269,7 +1689,8 @@ fn emit_element<'a>(
         .background(hovered_button, pressed_button)
         .map(|c| Color::from_rgba8(c.0));
     let content_rect = elem.content_rect(rect);
-    let radius = style.radius().unwrap_or(0.0);
+    let radius = elem.radius();
+    let label_color = elem.label_color();
     let node = elem.node_id;
     match elem.content {
         RenderContent::Children(children) => {
@@ -1294,16 +1715,23 @@ fn emit_element<'a>(
                     rect,
                 });
             }
+            let wrap_width = layout.unrounded_content_width.ok_or_else(|| {
+                format!("element `{}` is missing its layout wrap width", elem.tag)
+            })?;
+            if !wrap_width.is_finite() || wrap_width < 0.0 {
+                return Err(format!(
+                    "element `{}` produced invalid layout wrap width ({wrap_width})",
+                    elem.tag
+                ));
+            }
             display_list.paint_box(rect, radius, bg, border);
             display_list.push(PaintCommand::DrawText {
                 rect: content_rect,
+                wrap_width,
                 text,
                 font_size,
                 weight,
-                color: style
-                    .color()
-                    .map(|c| Color::from_rgba8(c.0))
-                    .unwrap_or(Color::WHITE),
+                color: Color::from_rgba8(label_color.unwrap_or(elem.theme_values.text).0),
                 align: TextAlign::Center,
             });
         }

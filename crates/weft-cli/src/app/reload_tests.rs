@@ -31,7 +31,12 @@ impl RedrawHost for RecordingHost {
         }
     }
 
-    fn present_frame(&mut self, display_list: &DisplayList, _: f64) -> Result<FrameStatus, String> {
+    fn present_frame(
+        &mut self,
+        display_list: &DisplayList,
+        _: Color,
+        _: f64,
+    ) -> Result<FrameStatus, String> {
         self.presented = display_list.clone();
         Ok(self.status)
     }
@@ -136,6 +141,7 @@ fn dev_error_delivered_during_layout_reports_once_and_keeps_committed_component(
         fn present_frame(
             &mut self,
             display_list: &DisplayList,
+            _: Color,
             _: f64,
         ) -> Result<FrameStatus, String> {
             self.submissions += 1;

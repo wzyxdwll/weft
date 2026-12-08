@@ -5,7 +5,7 @@ use std::path::PathBuf;
 #[cfg(feature = "test-support")]
 use weft_layout::Rect;
 use weft_layout::Size;
-use weft_render::{should_redraw_after_occlusion, DisplayList, FontWeight, FrameStatus};
+use weft_render::{should_redraw_after_occlusion, Color, DisplayList, FontWeight, FrameStatus};
 
 use crate::frame::{
     hit_test_button, prepare_frame, ButtonOccurrence, HitButton, DEFAULT_MAX_FRAME_TEXT_BYTES,
@@ -45,6 +45,7 @@ pub enum RenderStepOutcome {
 
 struct FrameSubmission {
     list: DisplayList,
+    background: Color,
     buttons: Vec<HitButton>,
     replacement: Option<(LiveComponent, Option<ButtonOccurrence>)>,
 }
@@ -279,9 +280,11 @@ impl FrameCoordinator {
                         .logical_position(observed_scale_factor)
                         .and_then(|(x, y)| frame.button_occurrence_at(x, y, next_generation));
                     let hover_idx = hover.as_ref().map(|(idx, _)| *idx);
+                    let background = Color::from_rgba8(frame.window_background().0);
                     match frame.paint(hover_idx, None) {
                         Ok((list, buttons)) => Ok(FrameSubmission {
                             list,
+                            background,
                             buttons,
                             replacement: Some((live, hover.map(|(_, occ)| occ))),
                         }),
@@ -316,8 +319,9 @@ impl FrameCoordinator {
                 .pressed_button
                 .as_ref()
                 .and_then(|occ| frame.index_of_occurrence(self.generation, occ));
+            let background = Color::from_rgba8(frame.window_background().0);
             match frame.paint(hovered_idx, pressed_idx) {
-                Ok(painted) => Ok(painted),
+                Ok((list, buttons)) => Ok((list, background, buttons)),
                 Err(err) => {
                     self.component.abandon_preparation();
                     Err(err)
@@ -325,8 +329,9 @@ impl FrameCoordinator {
             }
         });
         match prepared {
-            Ok((list, buttons)) => Ok(FrameSubmission {
+            Ok((list, background, buttons)) => Ok(FrameSubmission {
                 list,
+                background,
                 buttons,
                 replacement: None,
             }),
@@ -562,6 +567,7 @@ pub trait RedrawHost {
     fn present_frame(
         &mut self,
         display_list: &DisplayList,
+        background: Color,
         scale_factor: f64,
     ) -> Result<FrameStatus, String>;
 }
@@ -629,7 +635,7 @@ pub fn drive_window_redraw(
             return (RenderStepOutcome::Continue { needs_redraw: true }, true);
         }
     }
-    let status = host.present_frame(&candidate.list, scale_factor);
+    let status = host.present_frame(&candidate.list, candidate.background, scale_factor);
     let outcome = coordinator.finish_present(candidate, scale_factor, status, diag_out);
     (outcome, true)
 }

@@ -677,7 +677,9 @@ mod tests {
                             .unwrap()
                             .style()
                             .bg(),
-                        Some(weft_syntax::Rgba8([170, 187, 204, 255]))
+                        Some(weft_compiler::StyleColor::Literal(weft_syntax::Rgba8([
+                            170, 187, 204, 255,
+                        ])))
                     );
                     Ok(())
                 },

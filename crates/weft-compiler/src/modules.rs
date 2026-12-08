@@ -6,12 +6,14 @@ use std::sync::Arc;
 
 use weft_syntax::{parse, Diagnostic, ParseOutput, Span};
 
-use crate::program::{format_path, Component, ComponentId, Context, ViewNodeKind};
+use crate::program::{format_path, Component, ComponentId, Context, Theme, ThemeId, ViewNodeKind};
 use crate::style::{dependency_order, StyleProperty, StyleSource, StyleSources, StyleTrace};
+use crate::theme::{check_token_ranges, ThemeRangeRecord, TokenRangeRef};
 use crate::types::{RecordId, TypeTable};
 use crate::{
     compile_with_imports, AnalysisOutput, ComponentScope, ComponentSignature, ContextInfo,
     ContextScope, ExecutableProgram, LoweringError, RecordScope, ResolvedStyle, StyleTable,
+    ThemeScope,
 };
 
 pub(crate) const FILE_BYTES: usize = 1 << 20;
@@ -209,6 +211,9 @@ enum Export {
         info: Option<ContextInfo>,
         public: bool,
     },
+    /// `id` is `None` until the declaring module is compiled, which an import sees only
+    /// across a module cycle, and references to the name then stay silent.
+    Theme { id: Option<ThemeId>, public: bool },
 }
 
 impl Loaded {
@@ -395,6 +400,7 @@ fn compile_graph(
             let document = &m.parsed.document;
             let mut decls: Vec<(usize, &str, Export)> = Vec::with_capacity(
                 document.styles.len()
+                    + document.themes.len()
                     + document.records.len()
                     + document.contexts.len()
                     + document.components.len(),
@@ -404,6 +410,16 @@ fn compile_graph(
                     decl.span.start,
                     decl.name.as_str(),
                     Export::Style(decl.public.then(ResolvedStyle::default)),
+                ));
+            }
+            for decl in &document.themes {
+                decls.push((
+                    decl.span.start,
+                    decl.name.as_str(),
+                    Export::Theme {
+                        id: None,
+                        public: decl.public,
+                    },
                 ));
             }
             for decl in &document.records {
@@ -450,6 +466,10 @@ fn compile_graph(
     let mut types = TypeTable::default();
     let mut lowered_contexts: Vec<Context> = Vec::new();
     let mut next_context_id = 0usize;
+    let mut lowered_themes: Vec<Theme> = Vec::new();
+    let mut next_theme_id = 0usize;
+    let mut graph_theme_records: Vec<ThemeRangeRecord> = Vec::new();
+    let mut graph_token_refs: Vec<TokenRangeRef> = Vec::new();
     let mut diagnostics = Vec::new();
     let mut selected_module = None;
     let mut next_component_id = 0usize;
@@ -477,6 +497,7 @@ fn compile_graph(
         let mut record_imports = RecordScope::new();
         let mut component_imports = ComponentScope::new();
         let mut context_imports = ContextScope::new();
+        let mut theme_imports = ThemeScope::new();
         let mut trace = property.map(|property| StyleTrace {
             property,
             file: m.file.clone(),
@@ -489,7 +510,8 @@ fn compile_graph(
                     Some((key, Export::Style(Some(_))))
                         if record_imports.contains_key(key)
                             || component_imports.contains_key(key)
-                            || context_imports.contains_key(key) =>
+                            || context_imports.contains_key(key)
+                            || theme_imports.contains_key(key) =>
                     {
                         ("name.duplicate", format!("`{name}` is already imported"))
                     }
@@ -512,6 +534,7 @@ fn compile_graph(
                             && !record_imports.contains_key(key)
                             && !component_imports.contains_key(key)
                             && !context_imports.contains_key(key)
+                            && !theme_imports.contains_key(key)
                         {
                             record_imports.insert(key.clone(), *id);
                             continue;
@@ -523,6 +546,7 @@ fn compile_graph(
                             && !record_imports.contains_key(key)
                             && !component_imports.contains_key(key)
                             && !context_imports.contains_key(key)
+                            && !theme_imports.contains_key(key)
                         {
                             component_imports.insert(key.clone(), sig.clone());
                             continue;
@@ -534,8 +558,21 @@ fn compile_graph(
                             && !record_imports.contains_key(key)
                             && !component_imports.contains_key(key)
                             && !context_imports.contains_key(key)
+                            && !theme_imports.contains_key(key)
                         {
                             context_imports.insert(key.clone(), *info);
+                            continue;
+                        }
+                        ("name.duplicate", format!("`{name}` is already imported"))
+                    }
+                    Some((key, Export::Theme { id, public: true })) => {
+                        if !imports.contains_key(key)
+                            && !record_imports.contains_key(key)
+                            && !component_imports.contains_key(key)
+                            && !context_imports.contains_key(key)
+                            && !theme_imports.contains_key(key)
+                        {
+                            theme_imports.insert(key.clone(), *id);
                             continue;
                         }
                         ("name.duplicate", format!("`{name}` is already imported"))
@@ -556,6 +593,10 @@ fn compile_graph(
                         "module.private",
                         format!("cannot import private context `{name}`"),
                     ),
+                    Some((_, Export::Theme { public: false, .. })) => (
+                        "module.private",
+                        format!("cannot import private theme `{name}`"),
+                    ),
                     None => (
                         "module.missing_export",
                         format!("module does not export `{name}`"),
@@ -570,12 +611,17 @@ fn compile_graph(
             record_imports,
             component_imports,
             context_imports,
+            theme_imports,
             std::mem::take(&mut m.errors),
             trace.as_mut(),
             Some(&m.file),
             &mut types,
             &mut lowered_contexts,
             &mut next_context_id,
+            &mut lowered_themes,
+            &mut next_theme_id,
+            &mut graph_theme_records,
+            &mut graph_token_refs,
             &mut next_component_id,
         );
         let mut module = compiled.module;
@@ -596,6 +642,11 @@ fn compile_graph(
         for (name, info) in &compiled.contexts {
             if let Some(Export::Context { info: slot, .. }) = exports[i].get_mut(name) {
                 *slot = Some(*info);
+            }
+        }
+        for (name, theme_id) in &compiled.themes {
+            if let Some(Export::Theme { id: slot, .. }) = exports[i].get_mut(name) {
+                *slot = Some(*theme_id);
             }
         }
         for (name, sig) in &compiled.components {
@@ -622,6 +673,17 @@ fn compile_graph(
             diagnostics.append(&mut module.diagnostics);
         }
     }
+    let mut range_diags = Vec::new();
+    check_token_ranges(&graph_theme_records, &graph_token_refs, &mut range_diags);
+    if let Some(selected_mod) = selected_module.as_mut() {
+        let selected_file = loaded[selected].file.as_ref();
+        for d in &range_diags {
+            if d.file.as_deref() == Some(selected_file) {
+                selected_mod.diagnostics.push(d.clone());
+            }
+        }
+    }
+    diagnostics.append(&mut range_diags);
     let program = if emit_program {
         finalize_graph_program(
             selected,
@@ -630,6 +692,7 @@ fn compile_graph(
             next_component_id,
             types,
             lowered_contexts,
+            lowered_themes,
             &mut diagnostics,
         )
     } else {
@@ -654,6 +717,7 @@ fn compile_graph(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_graph_program(
     entry_module: usize,
     loaded: &[Loaded],
@@ -661,6 +725,7 @@ fn finalize_graph_program(
     provisional_count: usize,
     types: TypeTable,
     contexts: Vec<Context>,
+    themes: Vec<Theme>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<ExecutableProgram> {
     if !diagnostics.is_empty() {
@@ -761,7 +826,8 @@ fn finalize_graph_program(
     Some(
         ExecutableProgram::new(Some(entry_file), final_components)
             .with_types(types)
-            .with_contexts(contexts),
+            .with_contexts(contexts)
+            .with_themes(themes),
     )
 }
 

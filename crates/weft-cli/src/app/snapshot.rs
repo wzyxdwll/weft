@@ -2,9 +2,14 @@ use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
-use weft_compiler::program::ComponentId;
-use weft_compiler::{ExecutableProgram, StyleSource, StyleSources};
-use weft_engine::{prepare_frame, LiveComponent, PreparedNode, DEFAULT_MAX_FRAME_TEXT_BYTES};
+use weft_compiler::program::{ComponentId, NodeLength};
+use weft_compiler::{
+    ExecutableProgram, StyleColor, StyleNumber, StyleProperty, StyleSource, StyleSources,
+    ThemeToken,
+};
+use weft_engine::{
+    prepare_frame, LiveComponent, PreparedNode, ThemeIdentity, DEFAULT_MAX_FRAME_TEXT_BYTES,
+};
 use weft_layout::{Rect, Size};
 use weft_render::{run_with_suppressed_panic_hook, FontWeight, TextEngine};
 use weft_syntax::Rgba8;
@@ -29,6 +34,103 @@ fn color_json(color: Option<Rgba8>) -> String {
     match color {
         Some(Rgba8([r, g, b, a])) => format!("\"#{r:02x}{g:02x}{b:02x}{a:02x}\""),
         None => "null".into(),
+    }
+}
+
+fn theme_json(theme: Option<&ThemeIdentity>, entry_file: &Path) -> String {
+    match theme {
+        Some(theme) => {
+            let file = theme.file().unwrap_or(entry_file);
+            format!(
+                r#"{{"file":{},"name":{}}}"#,
+                Quoted(&path_text(file)),
+                Quoted(theme.name()),
+            )
+        }
+        None => "null".into(),
+    }
+}
+
+fn opt_token_json(token: Option<ThemeToken>) -> String {
+    token.map_or_else(|| "null".into(), |t| Quoted(t.name()).to_string())
+}
+
+fn explanation_token_json(node: PreparedNode<'_>, property: StyleProperty) -> String {
+    let style = node.unresolved_style();
+    let is_button = node.button_index().is_some();
+    let is_label = node.label_text().is_some();
+    let length_token = |len: Option<NodeLength>, default: Option<ThemeToken>| match len {
+        Some(NodeLength::Token(token)) => opt_token_json(Some(token)),
+        Some(NodeLength::Px(_) | NodeLength::Binding(_)) => "null".into(),
+        None => opt_token_json(default),
+    };
+    let color_token = |color: Option<StyleColor>, default: Option<ThemeToken>| match color {
+        Some(StyleColor::Token(token)) => opt_token_json(Some(token)),
+        Some(StyleColor::Literal(_)) => "null".into(),
+        None => opt_token_json(default),
+    };
+    let number_token = |num: Option<StyleNumber>, default: Option<ThemeToken>| match num {
+        Some(StyleNumber::Token(token)) => opt_token_json(Some(token)),
+        Some(StyleNumber::Literal(_)) => "null".into(),
+        None => opt_token_json(default),
+    };
+    match property.name() {
+        "padding_x" => length_token(
+            style.padding_x(),
+            is_button.then_some(ThemeToken::ButtonPadding),
+        ),
+        "padding_y" => length_token(
+            style.padding_y(),
+            is_button.then_some(ThemeToken::ButtonPadding),
+        ),
+        "width" => length_token(style.width(), None),
+        "height" => length_token(style.height(), None),
+        "bg" => color_token(style.bg(), is_button.then_some(ThemeToken::ButtonBg)),
+        "hover_bg" => match style.hover_bg() {
+            Some(StyleColor::Token(token)) => opt_token_json(Some(token)),
+            Some(StyleColor::Literal(_)) => "null".into(),
+            None if is_button => match style.bg() {
+                Some(StyleColor::Token(token)) => opt_token_json(Some(token)),
+                Some(StyleColor::Literal(_)) => "null".into(),
+                None => opt_token_json(Some(ThemeToken::ButtonHoverBg)),
+            },
+            None => "null".into(),
+        },
+        "radius" => number_token(
+            style.radius(),
+            is_button.then_some(ThemeToken::ButtonRadius),
+        ),
+        "border" => match style.border() {
+            Some(border) => {
+                let width = match border.width {
+                    StyleNumber::Token(token) => Some(token),
+                    StyleNumber::Literal(_) => None,
+                };
+                let color = match border.color {
+                    StyleColor::Token(token) => Some(token),
+                    StyleColor::Literal(_) => None,
+                };
+                if width.is_none() && color.is_none() {
+                    "null".into()
+                } else {
+                    format!(
+                        r#"{{"width":{},"color":{}}}"#,
+                        opt_token_json(width),
+                        opt_token_json(color),
+                    )
+                }
+            }
+            None => "null".into(),
+        },
+        "size" => length_token(style.size(), is_label.then_some(ThemeToken::FontSize)),
+        "color" => color_token(style.color(), is_label.then_some(ThemeToken::Text)),
+        "grow" => number_token(style.grow(), None),
+        "shrink" => number_token(style.shrink(), None),
+        "min_width" => number_token(style.min_width(), None),
+        "max_width" => number_token(style.max_width(), None),
+        "min_height" => number_token(style.min_height(), None),
+        "max_height" => number_token(style.max_height(), None),
+        _ => "null".into(),
     }
 }
 
@@ -104,7 +206,8 @@ fn style_json(node: PreparedNode<'_>) -> String {
     format!(
         concat!(
             r#"{{"padding_x":{},"padding_y":{},"width":{},"height":{},"bg":{},"hover_bg":{},"#,
-            r#""radius":{},"border":{},"size":{},"weight":{},"color":{}}}"#
+            r#""radius":{},"border":{},"size":{},"weight":{},"color":{},"#,
+            r#""grow":{},"shrink":{},"min_width":{},"max_width":{},"min_height":{},"max_height":{}}}"#
         ),
         padding.0,
         padding.1,
@@ -112,11 +215,17 @@ fn style_json(node: PreparedNode<'_>) -> String {
         pixels(node.requested_height()),
         color_json(style.bg()),
         color_json(style.hover_bg()),
-        style.radius().unwrap_or(0.0),
+        node.radius(),
         border,
         size,
         weight,
-        color_json(color)
+        color_json(color),
+        node.grow(),
+        node.shrink(),
+        pixels(node.min_width()),
+        pixels(node.max_width()),
+        pixels(node.min_height()),
+        pixels(node.max_height()),
     )
 }
 
@@ -152,11 +261,13 @@ pub(crate) fn capture(
         )
     })?;
     let mut out = format!(
-        r#"{{"schema_version":{SCHEMA_VERSION},"ok":true,"file":{},"component":{},"viewport":{{"width":{},"height":{}}}"#,
+        r#"{{"schema_version":{SCHEMA_VERSION},"ok":true,"file":{},"component":{},"viewport":{{"width":{},"height":{}}},"window":{{"background":{},"theme":{}}}"#,
         Quoted(&path_text(file)),
         Quoted(&comp_name),
         viewport.width,
-        viewport.height
+        viewport.height,
+        color_json(Some(frame.window_background())),
+        theme_json(frame.window_theme(), file)
     );
     match options.node.as_ref() {
         Some(selector) => {
@@ -170,13 +281,14 @@ pub(crate) fn capture(
             let content_rect = node.content_rect()?;
             write!(
                 out,
-                r#","node":{{"path":{},"tag":{},"file":{},"component":{},"span":{},"text":{}"#,
+                r#","node":{{"path":{},"tag":{},"file":{},"component":{},"span":{},"text":{},"theme":{}"#,
                 Quoted(selector.label),
                 Quoted(node.tag()),
                 Quoted(&path_text(owner_file)),
                 Quoted(owner.name()),
                 span_json(span),
-                text_json(node)
+                text_json(node),
+                theme_json(node.theme(), file)
             )
             .expect("writing to a String");
             write!(
@@ -200,9 +312,10 @@ pub(crate) fn capture(
                 let source = style_sources.and_then(|sources| sources.get(owner_file, span));
                 write!(
                     out,
-                    r#","explanation":{{"property":{},"source":{}}}"#,
+                    r#","explanation":{{"property":{},"source":{},"token":{}}}"#,
                     Quoted(property.name()),
-                    source_json(source)
+                    source_json(source),
+                    explanation_token_json(node, property)
                 )
                 .expect("writing to a String");
             }
@@ -265,7 +378,9 @@ mod tests {
         assert!(
             leaf.contains(r##""paint":{"background":"#505050ff","hover_background":"#606060ff"}"##)
         );
-        assert!(leaf.contains(r#""explanation":{"property":"hover_bg","source":null}"#));
+        assert!(leaf.contains(
+            r#""explanation":{"property":"hover_bg","source":null,"token":"button_hover_bg"}"#
+        ));
     }
 
     #[test]

@@ -67,7 +67,7 @@ pub enum JustifyContent {
 }
 
 /// Core Flexbox layout style properties mapped from `.wf` attributes.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutStyle {
     pub direction: FlexDirection,
     pub gap: f32,
@@ -79,17 +79,71 @@ pub struct LayoutStyle {
     pub justify_content: JustifyContent,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    pub min_width: Option<f32>,
+    pub max_width: Option<f32>,
+    pub min_height: Option<f32>,
+    pub max_height: Option<f32>,
+    pub grow: f32,
+    pub shrink: f32,
     pub fill_width: bool,
     pub fill_height: bool,
+}
+
+impl Default for LayoutStyle {
+    fn default() -> Self {
+        Self {
+            direction: FlexDirection::default(),
+            gap: 0.0,
+            padding: 0.0,
+            padding_x: None,
+            padding_y: None,
+            align_items: AlignItems::default(),
+            justify_content: JustifyContent::default(),
+            width: None,
+            height: None,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
+            grow: 0.0,
+            shrink: 1.0,
+            fill_width: false,
+            fill_height: false,
+        }
+    }
+}
+
+/// Pre-measured bounds for a width-aware text leaf.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextLeaf {
+    /// Caller-chosen identifier passed back to the height callback.
+    pub id: usize,
+    /// Natural single-line (explicit-break-only) size.
+    pub natural: Size,
+    /// Answer from measuring at maximum width 0: `width` is the min-content width,
+    /// and `height` is the height wrapped at content width 0.
+    pub zero_width: Size,
+}
+
+/// Intrinsic content sizing for a leaf node.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum LeafContent {
+    /// Container or empty leaf with zero intrinsic size.
+    #[default]
+    None,
+    /// Leaf with fixed intrinsic size (e.g., plain leaves or `compute_stack_layout`).
+    Fixed(Size),
+    /// Width-aware text leaf measured during layout through the height callback.
+    Text(TextLeaf),
 }
 
 /// Input layout tree node passed into [`compute_layout`].
 #[derive(Debug, Clone)]
 pub struct LayoutNodeSpec {
     pub style: LayoutStyle,
-    /// Intrinsic leaf size (e.g., measured text or button bounds) supplied via Taffy's measure
-    /// callback while keeping unspecified axes `auto` so `align: stretch` works per CSS Flexbox.
-    pub intrinsic_size: Option<Size>,
+    /// Intrinsic leaf content supplied via Taffy's measure callback while keeping unspecified
+    /// axes `auto` so `align: stretch` and Flexbox sizing work per CSS Flexbox.
+    pub leaf: LeafContent,
     pub children: Vec<LayoutNodeSpec>,
 }
 
@@ -97,19 +151,32 @@ pub struct LayoutNodeSpec {
 #[derive(Debug, Clone)]
 pub struct LayoutNodeResult {
     pub rect: Rect,
+    /// Final unrounded content-box width for a [`LeafContent::Text`] node
+    /// (unrounded border-box width minus both horizontal paddings, never below `0.0`).
+    pub unrounded_content_width: Option<f32>,
     pub children: Vec<LayoutNodeResult>,
 }
 
 /// Compute Flexbox layout for a UI tree inside `viewport` using `taffy`.
 ///
+/// `measure_height` is called on the calling thread for any [`LeafContent::Text`] node whose
+/// height is needed at a positive content width strictly below its natural width.
+///
 /// Returns an error if laying out a deep tree requires a larger worker stack and the operating
 /// system cannot start the layout thread.
-pub fn compute_layout(root: &LayoutNodeSpec, viewport: Size) -> Result<LayoutNodeResult, String> {
+pub fn compute_layout<F>(
+    root: &LayoutNodeSpec,
+    viewport: Size,
+    mut measure_height: F,
+) -> Result<LayoutNodeResult, String>
+where
+    F: FnMut(usize, f32) -> f32,
+{
     let available = tf::Size {
         width: tf::AvailableSpace::Definite(viewport.width),
         height: tf::AvailableSpace::Definite(viewport.height),
     };
-    compute_layout_with_available(root, available)
+    compute_layout_with_available(root, available, &mut measure_height)
 }
 
 /// Nesting depth above which Taffy's recursive Flexbox pass runs on an 8 MiB worker stack.
@@ -135,22 +202,102 @@ fn spec_depth_exceeds(root: &LayoutNodeSpec, limit: usize) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+enum LeafContext {
+    Fixed(Size),
+    Text {
+        leaf: TextLeaf,
+        pad_x: f32,
+        has_width: bool,
+        fill_width: bool,
+        has_height: bool,
+        fill_height: bool,
+        min_width: Option<f32>,
+        max_width: Option<f32>,
+    },
+}
+
 fn compute_layout_direct(
     root: &LayoutNodeSpec,
     available: tf::Size<tf::AvailableSpace>,
+    measure_height: &mut dyn FnMut(usize, f32) -> f32,
 ) -> LayoutNodeResult {
-    let mut tree: TaffyTree<Option<Size>> = TaffyTree::new();
+    let mut tree: TaffyTree<LeafContext> = TaffyTree::new();
     let root_id = build_taffy_tree(&mut tree, root);
 
     tree.compute_layout_with_measure(
         root_id,
         available,
-        |inputs, _node_id, node_context, style| {
-            let intrinsic = node_context.and_then(|opt| *opt).unwrap_or(Size {
-                width: 0.0,
-                height: 0.0,
-            });
-            taffy::compute_leaf_layout(
+        |inputs, _node_id, node_context, style| match node_context.copied() {
+            Some(LeafContext::Text {
+                leaf,
+                pad_x,
+                has_width,
+                fill_width,
+                has_height,
+                fill_height,
+                min_width,
+                max_width,
+            }) => taffy::compute_leaf_layout(
+                inputs,
+                style,
+                |_, _| 0.0,
+                |_known_dimensions, available_space| {
+                    let style_sets_width =
+                        has_width || (fill_width && inputs.parent_size.width.is_some());
+                    let width_fixed = inputs.known_dimensions.width.is_some()
+                        || (inputs.sizing_mode == taffy::SizingMode::InherentSize
+                            && style_sets_width);
+
+                    let mut content_width = if width_fixed {
+                        match available_space.width {
+                            tf::AvailableSpace::Definite(w) => w,
+                            _ => {
+                                unreachable!("fixed width always yields definite available space")
+                            }
+                        }
+                    } else {
+                        let mut w = match available_space.width {
+                            tf::AvailableSpace::MinContent => leaf.zero_width.width,
+                            tf::AvailableSpace::MaxContent => leaf.natural.width,
+                            tf::AvailableSpace::Definite(a) => {
+                                leaf.natural.width.min(leaf.zero_width.width.max(a))
+                            }
+                        };
+                        if let Some(max_w) = max_width {
+                            w = w.min(max_w - pad_x);
+                        }
+                        if let Some(min_w) = min_width {
+                            w = w.max(min_w - pad_x);
+                        }
+                        w
+                    };
+                    if content_width <= 0.0 {
+                        content_width = 0.0;
+                    }
+
+                    let style_sets_height =
+                        has_height || (fill_height && inputs.parent_size.height.is_some());
+                    let height_unused = inputs.axis == taffy::RequestedAxis::Horizontal
+                        || inputs.known_dimensions.height.is_some()
+                        || (inputs.sizing_mode == taffy::SizingMode::InherentSize
+                            && style_sets_height);
+
+                    let content_height = if height_unused || content_width >= leaf.natural.width {
+                        leaf.natural.height
+                    } else if content_width == 0.0 {
+                        leaf.zero_width.height
+                    } else {
+                        measure_height(leaf.id, content_width)
+                    };
+
+                    tf::Size {
+                        width: content_width,
+                        height: content_height,
+                    }
+                },
+            ),
+            Some(LeafContext::Fixed(intrinsic)) => taffy::compute_leaf_layout(
                 inputs,
                 style,
                 |_, _| 0.0,
@@ -158,7 +305,16 @@ fn compute_layout_direct(
                     width: known_dimensions.width.unwrap_or(intrinsic.width),
                     height: known_dimensions.height.unwrap_or(intrinsic.height),
                 },
-            )
+            ),
+            None => taffy::compute_leaf_layout(
+                inputs,
+                style,
+                |_, _| 0.0,
+                |known_dimensions, _available_space| tf::Size {
+                    width: known_dimensions.width.unwrap_or(0.0),
+                    height: known_dimensions.height.unwrap_or(0.0),
+                },
+            ),
         },
     )
     .expect("taffy layout computation failed");
@@ -169,23 +325,50 @@ fn compute_layout_direct(
 fn compute_layout_with_available(
     root: &LayoutNodeSpec,
     available: tf::Size<tf::AvailableSpace>,
+    measure_height: &mut dyn FnMut(usize, f32) -> f32,
 ) -> Result<LayoutNodeResult, String> {
     if spec_depth_exceeds(root, DEEP_LAYOUT_DEPTH_THRESHOLD) {
         return std::thread::scope(|scope| {
-            match std::thread::Builder::new()
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<(usize, f32)>();
+            let (resp_tx, resp_rx) = std::sync::mpsc::channel::<f32>();
+            let handle = match std::thread::Builder::new()
                 .name("weft-deep-layout".into())
                 .stack_size(DEEP_LAYOUT_STACK_BYTES)
-                .spawn_scoped(scope, move || compute_layout_direct(root, available))
+                .spawn_scoped(scope, move || {
+                    let mut relay = |id, width| {
+                        if req_tx.send((id, width)).is_err() {
+                            return 0.0;
+                        }
+                        resp_rx.recv().unwrap_or(0.0)
+                    };
+                    compute_layout_direct(root, available, &mut relay)
+                }) {
+                Ok(handle) => handle,
+                Err(err) => return Err(format!("could not start layout thread: {err}")),
+            };
             {
-                Ok(handle) => match handle.join() {
-                    Ok(result) => Ok(result),
-                    Err(payload) => std::panic::resume_unwind(payload),
-                },
-                Err(err) => Err(format!("could not start layout thread: {err}")),
+                let req_rx = req_rx;
+                let resp_tx = resp_tx;
+                while let Ok((id, width)) = req_rx.recv() {
+                    let height = measure_height(id, width);
+                    if resp_tx.send(height).is_err() {
+                        break;
+                    }
+                }
+            }
+            match handle.join() {
+                Ok(result) => Ok(result),
+                Err(payload) => std::panic::resume_unwind(payload),
             }
         });
     }
-    Ok(compute_layout_direct(root, available))
+    Ok(compute_layout_direct(root, available, measure_height))
+}
+
+fn opt_bound(value: Option<f32>) -> tf::LengthPercentageAuto {
+    value
+        .map(tf::LengthPercentageAuto::length)
+        .unwrap_or_else(tf::LengthPercentageAuto::auto)
 }
 
 fn to_taffy_style(s: &LayoutStyle) -> tf::Style {
@@ -211,6 +394,8 @@ fn to_taffy_style(s: &LayoutStyle) -> tf::Style {
             FlexDirection::Row => tf::FlexDirection::Row,
             FlexDirection::Column => tf::FlexDirection::Column,
         },
+        flex_grow: s.grow,
+        flex_shrink: s.shrink,
         align_items: match s.align_items {
             AlignItems::Start => tf::AlignItems::FLEX_START,
             AlignItems::Center => tf::AlignItems::CENTER,
@@ -234,11 +419,19 @@ fn to_taffy_style(s: &LayoutStyle) -> tf::Style {
             bottom: tf::LengthPercentage::length(s.padding_y.unwrap_or(s.padding)),
         },
         size: tf::Size { width, height },
+        min_size: tf::Size {
+            width: opt_bound(s.min_width),
+            height: opt_bound(s.min_height),
+        },
+        max_size: tf::Size {
+            width: opt_bound(s.max_width),
+            height: opt_bound(s.max_height),
+        },
         ..Default::default()
     }
 }
 
-fn build_taffy_tree(tree: &mut TaffyTree<Option<Size>>, root: &LayoutNodeSpec) -> tf::NodeId {
+fn build_taffy_tree(tree: &mut TaffyTree<LeafContext>, root: &LayoutNodeSpec) -> tf::NodeId {
     enum Task<'a> {
         Enter(&'a LayoutNodeSpec),
         Build(&'a LayoutNodeSpec, usize),
@@ -258,11 +451,30 @@ fn build_taffy_tree(tree: &mut TaffyTree<Option<Size>>, root: &LayoutNodeSpec) -
                 let split = built.len() - child_count;
                 let taffy_style = to_taffy_style(&spec.style);
                 let node_id = if child_count == 0 {
-                    if spec.intrinsic_size.is_some() {
-                        tree.new_leaf_with_context(taffy_style, spec.intrinsic_size)
+                    match spec.leaf {
+                        LeafContent::None => {
+                            tree.new_leaf(taffy_style).expect("taffy new_leaf failed")
+                        }
+                        LeafContent::Fixed(sz) => tree
+                            .new_leaf_with_context(taffy_style, LeafContext::Fixed(sz))
+                            .expect("taffy new_leaf_with_context failed"),
+                        LeafContent::Text(leaf) => {
+                            let px = spec.style.padding_x.unwrap_or(spec.style.padding);
+                            tree.new_leaf_with_context(
+                                taffy_style,
+                                LeafContext::Text {
+                                    leaf,
+                                    pad_x: px * 2.0,
+                                    has_width: spec.style.width.is_some(),
+                                    fill_width: spec.style.fill_width,
+                                    has_height: spec.style.height.is_some(),
+                                    fill_height: spec.style.fill_height,
+                                    min_width: spec.style.min_width,
+                                    max_width: spec.style.max_width,
+                                },
+                            )
                             .expect("taffy new_leaf_with_context failed")
-                    } else {
-                        tree.new_leaf(taffy_style).expect("taffy new_leaf failed")
+                        }
                     }
                 } else {
                     tree.new_with_children(taffy_style, &built[split..])
@@ -277,13 +489,13 @@ fn build_taffy_tree(tree: &mut TaffyTree<Option<Size>>, root: &LayoutNodeSpec) -
 }
 
 fn extract_results(
-    tree: &TaffyTree<Option<Size>>,
+    tree: &TaffyTree<LeafContext>,
     root_id: tf::NodeId,
     root_spec: &LayoutNodeSpec,
 ) -> LayoutNodeResult {
     enum Task<'a> {
         Enter(tf::NodeId, &'a LayoutNodeSpec, f32, f32),
-        Finish(Rect, usize),
+        Finish(Rect, Option<f32>, usize),
     }
     let mut stack = vec![Task::Enter(root_id, root_spec, 0.0, 0.0)];
     let mut results: Vec<LayoutNodeResult> = Vec::new();
@@ -299,17 +511,30 @@ fn extract_results(
                     width: layout.size.width,
                     height: layout.size.height,
                 };
+                let unrounded_content_width = match spec.leaf {
+                    LeafContent::Text(_) => {
+                        let unrounded = tree.unrounded_layout(node_id);
+                        let px = spec.style.padding_x.unwrap_or(spec.style.padding);
+                        let w = unrounded.size.width - px * 2.0;
+                        Some(if w <= 0.0 { 0.0 } else { w })
+                    }
+                    LeafContent::None | LeafContent::Fixed(_) => None,
+                };
                 let taffy_children = tree.children(node_id).expect("missing taffy children");
                 let count = taffy_children.len().min(spec.children.len());
-                stack.push(Task::Finish(rect, count));
+                stack.push(Task::Finish(rect, unrounded_content_width, count));
                 for (cid, cspec) in taffy_children.into_iter().zip(spec.children.iter()).rev() {
                     stack.push(Task::Enter(cid, cspec, abs_x, abs_y));
                 }
             }
-            Task::Finish(rect, child_count) => {
+            Task::Finish(rect, unrounded_content_width, child_count) => {
                 let split = results.len() - child_count;
                 let children = results.split_off(split);
-                results.push(LayoutNodeResult { rect, children });
+                results.push(LayoutNodeResult {
+                    rect,
+                    unrounded_content_width,
+                    children,
+                });
             }
         }
     }
@@ -322,12 +547,12 @@ fn extract_results(
 pub fn compute_stack_layout(style: LayoutStyle, child_sizes: &[Size]) -> (Size, Vec<Rect>) {
     let root = LayoutNodeSpec {
         style,
-        intrinsic_size: None,
+        leaf: LeafContent::None,
         children: child_sizes
             .iter()
             .map(|&sz| LayoutNodeSpec {
                 style: LayoutStyle::default(),
-                intrinsic_size: Some(sz),
+                leaf: LeafContent::Fixed(sz),
                 children: Vec::new(),
             })
             .collect(),
@@ -342,7 +567,8 @@ pub fn compute_stack_layout(style: LayoutStyle, child_sizes: &[Size]) -> (Size, 
             .map(tf::AvailableSpace::Definite)
             .unwrap_or(tf::AvailableSpace::MaxContent),
     };
-    let result = compute_layout_direct(&root, available);
+    let mut noop = |_, _| 0.0;
+    let result = compute_layout_direct(&root, available, &mut noop);
     let total = Size {
         width: result.rect.width,
         height: result.rect.height,
@@ -364,7 +590,7 @@ mod tests {
                 padding_x: Some(3.0),
                 ..Default::default()
             },
-            intrinsic_size: Some(Size {
+            leaf: LeafContent::Fixed(Size {
                 width: 20.0,
                 height: 10.0,
             }),
@@ -376,10 +602,12 @@ mod tests {
                 padding_y: Some(5.0),
                 ..Default::default()
             },
-            intrinsic_size: None,
+            leaf: LeafContent::None,
             children: vec![leaf],
         };
-        let result = compute_layout_with_available(&root, tf::Size::MAX_CONTENT).unwrap();
+        let mut noop = |_, _| 0.0;
+        let result =
+            compute_layout_with_available(&root, tf::Size::MAX_CONTENT, &mut noop).unwrap();
         assert_eq!(
             result.rect,
             Rect {
@@ -444,14 +672,14 @@ mod tests {
                 fill_height: true,
                 ..Default::default()
             },
-            intrinsic_size: None,
+            leaf: LeafContent::None,
             children: vec![LayoutNodeSpec {
                 style: LayoutStyle {
                     width: Some(200.0),
                     height: Some(100.0),
                     ..Default::default()
                 },
-                intrinsic_size: None,
+                leaf: LeafContent::None,
                 children: Vec::new(),
             }],
         };
@@ -462,6 +690,7 @@ mod tests {
                 width: 600.0,
                 height: 400.0,
             },
+            |_, _| 0.0,
         )
         .unwrap();
         assert_eq!(result.children[0].rect.x, 200.0);
@@ -479,12 +708,12 @@ mod tests {
                 align_items: AlignItems::Stretch,
                 ..Default::default()
             },
-            intrinsic_size: None,
+            leaf: LeafContent::None,
             children: vec![
                 // Auto width -> stretches to 300 - 24 = 276, keeps natural height 36
                 LayoutNodeSpec {
                     style: LayoutStyle::default(),
-                    intrinsic_size: Some(Size {
+                    leaf: LeafContent::Fixed(Size {
                         width: 80.0,
                         height: 36.0,
                     }),
@@ -496,7 +725,7 @@ mod tests {
                         width: Some(120.0),
                         ..Default::default()
                     },
-                    intrinsic_size: Some(Size {
+                    leaf: LeafContent::Fixed(Size {
                         width: 80.0,
                         height: 36.0,
                     }),
@@ -510,6 +739,7 @@ mod tests {
                 width: 600.0,
                 height: 400.0,
             },
+            |_, _| 0.0,
         )
         .unwrap();
         assert_eq!(col_res.children[0].rect.width, 276.0);
@@ -526,10 +756,10 @@ mod tests {
                 align_items: AlignItems::Stretch,
                 ..Default::default()
             },
-            intrinsic_size: None,
+            leaf: LeafContent::None,
             children: vec![LayoutNodeSpec {
                 style: LayoutStyle::default(),
-                intrinsic_size: Some(Size {
+                leaf: LeafContent::Fixed(Size {
                     width: 90.0,
                     height: 30.0,
                 }),
@@ -542,6 +772,7 @@ mod tests {
                 width: 600.0,
                 height: 400.0,
             },
+            |_, _| 0.0,
         )
         .unwrap();
         assert_eq!(row_res.children[0].rect.width, 90.0);
@@ -555,10 +786,10 @@ mod tests {
                 align_items: AlignItems::Start,
                 ..Default::default()
             },
-            intrinsic_size: None,
+            leaf: LeafContent::None,
             children: vec![LayoutNodeSpec {
                 style: LayoutStyle::default(),
-                intrinsic_size: Some(Size {
+                leaf: LeafContent::Fixed(Size {
                     width: 80.0,
                     height: 36.0,
                 }),
@@ -571,6 +802,7 @@ mod tests {
                 width: 600.0,
                 height: 400.0,
             },
+            |_, _| 0.0,
         )
         .unwrap();
         assert_eq!(start_res.children[0].rect.width, 80.0);
@@ -638,5 +870,599 @@ mod tests {
             height: 20.0,
         };
         assert!(!empty.contains(10.0, 15.0));
+    }
+
+    fn box_node(style: LayoutStyle) -> LayoutNodeSpec {
+        LayoutNodeSpec {
+            style,
+            leaf: LeafContent::None,
+            children: Vec::new(),
+        }
+    }
+
+    fn fixed_node(style: LayoutStyle, width: f32, height: f32) -> LayoutNodeSpec {
+        LayoutNodeSpec {
+            style,
+            leaf: LeafContent::Fixed(Size { width, height }),
+            children: Vec::new(),
+        }
+    }
+
+    fn text_node(style: LayoutStyle, id: usize, natural: Size, zero_width: Size) -> LayoutNodeSpec {
+        LayoutNodeSpec {
+            style,
+            leaf: LeafContent::Text(TextLeaf {
+                id,
+                natural,
+                zero_width,
+            }),
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn flex_grow_shares_by_factor_including_fractional_sums_with_and_without_gap() {
+        let vp = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+
+        // 1:3 ratio in a 100px row -> 25 and 75.
+        let proportional = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(100.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    grow: 1.0,
+                    ..Default::default()
+                }),
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    grow: 3.0,
+                    ..Default::default()
+                }),
+            ],
+        };
+        let res = compute_layout(&proportional, vp, |_, _| 0.0).unwrap();
+        assert_eq!(res.children[0].rect.width, 25.0);
+        assert_eq!(res.children[1].rect.width, 75.0);
+
+        // Fractional sum < 1 without gap: single item grow 0.5 takes half of free space (50).
+        let half = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(100.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![box_node(LayoutStyle {
+                width: Some(0.0),
+                height: Some(20.0),
+                grow: 0.5,
+                ..Default::default()
+            })],
+        };
+        let half_res = compute_layout(&half, vp, |_, _| 0.0).unwrap();
+        assert_eq!(half_res.children[0].rect.width, 50.0);
+
+        // Two items with width 0 and grow 0.25 without gap -> 25 each.
+        let quarters_no_gap = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(100.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    grow: 0.25,
+                    ..Default::default()
+                }),
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    grow: 0.25,
+                    ..Default::default()
+                }),
+            ],
+        };
+        let q_no_gap = compute_layout(&quarters_no_gap, vp, |_, _| 0.0).unwrap();
+        assert_eq!(q_no_gap.children[0].rect.width, 25.0);
+        assert_eq!(q_no_gap.children[1].rect.width, 25.0);
+
+        // RFC 0009 Flex sizing: 100px Row with gap 20 and two items with width 0 and grow 0.25
+        // get 10 pixels each under Taffy 0.16.
+        let quarters_with_gap = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(100.0),
+                gap: 20.0,
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    grow: 0.25,
+                    ..Default::default()
+                }),
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    grow: 0.25,
+                    ..Default::default()
+                }),
+            ],
+        };
+        let q_gap = compute_layout(&quarters_with_gap, vp, |_, _| 0.0).unwrap();
+        assert_eq!(q_gap.children[0].rect.width, 10.0);
+        assert_eq!(q_gap.children[1].rect.width, 10.0);
+    }
+
+    #[test]
+    fn flex_shrink_weights_by_inner_base_size_with_unequal_paddings() {
+        let vp = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        // Item A: width 100, padding_x 0 -> inner base 100.
+        // Item B: width 100, padding_x 25 (total horizontal padding 50) -> inner base 50.
+        // In a 140px Row (overflow 60), A shrinks by 60 * 100/150 = 40 -> 60,
+        // B shrinks by 60 * 50/150 = 20 -> 80.
+        let row = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(140.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![
+                box_node(LayoutStyle {
+                    width: Some(100.0),
+                    height: Some(20.0),
+                    min_width: Some(0.0),
+                    ..Default::default()
+                }),
+                box_node(LayoutStyle {
+                    width: Some(100.0),
+                    height: Some(20.0),
+                    padding_x: Some(25.0),
+                    min_width: Some(0.0),
+                    ..Default::default()
+                }),
+            ],
+        };
+        let res = compute_layout(&row, vp, |_, _| 0.0).unwrap();
+        assert_eq!(res.children[0].rect.width, 60.0);
+        assert_eq!(res.children[1].rect.width, 80.0);
+
+        // Padding floor: in a 40px Row, B cannot shrink below its horizontal padding of 50 while
+        // A shrinks to 0.
+        let tight_row = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(40.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: row.children,
+        };
+        let tight_res = compute_layout(&tight_row, vp, |_, _| 0.0).unwrap();
+        assert_eq!(tight_res.children[0].rect.width, 0.0);
+        assert_eq!(tight_res.children[1].rect.width, 50.0);
+    }
+
+    #[test]
+    fn automatic_minimum_and_min_width_zero_below_it() {
+        let vp = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let nat = Size {
+            width: 160.0,
+            height: 20.0,
+        };
+        let zero = Size {
+            width: 64.0,
+            height: 60.0,
+        };
+
+        // Without min_width, the label refuses to shrink below its min-content width of 64.
+        let auto_min_row = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(40.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![text_node(LayoutStyle::default(), 0, nat, zero)],
+        };
+        let res_auto = compute_layout(&auto_min_row, vp, |_, _| 40.0).unwrap();
+        assert_eq!(res_auto.children[0].rect.width, 64.0);
+        assert_eq!(res_auto.children[0].rect.height, 40.0);
+
+        // With min_width: 0, the label shrinks to 40 below its min-content width.
+        let zero_min_row = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(40.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![text_node(
+                LayoutStyle {
+                    min_width: Some(0.0),
+                    ..Default::default()
+                },
+                0,
+                nat,
+                zero,
+            )],
+        };
+        let mut queried = Vec::new();
+        let res_zero = compute_layout(&zero_min_row, vp, |id, w| {
+            queried.push((id, w));
+            60.0
+        })
+        .unwrap();
+        assert_eq!(res_zero.children[0].rect.width, 40.0);
+        assert_eq!(res_zero.children[0].rect.height, 60.0);
+        assert_eq!(queried, vec![(0, 40.0)]);
+
+        // A label with width: 200 and short text (natural = min-content = 40) in a 120px Row
+        // alongside an 80px non-shrinking sibling has automatic minimum 40, not 200.
+        let short = Size {
+            width: 40.0,
+            height: 20.0,
+        };
+        let short_with_width = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(120.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![
+                text_node(
+                    LayoutStyle {
+                        width: Some(200.0),
+                        ..Default::default()
+                    },
+                    0,
+                    short,
+                    short,
+                ),
+                box_node(LayoutStyle {
+                    width: Some(80.0),
+                    height: Some(20.0),
+                    shrink: 0.0,
+                    ..Default::default()
+                }),
+            ],
+        };
+        let res_short = compute_layout(&short_with_width, vp, |_, _| 20.0).unwrap();
+        assert_eq!(res_short.children[0].rect.width, 40.0);
+        assert_eq!(res_short.children[1].rect.width, 80.0);
+    }
+
+    #[test]
+    fn min_and_max_bounds_on_both_axes_with_min_winning_over_max() {
+        let vp = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let col = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Column,
+                width: Some(300.0),
+                height: Some(300.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![
+                // Clamped by min_width and min_height.
+                box_node(LayoutStyle {
+                    width: Some(20.0),
+                    height: Some(10.0),
+                    min_width: Some(60.0),
+                    min_height: Some(40.0),
+                    ..Default::default()
+                }),
+                // Clamped by max_width and max_height.
+                box_node(LayoutStyle {
+                    width: Some(200.0),
+                    height: Some(150.0),
+                    max_width: Some(80.0),
+                    max_height: Some(50.0),
+                    ..Default::default()
+                }),
+                // Minimum wins when min > max on both axes.
+                box_node(LayoutStyle {
+                    width: Some(70.0),
+                    height: Some(50.0),
+                    min_width: Some(90.0),
+                    max_width: Some(50.0),
+                    min_height: Some(70.0),
+                    max_height: Some(30.0),
+                    ..Default::default()
+                }),
+            ],
+        };
+        let res = compute_layout(&col, vp, |_, _| 0.0).unwrap();
+        assert_eq!(
+            (res.children[0].rect.width, res.children[0].rect.height),
+            (60.0, 40.0)
+        );
+        assert_eq!(
+            (res.children[1].rect.width, res.children[1].rect.height),
+            (80.0, 50.0)
+        );
+        assert_eq!(
+            (res.children[2].rect.width, res.children[2].rect.height),
+            (90.0, 70.0)
+        );
+    }
+
+    #[test]
+    fn equal_shares_from_zero_width_and_grow_with_padding_bases_42_and_58() {
+        let vp = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+
+        // Equal horizontal padding (0) -> 50 and 50.
+        let equal = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(100.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    grow: 1.0,
+                    ..Default::default()
+                }),
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    grow: 1.0,
+                    ..Default::default()
+                }),
+            ],
+        };
+        let eq_res = compute_layout(&equal, vp, |_, _| 0.0).unwrap();
+        assert_eq!(eq_res.children[0].rect.width, 50.0);
+        assert_eq!(eq_res.children[1].rect.width, 50.0);
+
+        // RFC 0009 Flex sizing: horizontal paddings 0 and 16 (padding_x: 0 and 8) -> 42 and 58.
+        let padded = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(100.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    padding_x: Some(0.0),
+                    grow: 1.0,
+                    ..Default::default()
+                }),
+                box_node(LayoutStyle {
+                    width: Some(0.0),
+                    height: Some(20.0),
+                    padding_x: Some(8.0),
+                    grow: 1.0,
+                    ..Default::default()
+                }),
+            ],
+        };
+        let pad_res = compute_layout(&padded, vp, |_, _| 0.0).unwrap();
+        assert_eq!(pad_res.children[0].rect.width, 42.0);
+        assert_eq!(pad_res.children[1].rect.width, 58.0);
+    }
+
+    #[test]
+    fn view_root_with_grow_fills_window_height() {
+        let viewport = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+        let root = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::Center,
+                fill_width: true,
+                fill_height: true,
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![box_node(LayoutStyle {
+                width: Some(120.0),
+                grow: 1.0,
+                ..Default::default()
+            })],
+        };
+        let res = compute_layout(&root, viewport, |_, _| 0.0).unwrap();
+        assert_eq!(res.children[0].rect.height, 300.0);
+        assert_eq!(res.children[0].rect.y, 0.0);
+    }
+
+    #[test]
+    fn unbounded_row_keeps_content_width_while_max_width_and_nested_min_width_zero_bound_it() {
+        let vp = Size {
+            width: 400.0,
+            height: 300.0,
+        };
+
+        // 1. Row without width in a non-stretching Column keeps the sum of its items' base sizes (160).
+        let row_items = || {
+            vec![
+                fixed_node(
+                    LayoutStyle {
+                        width: Some(80.0),
+                        min_width: Some(0.0),
+                        ..Default::default()
+                    },
+                    80.0,
+                    20.0,
+                ),
+                fixed_node(
+                    LayoutStyle {
+                        width: Some(80.0),
+                        min_width: Some(0.0),
+                        ..Default::default()
+                    },
+                    80.0,
+                    20.0,
+                ),
+            ]
+        };
+        let unbounded_col = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Column,
+                width: Some(100.0),
+                align_items: AlignItems::Center,
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![LayoutNodeSpec {
+                style: LayoutStyle {
+                    direction: FlexDirection::Row,
+                    ..Default::default()
+                },
+                leaf: LeafContent::None,
+                children: row_items(),
+            }],
+        };
+        let unbounded_res = compute_layout(&unbounded_col, vp, |_, _| 0.0).unwrap();
+        assert_eq!(unbounded_res.children[0].rect.width, 160.0);
+        assert_eq!(unbounded_res.children[0].children[0].rect.width, 80.0);
+        assert_eq!(unbounded_res.children[0].children[1].rect.width, 80.0);
+
+        // 2. With max_width: 100, the Row is bounded and its items shrink to 50 each.
+        let bounded_col = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Column,
+                width: Some(100.0),
+                align_items: AlignItems::Center,
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![LayoutNodeSpec {
+                style: LayoutStyle {
+                    direction: FlexDirection::Row,
+                    max_width: Some(100.0),
+                    ..Default::default()
+                },
+                leaf: LeafContent::None,
+                children: row_items(),
+            }],
+        };
+        let bounded_res = compute_layout(&bounded_col, vp, |_, _| 0.0).unwrap();
+        assert_eq!(bounded_res.children[0].rect.width, 100.0);
+        assert_eq!(bounded_res.children[0].children[0].rect.width, 50.0);
+        assert_eq!(bounded_res.children[0].children[1].rect.width, 50.0);
+
+        // 3. Inner Row with min_width: 0 as the only item of a 60px Row gets 60px and shrinks its items.
+        let nested_row = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(60.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![LayoutNodeSpec {
+                style: LayoutStyle {
+                    direction: FlexDirection::Row,
+                    min_width: Some(0.0),
+                    ..Default::default()
+                },
+                leaf: LeafContent::None,
+                children: row_items(),
+            }],
+        };
+        let nested_res = compute_layout(&nested_row, vp, |_, _| 0.0).unwrap();
+        assert_eq!(nested_res.children[0].rect.width, 60.0);
+        assert_eq!(nested_res.children[0].children[0].rect.width, 30.0);
+        assert_eq!(nested_res.children[0].children[1].rect.width, 30.0);
+    }
+
+    #[test]
+    fn deep_tree_relays_measure_callback_to_calling_thread_and_unwinds_cleanly_on_panic() {
+        let vp = Size {
+            width: 80.0,
+            height: 400.0,
+        };
+        let build_deep = || {
+            let mut node = text_node(
+                LayoutStyle::default(),
+                7,
+                Size {
+                    width: 200.0,
+                    height: 20.0,
+                },
+                Size {
+                    width: 40.0,
+                    height: 100.0,
+                },
+            );
+            for _ in 0..36 {
+                node = LayoutNodeSpec {
+                    style: LayoutStyle {
+                        direction: FlexDirection::Column,
+                        width: Some(80.0),
+                        align_items: AlignItems::Start,
+                        ..Default::default()
+                    },
+                    leaf: LeafContent::None,
+                    children: vec![node],
+                };
+            }
+            node
+        };
+
+        let root = build_deep();
+        let caller_tid = std::thread::current().id();
+        let mut calls = 0usize;
+        let res = compute_layout(&root, vp, |id, w| {
+            assert_eq!(std::thread::current().id(), caller_tid);
+            assert_eq!(id, 7);
+            assert_eq!(w, 80.0);
+            calls += 1;
+            60.0
+        })
+        .unwrap();
+        assert!(calls >= 1);
+        let mut cursor = &res;
+        while !cursor.children.is_empty() {
+            cursor = &cursor.children[0];
+        }
+        assert_eq!(cursor.rect.width, 80.0);
+        assert_eq!(cursor.rect.height, 60.0);
+        assert_eq!(cursor.unrounded_content_width, Some(80.0));
+
+        // Panicking in the callback on the deep path must let the worker exit cleanly and unwind.
+        let panic_root = build_deep();
+        let caught = std::panic::catch_unwind(move || {
+            let _ = compute_layout(&panic_root, vp, |_, _| panic!("deliberate callback panic"));
+        });
+        assert!(caught.is_err());
     }
 }

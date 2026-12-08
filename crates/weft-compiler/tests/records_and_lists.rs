@@ -575,34 +575,35 @@ fn name_duplicate_covers_imported_names() {
 fn type_unknown_reports_option_and_malformed_type_arguments() {
     let src = component(
         TODO,
-        r#"state a: option<int> = 1
-        state b: option = 1
+        r#"state b: option = 1
         state c: list = [1]
         state d: int<int> = 1
         state e: Todo<int> = 1
-        state f: list<option<Todo>> = []
+        state f: option<Missing> = none
         state g: Missing = 1
-        state h: App = 1
-        prop i: action(option<int>)"#,
+        state h: App = 1"#,
     );
     expect(
         &src,
         &[
-            ("type.unknown", "option<int>"),
             ("type.unknown", "option"),
             ("type.unknown", "list"),
             ("type.unknown", "int<int>"),
             ("type.unknown", "Todo<int>"),
-            ("type.unknown", "option<Todo>"),
+            ("type.unknown", "Missing"),
             ("type.unknown", "Missing"),
             ("type.unknown", "App"),
-            ("type.unknown", "option<int>"),
         ],
     );
-    // More than one argument is a syntax error and an unknown type.
-    let two = found(&component("", "state a: list<int, int> = []"));
-    assert!(two.contains(&("type.unknown", "list<int, int>".to_string())));
-    assert!(two.iter().all(|(code, _)| *code != "type.inference"));
+    // More than one argument is an unknown type for both `list` and `option`, without cascading
+    // `type.inference` into the initializer.
+    let two_list = found(&component("", "state a: list<int, int> = []"));
+    assert!(two_list.contains(&("type.unknown", "list<int, int>".to_string())));
+    assert!(two_list.iter().all(|(code, _)| *code != "type.inference"));
+
+    let two_opt = found(&component("", "state a: option<int, int> = none"));
+    assert!(two_opt.contains(&("type.unknown", "option<int, int>".to_string())));
+    assert!(two_opt.iter().all(|(code, _)| *code != "type.inference"));
 }
 
 #[test]

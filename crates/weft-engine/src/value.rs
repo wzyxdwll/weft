@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -18,11 +19,11 @@ pub(crate) const DEFAULT_MAX_TOTAL_RETAINED_STRING_BYTES: usize = 4 * 1024 * 102
 pub(crate) const DEFAULT_MAX_GENERATION_RETAINED_STRING_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of elements of one list (RFC 0006 Limits).
 pub(crate) const MAX_LIST_LEN: usize = 65_536;
-/// Maximum size of one value: its list elements and record fields at every nesting level
-/// (RFC 0006 Limits).
+/// Maximum size of one value: its list elements, record fields and `some` values at every
+/// nesting level (RFC 0006 Limits).
 pub(crate) const MAX_VALUE_SIZE: usize = 65_536;
-/// Maximum list elements and record fields retained by all instances of one program
-/// generation together (RFC 0007 Limits).
+/// Maximum list elements, record fields and `some` values retained by all instances of one
+/// program generation together (RFC 0007 Limits).
 pub(crate) const DEFAULT_MAX_RETAINED_CELLS: usize = 1_048_576;
 
 /// Internal evaluation error distinguishing recoverable cumulative-retention quota errors from
@@ -206,8 +207,8 @@ impl From<String> for SharedStr {
 }
 
 /// Budget that every instance of one program generation shares (RFC 0007 Limits): the total
-/// retained string bytes (16 MiB) and the list elements and record fields (1,048,576) retained
-/// by all instances of the generation together.
+/// retained string bytes (16 MiB) and the list elements, record fields and `some` values
+/// (1,048,576) retained by all instances of the generation together.
 #[derive(Debug, Clone)]
 pub(crate) struct GenerationBudget {
     pub(crate) max_string_bytes: usize,
@@ -276,7 +277,7 @@ impl GenerationBudget {
         match self.retained_cells().checked_add(candidate) {
             Some(total) if total <= self.max_cells => Ok(()),
             _ => Err(EvalError::RetainedQuota(format!(
-                "retained list elements and record fields exceeded maximum budget ({} cells)",
+                "retained list elements, record fields and `some` values exceeded maximum budget ({} cells)",
                 self.max_cells
             ))),
         }
@@ -377,11 +378,12 @@ pub(crate) fn check_list_len(len: usize) -> Result<(), EvalError> {
     Ok(())
 }
 
-/// `value size` error for a value that would hold `size` list elements and record fields.
+/// `value size` error for a value that would hold `size` list elements, record fields and
+/// `some` values.
 pub(crate) fn check_value_size(size: usize) -> Result<(), EvalError> {
     if size > MAX_VALUE_SIZE {
         return Err(EvalError::Runtime(format!(
-            "value size exceeded maximum ({MAX_VALUE_SIZE} list elements and record fields)"
+            "value size exceeded maximum ({MAX_VALUE_SIZE} list elements, record fields and `some` values)"
         )));
     }
     Ok(())
@@ -536,7 +538,7 @@ impl StringMemoryBudget {
                 self.check_retained_len(s.as_str().len(), instance_credit, generation_credit)?;
                 Ok(Value::String(self.retain_string(s)))
             }
-            Value::List(_) | Value::Record(_) => {
+            Value::List(_) | Value::Record(_) | Value::Some(_) => {
                 let mut needed = Retention::default();
                 self.measure(&val, &mut needed)?;
                 match self.retained().checked_add(needed.bytes) {
@@ -547,7 +549,9 @@ impl StringMemoryBudget {
                 self.generation.check_cells(needed.cells)?;
                 Ok(self.retain(val))
             }
-            other => Ok(other),
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Theme(_) | Value::None => {
+                Ok(val)
+            }
         }
     }
 
@@ -559,13 +563,23 @@ impl StringMemoryBudget {
                 self.check_single_len(s.as_str().len())?;
                 needed.bytes = needed.bytes.saturating_add(s.as_str().len());
             }
-            Value::List(cells) | Value::Record(cells) if !cells.is_retained() => {
+            Value::List(cells) | Value::Record(cells) | Value::Some(cells)
+                if !cells.is_retained() =>
+            {
                 needed.cells = needed.cells.saturating_add(cells.len());
                 for item in cells.items() {
                     self.measure(item, needed)?;
                 }
             }
-            _ => {}
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Theme(_)
+            | Value::None
+            | Value::String(_)
+            | Value::List(_)
+            | Value::Record(_)
+            | Value::Some(_) => {}
         }
         Ok(())
     }
@@ -579,7 +593,16 @@ impl StringMemoryBudget {
             }
             Value::List(cells) if !cells.is_retained() => Value::List(self.retain_cells(cells)),
             Value::Record(cells) if !cells.is_retained() => Value::Record(self.retain_cells(cells)),
-            retained => retained,
+            Value::Some(cells) if !cells.is_retained() => Value::Some(self.retain_cells(cells)),
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Theme(_)
+            | Value::None
+            | Value::String(_)
+            | Value::List(_)
+            | Value::Record(_)
+            | Value::Some(_) => value,
         }
     }
 
@@ -645,7 +668,7 @@ impl StringMemoryBudget {
                 seen.strings.insert(key, rebound.clone());
                 Ok(Value::String(rebound))
             }
-            Value::List(old) | Value::Record(old) => {
+            Value::List(old) | Value::Record(old) | Value::Some(old) => {
                 let key = Arc::as_ptr(&old.0);
                 let rebound = match seen.cells.get(&key) {
                     Some(rebound) => rebound.clone(),
@@ -664,11 +687,38 @@ impl StringMemoryBudget {
                 };
                 Ok(match value {
                     Value::List(_) => Value::List(rebound),
-                    _ => Value::Record(rebound),
+                    Value::Record(_) => Value::Record(rebound),
+                    Value::Some(_) => Value::Some(rebound),
+                    _ => unreachable!("matched List, Record or Some above"),
                 })
             }
-            scalar => Ok(scalar.clone()),
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Theme(_)
+            | Value::None
+            | Value::String(_) => Ok(value.clone()),
         }
+    }
+}
+
+/// Program-independent identity of a declared theme: its root-relative defining file
+/// (`None` for single-buffer source analysis) and declaration name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ThemeIdentity {
+    pub(crate) file: Option<Arc<Path>>,
+    pub(crate) name: Arc<str>,
+}
+
+impl ThemeIdentity {
+    /// Root-relative defining file path, or `None` for single-buffer source analysis.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// Declared name of the theme.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -679,10 +729,16 @@ pub(crate) enum Value {
     Float(f64),
     String(SharedStr),
     Bool(bool),
+    /// A declared theme value, identified by defining file and name.
+    Theme(ThemeIdentity),
     /// The elements of a list.
     List(Compound),
     /// The fields of a record, in declaration order.
     Record(Compound),
+    /// An empty `option<T>`.
+    None,
+    /// A populated `option<T>`, storing its single inner value in a one-cell [`Compound`].
+    Some(Compound),
 }
 
 impl Value {
@@ -690,39 +746,55 @@ impl Value {
         match *self {
             Self::Int(n) => Some(Number::Int(n)),
             Self::Float(n) => Some(Number::Float(n)),
-            _ => None,
+            Self::String(_)
+            | Self::Bool(_)
+            | Self::Theme(_)
+            | Self::List(_)
+            | Self::Record(_)
+            | Self::None
+            | Self::Some(_) => None,
         }
     }
 
-    /// List elements and record fields at every nesting level; 0 for a scalar.
+    /// List elements, record fields and `some` cells at every nesting level; 0 for scalars, themes and `none`.
     pub(crate) fn size(&self) -> usize {
         match self {
-            Self::List(cells) | Self::Record(cells) => cells.size(),
-            _ => 0,
+            Self::List(cells) | Self::Record(cells) | Self::Some(cells) => cells.size(),
+            Self::Int(_)
+            | Self::Float(_)
+            | Self::String(_)
+            | Self::Bool(_)
+            | Self::Theme(_)
+            | Self::None => 0,
         }
     }
 
-    /// True when retaining `self` requires no new byte or cell charges (scalars, empty strings,
-    /// tracked strings, and already-retained lists/records whose nested values are also retained).
+    /// True when retaining `self` requires no new byte or cell charges (scalars, themes, `none`,
+    /// empty strings, tracked strings, and already-retained lists/records/`some` values whose
+    /// nested values are also retained).
     pub(crate) fn is_already_retained(&self) -> bool {
         match self {
-            Self::Int(_) | Self::Float(_) | Self::Bool(_) => true,
+            Self::Int(_) | Self::Float(_) | Self::Bool(_) | Self::Theme(_) | Self::None => true,
             Self::String(s) => s.tracker.is_some() || s.as_str().is_empty(),
-            Self::List(cells) | Self::Record(cells) => cells.is_retained(),
+            Self::List(cells) | Self::Record(cells) | Self::Some(cells) => cells.is_retained(),
         }
     }
 
-    /// True when a surviving instance's loop binding is unchanged relative to `other`: equal
-    /// scalar, or the same string/list/record allocation (content comparison is not required).
+    /// True when a surviving instance's loop or pattern binding is unchanged relative to `other`:
+    /// equal scalar, theme or `none`, or the same string/list/record/`some` allocation.
     pub(crate) fn same_binding(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
             (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Theme(a), Self::Theme(b)) => a == b,
+            (Self::None, Self::None) => true,
             (Self::String(a), Self::String(b)) => {
                 a.ptr_eq(b) || (a.as_str().is_empty() && b.as_str().is_empty())
             }
-            (Self::List(a), Self::List(b)) | (Self::Record(a), Self::Record(b)) => a.ptr_eq(b),
+            (Self::List(a), Self::List(b))
+            | (Self::Record(a), Self::Record(b))
+            | (Self::Some(a), Self::Some(b)) => a.ptr_eq(b),
             _ => false,
         }
     }
@@ -730,7 +802,14 @@ impl Value {
     pub(crate) fn into_arc_str(self) -> Arc<str> {
         match self {
             Value::String(s) => s.to_arc_str(),
-            other => Arc::from(other.to_string()),
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Theme(_)
+            | Value::List(_)
+            | Value::Record(_)
+            | Value::None
+            | Value::Some(_) => Arc::from(self.to_string()),
         }
     }
 }
@@ -742,10 +821,16 @@ impl fmt::Display for Value {
             Value::Float(v) => write!(f, "{v}"),
             Value::String(s) => write!(f, "{s}"),
             Value::Bool(b) => write!(f, "{b}"),
-            // Lists and records are never displayed: the compiler rejects them as labels and
-            // placeholders. This text only appears in internal error messages.
+            // Themes, lists, records and options are never displayed: the compiler rejects them
+            // as labels and placeholders. This text only appears in internal error messages.
+            Value::Theme(id) => write!(f, "<theme {}>", id.name),
             Value::List(cells) => write!(f, "<list of {}>", cells.len()),
             Value::Record(_) => f.write_str("<record>"),
+            Value::None => f.write_str("none"),
+            Value::Some(cells) => match cells.items().first() {
+                Some(inner) => write!(f, "some({inner})"),
+                None => f.write_str("some()"),
+            },
         }
     }
 }

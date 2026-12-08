@@ -7,15 +7,31 @@ use weft_syntax::{
     StyleValue,
 };
 
+use crate::theme::{ThemeToken, ThemeTokenKind, TokenRangeRef};
 use crate::{lookup_builtin_element, BuiltinElement, Number};
 
 pub const MAX_LAYOUT_DIM: f64 = 1_000_000.0;
 pub const MAX_FONT_SIZE: f64 = 10_000.0;
 
-/// Static styles use pixels. M1 numeric expressions refer to their node's named argument.
+/// Static color literal or theme token reference in a flattened style slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleColor {
+    Literal(Rgba8),
+    Token(ThemeToken),
+}
+
+/// Static numeric literal or theme token reference in a flattened style slot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StyleNumber {
+    Literal(f32),
+    Token(ThemeToken),
+}
+
+/// Static styles use pixels or theme tokens. M1 numeric expressions refer to their node's named argument.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StyleLength {
     Px(f32),
+    Token(ThemeToken),
     Argument(usize),
 }
 
@@ -38,8 +54,8 @@ impl StyleWeight {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Border {
-    pub width: f32,
-    pub color: Rgba8,
+    pub width: StyleNumber,
+    pub color: StyleColor,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -48,13 +64,19 @@ pub struct ResolvedStyle {
     pub padding_y: Option<StyleLength>,
     pub width: Option<StyleLength>,
     pub height: Option<StyleLength>,
-    pub bg: Option<Rgba8>,
-    pub hover_bg: Option<Rgba8>,
-    pub radius: Option<f32>,
+    pub bg: Option<StyleColor>,
+    pub hover_bg: Option<StyleColor>,
+    pub radius: Option<StyleNumber>,
     pub border: Option<Border>,
     pub size: Option<StyleLength>,
     pub weight: Option<StyleWeight>,
-    pub color: Option<Rgba8>,
+    pub color: Option<StyleColor>,
+    pub grow: Option<StyleNumber>,
+    pub shrink: Option<StyleNumber>,
+    pub min_width: Option<StyleNumber>,
+    pub max_width: Option<StyleNumber>,
+    pub min_height: Option<StyleNumber>,
+    pub max_height: Option<StyleNumber>,
 }
 
 impl ResolvedStyle {
@@ -70,6 +92,12 @@ impl ResolvedStyle {
         self.size = next.size.or(self.size);
         self.weight = next.weight.or(self.weight);
         self.color = next.color.or(self.color);
+        self.grow = next.grow.or(self.grow);
+        self.shrink = next.shrink.or(self.shrink);
+        self.min_width = next.min_width.or(self.min_width);
+        self.max_width = next.max_width.or(self.max_width);
+        self.min_height = next.min_height.or(self.min_height);
+        self.max_height = next.max_height.or(self.max_height);
     }
 }
 
@@ -94,6 +122,12 @@ impl StyleProperty {
             "size",
             "weight",
             "color",
+            "grow",
+            "shrink",
+            "min_width",
+            "max_width",
+            "min_height",
+            "max_height",
         ]
         .into_iter()
         .find(|&slot| slot == name)
@@ -277,6 +311,8 @@ pub(crate) fn dependency_order(
 pub(crate) fn resolve_definitions(
     document: &Document,
     mut scope: StyleTable,
+    file: Option<&Arc<Path>>,
+    token_refs: &mut Vec<TokenRangeRef>,
     diagnostics: &mut Vec<Diagnostic>,
     mut trace: Option<&mut StyleTrace>,
 ) -> StyleTable {
@@ -322,10 +358,8 @@ pub(crate) fn resolve_definitions(
         let decl = &document.styles[i];
         let mut style = ResolvedStyle::default();
         for e in &decl.entries {
-            match property(e, &scope, false) {
-                Ok(patch) => style.overlay(patch),
-                Err(error) => diagnostics.push(error.diagnostic(e.span)),
-            }
+            let patch = property(e, &scope, false, file, token_refs, diagnostics);
+            style.overlay(patch);
         }
         if ids.get(decl.name.as_str()) == Some(&i) {
             *scope
@@ -345,43 +379,116 @@ pub(crate) fn resolve_definitions(
 }
 
 /// The bounds match the native layout and font engines, including narrowing underflow.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelRange {
     Dimension,
+    Factor,
     FontSize,
 }
 impl PixelRange {
     pub fn check(self, value: f64) -> Result<f32, &'static str> {
-        let px = value as f32;
+        let px = if value == 0.0 { 0.0 } else { value as f32 };
         match self {
-            Self::Dimension if (0.0..=MAX_LAYOUT_DIM).contains(&value) => Ok(px),
+            Self::Dimension | Self::Factor if (0.0..=MAX_LAYOUT_DIM).contains(&value) => Ok(px),
             Self::FontSize if px > 0.0 && value <= MAX_FONT_SIZE => Ok(px),
             Self::Dimension => Err("dimension must be finite and in [0, 1000000]"),
+            Self::Factor => Err("flex factor must be finite and in [0, 1000000]"),
             Self::FontSize => {
                 Err("font size must be in (0, 10000] and representable as positive f32")
             }
         }
     }
     fn for_property(name: &str) -> Self {
-        if name == "size" {
-            Self::FontSize
-        } else {
-            Self::Dimension
+        match name {
+            "size" => Self::FontSize,
+            "grow" | "shrink" => Self::Factor,
+            _ => Self::Dimension,
         }
     }
 }
 
-struct PropertyError(&'static str, String);
+fn check_color_token(
+    name: &str,
+    span: Span,
+    property_name: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<ThemeToken> {
+    let Some(token) = ThemeToken::from_name(name) else {
+        diagnostics.push(Diagnostic::coded(
+            "theme.token",
+            format!("unknown theme token `{name}`"),
+            span,
+        ));
+        return None;
+    };
+    if token.kind() != ThemeTokenKind::Color {
+        diagnostics.push(Diagnostic::coded(
+            "style.signature",
+            format!(
+                "style property `{property_name}` expects a color token, found number token `theme.{name}`"
+            ),
+            span,
+        ));
+        return None;
+    }
+    Some(token)
+}
 
-impl PropertyError {
-    fn diagnostic(self, span: Span) -> Diagnostic {
-        Diagnostic::coded(self.0, self.1, span)
+fn check_number_token(
+    name: &str,
+    span: Span,
+    property_name: &str,
+    range: PixelRange,
+    file: Option<&Arc<Path>>,
+    token_refs: &mut Vec<TokenRangeRef>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<ThemeToken> {
+    let Some(token) = ThemeToken::from_name(name) else {
+        diagnostics.push(Diagnostic::coded(
+            "theme.token",
+            format!("unknown theme token `{name}`"),
+            span,
+        ));
+        return None;
+    };
+    if token.kind() != ThemeTokenKind::Number {
+        diagnostics.push(Diagnostic::coded(
+            "style.signature",
+            format!(
+                "style property `{property_name}` expects a number token, found color token `theme.{name}`"
+            ),
+            span,
+        ));
+        return None;
+    }
+    token_refs.push(TokenRangeRef {
+        token,
+        range,
+        span,
+        file: file.cloned(),
+    });
+    Some(token)
+}
+
+fn write_number(style: &mut ResolvedStyle, name: &str, value: StyleNumber) {
+    match name {
+        "radius" => style.radius = Some(value),
+        "grow" => style.grow = Some(value),
+        "shrink" => style.shrink = Some(value),
+        "min_width" => style.min_width = Some(value),
+        "max_width" => style.max_width = Some(value),
+        "min_height" => style.min_height = Some(value),
+        "max_height" => style.max_height = Some(value),
+        _ => unreachable!("static numeric style property"),
     }
 }
 
-impl From<&'static str> for PropertyError {
-    fn from(message: &'static str) -> Self {
-        Self("style.value", message.into())
+fn write_color(style: &mut ResolvedStyle, name: &str, value: StyleColor) {
+    match name {
+        "bg" => style.bg = Some(value),
+        "hover_bg" => style.hover_bg = Some(value),
+        "color" => style.color = Some(value),
+        _ => unreachable!("color style property"),
     }
 }
 
@@ -389,27 +496,103 @@ fn property(
     entry: &StyleEntry,
     scope: &StyleTable,
     modifier: bool,
-) -> Result<ResolvedStyle, PropertyError> {
-    use StyleValue::{Bool, Color, Error, Name, Number};
+    file: Option<&Arc<Path>>,
+    token_refs: &mut Vec<TokenRangeRef>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> ResolvedStyle {
+    use StyleValue::{Bool, Color, Error, Name, Number, Token};
     if entry.args.iter().any(|arg| matches!(arg, Error)) {
-        return Ok(ResolvedStyle::default());
+        return ResolvedStyle::default();
     }
     let mut style = ResolvedStyle::default();
     match (entry.name.as_str(), entry.args.as_slice()) {
         ("padding" | "padding_x" | "padding_y" | "width" | "height" | "size", [Number(n)]) => {
-            let length = StyleLength::Px(PixelRange::for_property(&entry.name).check(*n)?);
-            write_length(&mut style, &entry.name, length);
+            match PixelRange::for_property(&entry.name).check(*n) {
+                Ok(px) => write_length(&mut style, &entry.name, StyleLength::Px(px)),
+                Err(msg) => diagnostics.push(Diagnostic::coded("style.value", msg, entry.span)),
+            }
         }
-        ("radius", [Number(n)]) => style.radius = Some(PixelRange::Dimension.check(*n)?),
-        ("border", [Number(n), Color(color)]) => {
-            style.border = Some(Border {
-                width: PixelRange::Dimension.check(*n)?,
-                color: *color,
-            })
+        (
+            "padding" | "padding_x" | "padding_y" | "width" | "height" | "size",
+            [Token { name, span }],
+        ) => {
+            if let Some(token) = check_number_token(
+                name,
+                *span,
+                &entry.name,
+                PixelRange::for_property(&entry.name),
+                file,
+                token_refs,
+                diagnostics,
+            ) {
+                write_length(&mut style, &entry.name, StyleLength::Token(token));
+            }
         }
-        ("bg", [Color(c)]) => style.bg = Some(*c),
-        ("hover_bg", [Color(c)]) => style.hover_bg = Some(*c),
-        ("color", [Color(c)]) => style.color = Some(*c),
+        (
+            "radius" | "grow" | "shrink" | "min_width" | "max_width" | "min_height" | "max_height",
+            [Number(n)],
+        ) => match PixelRange::for_property(&entry.name).check(*n) {
+            Ok(px) => write_number(&mut style, &entry.name, StyleNumber::Literal(px)),
+            Err(msg) => diagnostics.push(Diagnostic::coded("style.value", msg, entry.span)),
+        },
+        (
+            "radius" | "grow" | "shrink" | "min_width" | "max_width" | "min_height" | "max_height",
+            [Token { name, span }],
+        ) => {
+            if let Some(token) = check_number_token(
+                name,
+                *span,
+                &entry.name,
+                PixelRange::for_property(&entry.name),
+                file,
+                token_refs,
+                diagnostics,
+            ) {
+                write_number(&mut style, &entry.name, StyleNumber::Token(token));
+            }
+        }
+        ("border", [w, c])
+            if matches!(w, Number(_) | Token { .. }) && matches!(c, Color(_) | Token { .. }) =>
+        {
+            let width = match w {
+                Number(n) => match PixelRange::Dimension.check(*n) {
+                    Ok(px) => Some(StyleNumber::Literal(px)),
+                    Err(msg) => {
+                        diagnostics.push(Diagnostic::coded("style.value", msg, entry.span));
+                        None
+                    }
+                },
+                Token { name, span } => check_number_token(
+                    name,
+                    *span,
+                    "border",
+                    PixelRange::Dimension,
+                    file,
+                    token_refs,
+                    diagnostics,
+                )
+                .map(StyleNumber::Token),
+                _ => unreachable!(),
+            };
+            let color = match c {
+                Color(rgba) => Some(StyleColor::Literal(*rgba)),
+                Token { name, span } => {
+                    check_color_token(name, *span, "border", diagnostics).map(StyleColor::Token)
+                }
+                _ => unreachable!(),
+            };
+            if let (Some(width), Some(color)) = (width, color) {
+                style.border = Some(Border { width, color });
+            }
+        }
+        ("bg" | "hover_bg" | "color", [Color(c)]) => {
+            write_color(&mut style, &entry.name, StyleColor::Literal(*c));
+        }
+        ("bg" | "hover_bg" | "color", [Token { name, span }]) => {
+            if let Some(token) = check_color_token(name, *span, &entry.name, diagnostics) {
+                write_color(&mut style, &entry.name, StyleColor::Token(token));
+            }
+        }
         ("bold", []) if modifier => style.weight = Some(StyleWeight::Bold),
         ("bold", [Bool(b)]) if !modifier => {
             style.weight = Some(if *b {
@@ -418,14 +601,18 @@ fn property(
                 StyleWeight::Regular
             })
         }
-        ("use", [Name(name)]) => {
-            return scope.get(name.as_str()).copied().ok_or_else(|| {
-                PropertyError("style.unknown_reference", format!("unknown style `{name}`"))
-            })
-        }
+        ("use", [Name(name)]) => match scope.get(name.as_str()).copied() {
+            Some(found) => return found,
+            None => diagnostics.push(Diagnostic::coded(
+                "style.unknown_reference",
+                format!("unknown style `{name}`"),
+                entry.span,
+            )),
+        },
         (key, _) => {
             let expected = match key {
-                "padding" | "padding_x" | "padding_y" | "width" | "height" | "radius" | "size" => {
+                "padding" | "padding_x" | "padding_y" | "width" | "height" | "radius" | "size"
+                | "grow" | "shrink" | "min_width" | "max_width" | "min_height" | "max_height" => {
                     "one number"
                 }
                 "bg" | "hover_bg" | "color" => "one hex color",
@@ -434,19 +621,22 @@ fn property(
                 "bold" => "one boolean",
                 "use" => "one style name",
                 _ => {
-                    return Err(PropertyError(
+                    diagnostics.push(Diagnostic::coded(
                         "style.unknown_property",
                         format!("unknown style property `{key}`"),
-                    ))
+                        entry.span,
+                    ));
+                    return style;
                 }
             };
-            return Err(PropertyError(
+            diagnostics.push(Diagnostic::coded(
                 "style.signature",
                 format!("style property `{key}` expects {expected}"),
+                entry.span,
             ));
         }
     }
-    Ok(style)
+    style
 }
 
 fn write_length(style: &mut ResolvedStyle, name: &str, value: StyleLength) {
@@ -468,6 +658,8 @@ pub(crate) fn element_style(
     node: &ElementNode,
     kind: Option<BuiltinElement>,
     scope: &StyleTable,
+    file: Option<&Arc<Path>>,
+    token_refs: &mut Vec<TokenRangeRef>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ResolvedStyle {
     let mut style = ResolvedStyle::default();
@@ -512,31 +704,24 @@ pub(crate) fn element_style(
         }
     }
     for entry in &node.modifiers {
-        match property(entry, scope, true) {
-            Ok(patch) => {
-                if kind.is_some()
-                    && kind != Some(BuiltinElement::Button)
-                    && patch.hover_bg.is_some()
-                {
-                    diagnostics.push(Diagnostic::coded(
-                        "style.target",
-                        "hover_bg requires a Button",
-                        entry.span,
-                    ));
-                }
-                if matches!(kind, Some(BuiltinElement::Column | BuiltinElement::Row))
-                    && (patch.size.is_some() || patch.weight.is_some() || patch.color.is_some())
-                {
-                    diagnostics.push(Diagnostic::coded(
-                        "style.target",
-                        "text styling requires Text or Button",
-                        entry.span,
-                    ));
-                }
-                style.overlay(patch);
-            }
-            Err(error) => diagnostics.push(error.diagnostic(entry.span)),
+        let patch = property(entry, scope, true, file, token_refs, diagnostics);
+        if kind.is_some() && kind != Some(BuiltinElement::Button) && patch.hover_bg.is_some() {
+            diagnostics.push(Diagnostic::coded(
+                "style.target",
+                "hover_bg requires a Button",
+                entry.span,
+            ));
         }
+        if matches!(kind, Some(BuiltinElement::Column | BuiltinElement::Row))
+            && (patch.size.is_some() || patch.weight.is_some() || patch.color.is_some())
+        {
+            diagnostics.push(Diagnostic::coded(
+                "style.target",
+                "text styling requires Text or Button",
+                entry.span,
+            ));
+        }
+        style.overlay(patch);
     }
     style
 }

@@ -7,7 +7,7 @@ use weft_syntax::{CallArg, CallExpr, Diagnostic, Expr, MethodCallExpr, Span};
 
 use crate::program::{TypedExpr, TypedExprKind};
 use crate::records::type_depth;
-use crate::types::{ListTypeId, RecordId, ValueType, MAX_TYPE_DEPTH};
+use crate::types::{ListTypeId, OptionTypeId, RecordId, ValueType, MAX_TYPE_DEPTH};
 use crate::{check_expr, coerce_checked, CheckedExpr, Cx, Expected, Scope};
 
 fn diagnostic(
@@ -29,6 +29,138 @@ fn check_arguments_only(
 ) {
     for arg in args {
         check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+    }
+}
+
+/// `none`.
+pub(crate) fn check_none(
+    cx: &mut Cx<'_>,
+    expr: &Expr,
+    expected: Expected,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CheckedExpr {
+    match expected {
+        Expected::Type(ty @ ValueType::Option(_)) => CheckedExpr {
+            ty: Some(ty),
+            expr: Some(TypedExpr::new(ty, expr.span, TypedExprKind::None)),
+        },
+        Expected::Type(other) => diagnostic(
+            "type.mismatch",
+            format!("expected `{}`, found `none`", cx.types.label(other)),
+            expr.span,
+            diagnostics,
+        ),
+        Expected::Poisoned => CheckedExpr::unknown(),
+        Expected::Infer => diagnostic(
+            "type.inference",
+            "cannot infer the type of `none`; add a type annotation".to_string(),
+            expr.span,
+            diagnostics,
+        ),
+    }
+}
+
+/// `some(args)`.
+pub(crate) fn check_some(
+    cx: &mut Cx<'_>,
+    expr: &Expr,
+    args: &[CallArg],
+    expected: Expected,
+    scope: &Scope,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CheckedExpr {
+    let mut has_named = false;
+    for arg in args {
+        if arg.name.is_some() {
+            diagnostics.push(Diagnostic::coded(
+                "element.arity",
+                "`some` takes a positional argument only",
+                arg.span,
+            ));
+            has_named = true;
+        }
+    }
+    if args.len() != 1 {
+        diagnostics.push(Diagnostic::coded(
+            "call.arity",
+            format!("`some` takes 1 argument, found {}", args.len()),
+            expr.span,
+        ));
+        check_arguments_only(cx, args, scope, diagnostics);
+        return CheckedExpr::unknown();
+    }
+    if has_named {
+        check_arguments_only(cx, args, scope, diagnostics);
+        return CheckedExpr::unknown();
+    }
+    let arg = &args[0];
+    match expected {
+        Expected::Type(ty @ ValueType::Option(opt_id)) => {
+            let inner = cx.types.option_inner(opt_id);
+            let checked = check_expr(cx, &arg.value, Expected::Type(inner), scope, diagnostics);
+            let lowered = match coerce_checked(inner, checked) {
+                Ok(Some(value)) => Some(TypedExpr::new(
+                    ty,
+                    expr.span,
+                    TypedExprKind::Some(Box::new(value)),
+                )),
+                Ok(None) => None,
+                Err(found) => {
+                    diagnostics.push(Diagnostic::coded(
+                        "type.mismatch",
+                        format!(
+                            "`some` argument has type `{}`, expected `{}`",
+                            cx.types.label(found),
+                            cx.types.label(inner)
+                        ),
+                        arg.value.span,
+                    ));
+                    None
+                }
+            };
+            CheckedExpr {
+                ty: Some(ty),
+                expr: lowered,
+            }
+        }
+        Expected::Type(other) => {
+            diagnostics.push(Diagnostic::coded(
+                "type.mismatch",
+                format!("expected `{}`, found an option", cx.types.label(other)),
+                expr.span,
+            ));
+            check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+            CheckedExpr::unknown()
+        }
+        Expected::Poisoned => {
+            check_expr(cx, &arg.value, Expected::Poisoned, scope, diagnostics);
+            CheckedExpr::unknown()
+        }
+        Expected::Infer => {
+            let checked = check_expr(cx, &arg.value, Expected::Infer, scope, diagnostics);
+            let Some(inner) = checked.ty else {
+                return CheckedExpr::unknown();
+            };
+            if inner == ValueType::Theme {
+                return diagnostic(
+                    "theme.context",
+                    "type `theme` cannot be stored inside an `option`".to_string(),
+                    expr.span,
+                    diagnostics,
+                );
+            }
+            if cx.types.depth(inner) + 1 > MAX_TYPE_DEPTH {
+                diagnostics.push(type_depth(expr.span));
+                return CheckedExpr::unknown();
+            }
+            let ty = cx.types.option_of(inner);
+            CheckedExpr {
+                ty: Some(ty),
+                expr: checked.expr.map(|value| {
+                    TypedExpr::new(ty, expr.span, TypedExprKind::Some(Box::new(value)))
+                }),
+            }
+        }
     }
 }
 
@@ -155,6 +287,14 @@ fn infer_list(
     let Some(element) = common.filter(|_| known) else {
         return CheckedExpr::unknown();
     };
+    if element == ValueType::Theme {
+        return diagnostic(
+            "theme.context",
+            "type `theme` cannot be stored inside a `list`".to_string(),
+            expr.span,
+            diagnostics,
+        );
+    }
     if cx.types.depth(element) + 1 > MAX_TYPE_DEPTH {
         diagnostics.push(type_depth(expr.span));
         return CheckedExpr::unknown();
@@ -387,6 +527,9 @@ pub(crate) fn check_method(
         ValueType::List(list) => {
             check_list_method(cx, expr, call, list, target, scope, diagnostics)
         }
+        ValueType::Option(option) => {
+            check_option_method(cx, expr, call, option, target, scope, diagnostics)
+        }
         _ => {
             check_arguments_only(cx, &call.args, scope, diagnostics);
             diagnostic(
@@ -496,6 +639,106 @@ fn check_list_method(
             ("remove_at", Some(index), None) => TypedExprKind::ListRemoveAt { list, index },
             ("set_at", Some(index), Some(item)) => TypedExprKind::ListSetAt { list, index, item },
             _ => TypedExprKind::ListLen(list),
+        };
+        TypedExpr::new(result, expr.span, kind)
+    });
+    CheckedExpr {
+        ty: Some(result),
+        expr: lowered,
+    }
+}
+
+fn check_option_method(
+    cx: &mut Cx<'_>,
+    expr: &Expr,
+    call: &MethodCallExpr,
+    option: OptionTypeId,
+    target: CheckedExpr,
+    scope: &Scope,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CheckedExpr {
+    let option_ty = ValueType::Option(option);
+    let inner = cx.types.option_inner(option);
+    let (params, result): (&[ValueType], ValueType) = match call.name.as_str() {
+        "is_some" | "is_none" => (&[], ValueType::Bool),
+        "unwrap_or" => (&[inner], inner),
+        _ => {
+            check_arguments_only(cx, &call.args, scope, diagnostics);
+            return diagnostic(
+                "call.unknown",
+                format!(
+                    "type `{}` has no method `{}` (methods: is_some, is_none, unwrap_or)",
+                    cx.types.label(option_ty),
+                    call.name
+                ),
+                call.name_span,
+                diagnostics,
+            );
+        }
+    };
+    let mut lowered = Some(Vec::with_capacity(params.len()));
+    for arg in &call.args {
+        if arg.name.is_some() {
+            diagnostics.push(Diagnostic::coded(
+                "element.arity",
+                format!(
+                    "option method `{}` takes positional arguments only",
+                    call.name
+                ),
+                arg.span,
+            ));
+            lowered = None;
+        }
+    }
+    if call.args.len() != params.len() {
+        check_arguments_only(cx, &call.args, scope, diagnostics);
+        diagnostics.push(Diagnostic::coded(
+            "call.arity",
+            format!(
+                "option method `{}` takes {} argument(s), found {}",
+                call.name,
+                params.len(),
+                call.args.len()
+            ),
+            call.name_span,
+        ));
+        return CheckedExpr {
+            ty: Some(result),
+            expr: None,
+        };
+    }
+    for (arg, &param) in call.args.iter().zip(params) {
+        let checked = check_expr(cx, &arg.value, Expected::Type(param), scope, diagnostics);
+        match coerce_checked(param, checked) {
+            Ok(Some(value)) => {
+                if let Some(list) = &mut lowered {
+                    list.push(value);
+                }
+            }
+            Ok(None) => lowered = None,
+            Err(found) => {
+                diagnostics.push(Diagnostic::coded(
+                    "type.mismatch",
+                    format!(
+                        "argument of `{}` expects `{}`, found `{}`",
+                        call.name,
+                        cx.types.label(param),
+                        cx.types.label(found)
+                    ),
+                    arg.span,
+                ));
+                lowered = None;
+            }
+        }
+    }
+    let lowered = target.expr.zip(lowered).map(|(option, args)| {
+        let option = Box::new(option);
+        let mut args = args.into_iter().map(Box::new);
+        let kind = match (call.name.as_str(), args.next()) {
+            ("is_some", None) => TypedExprKind::OptionIsSome(option),
+            ("is_none", None) => TypedExprKind::OptionIsNone(option),
+            ("unwrap_or", Some(default)) => TypedExprKind::OptionUnwrapOr { option, default },
+            _ => unreachable!("checked option method arity"),
         };
         TypedExpr::new(result, expr.span, kind)
     });

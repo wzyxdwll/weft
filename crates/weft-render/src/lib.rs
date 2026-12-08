@@ -120,6 +120,8 @@ pub enum PaintCommand {
     /// Shape and paint the label inside its content rectangle, clipping any glyph overflow.
     DrawText {
         rect: Rect,
+        /// Unrounded content width used to break and align lines identically to measurement.
+        wrap_width: f32,
         text: Arc<str>,
         font_size: f32,
         weight: FontWeight,
@@ -1104,23 +1106,33 @@ impl TextEngine {
         }
     }
 
+    /// Build the Parley layout used on the paint path for a [`PaintCommand::DrawText`] command.
+    fn layout_for_draw_text(&mut self, cmd: &PaintCommand) -> Option<Layout<()>> {
+        let PaintCommand::DrawText {
+            wrap_width,
+            text,
+            font_size,
+            weight,
+            align,
+            ..
+        } = cmd
+        else {
+            return None;
+        };
+        Some(self.build_layout(text, *font_size, *weight, Some(*wrap_width), *align))
+    }
+
     /// Encode shaped vector glyphs directly into a `vello::Scene`.
-    #[allow(clippy::too_many_arguments)]
-    fn encode_text(
-        &mut self,
-        scene: &mut Scene,
-        rect: Rect,
-        text: &str,
-        font_size: f32,
-        weight: FontWeight,
-        color: Color,
-        align: TextAlign,
-        scale_factor: f64,
-    ) {
+    fn encode_text(&mut self, scene: &mut Scene, cmd: &PaintCommand, scale_factor: f64) {
+        let PaintCommand::DrawText { rect, color, .. } = cmd else {
+            return;
+        };
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let layout = self.build_layout(text, font_size, weight, Some(rect.width), align);
+        let Some(layout) = self.layout_for_draw_text(cmd) else {
+            return;
+        };
 
         let y_offset = ((rect.height - layout.height()).max(0.0)) * 0.5;
         let scale = Affine::scale(scale_factor);
@@ -1128,7 +1140,7 @@ impl TextEngine {
             scale * Affine::translate((f64::from(rect.x), f64::from(rect.y + y_offset)));
         let brush = color.to_peniko();
 
-        scene.push_clip_layer(Fill::NonZero, scale, &kurbo_rect(rect));
+        scene.push_clip_layer(Fill::NonZero, scale, &kurbo_rect(*rect));
         for line in layout.lines() {
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
@@ -1935,24 +1947,8 @@ impl GpuWindowRenderer {
                     self.scene
                         .fill(Fill::EvenOdd, scale, color.to_peniko(), None, &ring);
                 }
-                PaintCommand::DrawText {
-                    rect,
-                    text,
-                    font_size,
-                    weight,
-                    color,
-                    align,
-                } => {
-                    text_engine.encode_text(
-                        &mut self.scene,
-                        *rect,
-                        text,
-                        *font_size,
-                        *weight,
-                        *color,
-                        *align,
-                        scale_factor,
-                    );
+                cmd @ PaintCommand::DrawText { .. } => {
+                    text_engine.encode_text(&mut self.scene, cmd, scale_factor);
                 }
             }
         }
@@ -2070,16 +2066,16 @@ mod tests {
         };
         let mut scene = Scene::new();
         let mut engine = TextEngine::new();
-        engine.encode_text(
-            &mut scene,
+        let cmd = PaintCommand::DrawText {
             rect,
-            "UnbreakableWord wrapped words",
-            16.0,
-            FontWeight::Regular,
-            Color::WHITE,
-            TextAlign::Center,
-            2.0,
-        );
+            wrap_width: rect.width,
+            text: Arc::from("UnbreakableWord wrapped words"),
+            font_size: 16.0,
+            weight: FontWeight::Regular,
+            color: Color::WHITE,
+            align: TextAlign::Center,
+        };
+        engine.encode_text(&mut scene, &cmd, 2.0);
 
         // Compare with the encoding of a single clip in window coordinates. No device is required.
         let mut clip = Scene::new();
@@ -2098,17 +2094,145 @@ mod tests {
         assert_eq!(actual.n_open_clips, 0);
 
         scene.reset();
-        engine.encode_text(
-            &mut scene,
-            Rect { width: 0.0, ..rect },
-            "hidden",
+        let hidden = PaintCommand::DrawText {
+            rect: Rect { width: 0.0, ..rect },
+            wrap_width: 0.0,
+            text: Arc::from("hidden"),
+            font_size: 16.0,
+            weight: FontWeight::Regular,
+            color: Color::WHITE,
+            align: TextAlign::Center,
+        };
+        engine.encode_text(&mut scene, &hidden, 2.0);
+        assert!(scene.encoding().is_empty());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn text_engine_measure_zero_width_returns_min_content_and_one_word_per_line() {
+        let mut engine = TextEngine::new();
+        let zero = engine.measure("a bb cccccccc", 16.0, FontWeight::Regular, Some(0.0));
+        let longest = engine.measure("cccccccc", 16.0, FontWeight::Regular, None);
+        assert_eq!(zero.width, longest.width);
+
+        let zero_layout = engine.build_layout(
+            "a bb cccccccc",
             16.0,
             FontWeight::Regular,
-            Color::WHITE,
-            TextAlign::Center,
-            2.0,
+            Some(0.0),
+            TextAlign::Left,
         );
-        assert!(scene.encoding().is_empty());
+        let single_layout =
+            engine.build_layout("cccccccc", 16.0, FontWeight::Regular, None, TextAlign::Left);
+        assert_eq!(zero_layout.len(), 3);
+        let expected_height = (single_layout.height() * 3.0).ceil().max(16.0 * 1.25);
+        assert_eq!(zero.height, expected_height);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn text_engine_measure_at_or_above_natural_width_matches_natural_size() {
+        let mut engine = TextEngine::new();
+        let text = "a bb cccccccc";
+        let natural = engine.measure(text, 16.0, FontWeight::Regular, None);
+        assert_eq!(
+            engine.measure(text, 16.0, FontWeight::Regular, Some(natural.width)),
+            natural
+        );
+        assert_eq!(
+            engine.measure(text, 16.0, FontWeight::Regular, Some(natural.width + 100.0)),
+            natural
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn draw_text_paint_layout_breaks_at_unrounded_wrap_width_not_rounded_rect() {
+        let mut engine = TextEngine::new();
+        let candidates = [
+            ("Hello World", 16.0_f32),
+            ("Alpha Beta", 16.0_f32),
+            ("Quick Fox", 16.0_f32),
+            ("Weft Layout", 16.0_f32),
+            ("Flex Sizing", 16.0_f32),
+            ("Alpha Beta", 16.25_f32),
+            ("Hello World", 16.5_f32),
+        ];
+        let delta = 0.05_f32;
+        let (text, font_size, w_below, w_above, rect_width) = candidates
+            .into_iter()
+            .find_map(|(candidate, size)| {
+                let single = engine.build_layout(
+                    candidate,
+                    size,
+                    FontWeight::Regular,
+                    None,
+                    TextAlign::Left,
+                );
+                let threshold = single.width();
+                let below = threshold - delta;
+                let above = threshold + delta;
+                let rounded = threshold.round();
+                if below > 0.0 && below.round() == rounded && above.round() == rounded {
+                    Some((candidate, size, below, above, rounded))
+                } else {
+                    None
+                }
+            })
+            .expect("candidate two-word label whose threshold brackets one rounded width");
+
+        assert_eq!(w_below.round(), rect_width);
+        assert_eq!(w_above.round(), rect_width);
+
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: rect_width,
+            height: 100.0,
+        };
+        let cmd_below = PaintCommand::DrawText {
+            rect,
+            wrap_width: w_below,
+            text: Arc::from(text),
+            font_size,
+            weight: FontWeight::Regular,
+            color: Color::WHITE,
+            align: TextAlign::Center,
+        };
+        let cmd_above = PaintCommand::DrawText {
+            rect,
+            wrap_width: w_above,
+            text: Arc::from(text),
+            font_size,
+            weight: FontWeight::Regular,
+            color: Color::WHITE,
+            align: TextAlign::Center,
+        };
+
+        let paint_below = engine
+            .layout_for_draw_text(&cmd_below)
+            .expect("DrawText layout below threshold");
+        let paint_above = engine
+            .layout_for_draw_text(&cmd_above)
+            .expect("DrawText layout above threshold");
+        assert_eq!(paint_below.len(), 2);
+        assert_eq!(paint_above.len(), 1);
+
+        let two_line_height = paint_below.height().ceil().max(font_size * 1.25);
+        let one_line_height = paint_above.height().ceil().max(font_size * 1.25);
+        assert!(two_line_height > one_line_height);
+        assert_eq!(
+            engine
+                .measure(text, font_size, FontWeight::Regular, Some(w_below))
+                .height,
+            two_line_height
+        );
+        assert_eq!(
+            engine
+                .measure(text, font_size, FontWeight::Regular, Some(w_above))
+                .height,
+            one_line_height
+        );
     }
 
     #[test]
@@ -2184,6 +2308,7 @@ mod tests {
                 width: 100.0,
                 height: 40.0,
             },
+            wrap_width: 100.0,
             text: Arc::from("Weft"),
             font_size: 16.0,
             weight: FontWeight::Bold,

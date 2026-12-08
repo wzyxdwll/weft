@@ -65,7 +65,7 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 六项均已实现，并在 Windows x64 上通过本地验证矩阵。引擎抽离后，原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。合并结果 `451a41a` 已通过上述四项 CI。[M2.5 CI](https://github.com/wzyxdwll/weft/actions/runs/47053541219)
 
 ### M3a — 组件组合、控制流与宿主契约 ✅
-- [x] **宿主 API 与类型系统 RFC**：[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) 定义宿主契约与类型系统扩展；M3a 实现了 `props`、回调、`list`、`record` 与根组件 prop 默认值，`option<T>` 值与宿主事件规划于 M3b
+- [x] **宿主 API 与类型系统 RFC**：[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) 定义宿主契约与类型系统扩展；M3a 实现了 `props`、回调、`list`、`record` 与根组件 prop 默认值，`option<T>` 值已在 M3b 实现，宿主事件规划于 M3c
 - [x] **实例身份**：跨组件树、控制流、更新与热重载的稳定实例身份（[RFC 0007](docs/rfcs/0007-components-and-control-flow.md)）
 - [x] **响应式运行时 RFC**：响应式所有权作用域、带世代校验的槽位回收与按需相等性截断（[RFC 0005](docs/rfcs/0005-reactive-scopes.md)）
 - [x] **组件组合与插槽**：子 `component` 调用、响应式 `prop` 传递、回调绑定，以及默认、具名与转发**插槽（`slot`）**（[RFC 0007](docs/rfcs/0007-components-and-control-flow.md)）
@@ -74,13 +74,19 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 
 六项均已实现，并在 Windows x64 上通过本地验证矩阵。计数器与清单示例的原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。合并结果 `38da3b0` 已通过上述四项 CI。[M3a CI](https://github.com/wzyxdwll/weft/actions/runs/47485052361)
 
-### M3b — 交互、输入、滚动与主题
-- [ ] **可选值与宿主事件**：`option<T>`（`none`、`some(x)` 与模式绑定 `if`）以及已绑定根组件 `action` prop 的宿主事件投递（[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md)）
-- [ ] **弹性尺寸与宽度感知排版**：Flex `grow`/`shrink`/`min`/`max` 配合宽度感知文本测量
+### M3b — 可选值、弹性布局与主题
+- [x] **可选值**：`option<T>`（`none`、`some(x)`、`is_some`/`is_none`/`unwrap_or` 与模式绑定 `if some(x) = expr`）（[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md)）
+- [x] **弹性布局与文本测量**：Flex `grow`/`shrink` 与 `min_*`/`max_*` 边界配合单遍宽度感知文本测量（[RFC 0009](docs/rfcs/0009-flex-sizing-and-text-measurement.md)）
+- [x] **主题令牌**：响应式 `theme` 声明、15 项内置视觉令牌、样式中的令牌引用以及组件 `theme = expr` 成员，支持不重建组件树实时切换主题并将当前视觉默认值迁入主题（[RFC 0008](docs/rfcs/0008-theme-tokens.md)）
+- [x] **验收标准**：带亮/暗色主题切换、`option` 选中状态与可换行任务行的清单示例
+
+四项均已实现，并在 Windows x64 上通过本地验证矩阵。计数器与清单示例的原生 `run` 与 `dev` 冒烟测试（包括清单的主题切换和把窗口缩窄到 360 逻辑像素）已在 Windows x64（NVIDIA GeForce RTX 3080 Laptop GPU，Vulkan 后端）上通过。M3b 的 CI 尚待运行；合并结果通过 CI 后，本里程碑再标记为完成。
+
+### M3c — 交互、输入、滚动与宿主桥接
+- [ ] **宿主事件**：已绑定根组件 `action` prop 的宿主事件投递（[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md)）
 - [ ] **焦点与键盘激活**：交互控件的焦点管理与键盘激活
-- [ ] **基础输入与滚动原语**：前置实现基础单行 `TextInput`（键盘输入、光标、退格及 IME preedit/commit；完整原生中文 IME 留在 M5）与基础 `ScrollView`（绘制与命中测试裁剪 + 滚轮滚动），支撑真实交互应用
-- [ ] **主题令牌**：响应式 `theme dark` / `theme light`，支持不重建组件树实时切换亮/暗色，并将当前视觉默认值迁入主题
-- [ ] **宿主异步数据桥接**：线程安全的 Host ↔ UI 通道，支持流式推送、`Loading / Ready / Error` 状态与取消
+- [ ] **基础输入与滚动原语**：基础单行 `TextInput`（键盘输入、光标、退格及 IME preedit/commit；完整原生中文 IME 留在 M5）与基础 `ScrollView`（绘制与命中测试裁剪 + 滚轮滚动），支撑真实交互应用
+- [ ] **嵌入 API 与宿主异步数据桥接**：带宿主事件的公开嵌入 API，以及线程安全的 Host ↔ UI 通道，支持流式推送、`Loading / Ready / Error` 状态与取消
 - [ ] **验收标准**：做出带亮暗主题切换、可键盘新增条目、可滚动列表和异步持久化的 Todo 桌面应用
 
 ---
@@ -103,7 +109,7 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 - [ ] **验收标准**：带自定义标题栏、快捷键、中文输入法搜索框、文件拖入与多窗口联动的桌面工具原型
 
 ### M6 — 数据密集型与生产力布局基建
-- [ ] **布局补全**：完整开放 `taffy` 的 **CSS Grid**、`Wrap`、绝对定位、约束文本 measure 回调与 `Sticky` 吸顶
+- [ ] **布局补全**：完整开放 `taffy` 的 **CSS Grid**、`Wrap`、绝对定位与 `Sticky` 吸顶
 - [ ] **虚拟滚动**：**`VirtualList`**（渲染开销仅与可见项 + overscan 成正比，支持 10 万+ 行数据）
 - [ ] **高性能 `DataGrid`**：行列双向虚拟化、固定表头/冻结列、排序、拖拽调列宽、单元格选区与行内编辑
 - [ ] **生产力容器**：可拖拽分屏 **`SplitView`** 与 **`Overlay`** 叠层定位引擎（防溢出翻转、层级栈、点击外部关闭）

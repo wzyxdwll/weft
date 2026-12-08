@@ -8,7 +8,8 @@ pub use ast::{
     ExprKind, FieldDecl, FieldKind, ForNode, HookDecl, HookKind, IfBranch, IfNode, ImportDecl,
     LogicOp, MethodCallExpr, NamedArg, Node, ProvideDecl, RecordDecl, RecordFieldDecl, Rgba8,
     SlotNode, SlotNodeKind, StringLiteral, StringSegment, StringSourceMap, StyleDecl, StyleEntry,
-    StyleValue, TypeExpr, TypeExprKind, UnaryOp, ViewBlockState,
+    StyleValue, ThemeDecl, ThemeEntry, ThemeMemberDecl, TypeExpr, TypeExprKind, UnaryOp,
+    ViewBlockState,
 };
 pub use lexer::{Lexer, Token, TokenKind};
 pub use parser::{

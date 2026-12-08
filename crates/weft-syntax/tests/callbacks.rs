@@ -28,6 +28,8 @@ fn render(expr: &Expr) -> String {
         ExprKind::Ident(name) => name.clone(),
         ExprKind::Int(v) => v.to_string(),
         ExprKind::Bool(v) => v.to_string(),
+        ExprKind::None => "none".to_string(),
+        ExprKind::Some(args) => format!("some({})", render_args(args)),
         ExprKind::String(s) => format!("\"{}\"", s.as_str()),
         ExprKind::List(items) => format!(
             "[{}]",

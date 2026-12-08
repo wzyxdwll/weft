@@ -134,6 +134,15 @@ impl MigrationContext<'_> {
                 .get(sig_id)
                 .clone()
                 .map_err(EvalError::into_message)?;
+            if let Value::Theme(identity) = &value {
+                let declared_in_candidate = next_program.themes().iter().any(|theme| {
+                    theme.name() == identity.name.as_ref()
+                        && theme.file() == identity.file.as_deref()
+                });
+                if !declared_in_candidate {
+                    continue;
+                }
+            }
             let value = budget
                 .rebind(&value, &mut self.rebound)
                 .map_err(EvalError::into_message)?;
