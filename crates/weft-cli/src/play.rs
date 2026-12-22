@@ -251,6 +251,7 @@ impl Player {
                 &mut self.host,
                 &mut self.errors,
             );
+            self.host.fonts.0.end_frame();
             let needs_redraw = match outcome {
                 RenderStepOutcome::Continue { needs_redraw } => needs_redraw,
                 RenderStepOutcome::ExitWithError => {

@@ -77,6 +77,7 @@ CI 的依赖门禁确保 `winit`、`wgpu`、`vello`、`parley` 和 `pollster` �
 - **首次错误即停止调用。** 若布局期某次宿主测量非法或某个标签超出 16 个不同正宽度上限，`LabelHeightCache` 记录首个错误并在本次构帧剩余布局中不再调用宿主，此后在小于标签自然宽度的正宽度上的高度请求直接返回该标签缓存的自然高度，待布局正常结束后由 `LabelHeightCache::finish` 返回该错误。
 - **深树布局工作线程中继。** 当布局树深度超过 `DEEP_LAYOUT_DEPTH_THRESHOLD`（32 层）时，`weft-layout::compute_layout_with_available` 在 8 MiB 栈大小的作用域工作线程（`weft-deep-layout`）中运行 Taffy，并通过 `std::sync::mpsc` 通道把每次高度回调中继回构帧线程执行，确保宿主文本引擎始终在构帧线程被调用。
 - **未取整换行宽度。** `weft-layout` 为每个文本叶子记录最终未取整的内容盒宽度（未取整边框盒宽扣除水平内边距，不低于 0），`weft-engine` 将其写入 `PaintCommand::DrawText::wrap_width`。Vello/Parley 按 `wrap_width` 断行和对齐，同时按取整后的 `content_rect` 定位与裁剪，移除了旧的布局后换行遍历与第二次布局。
+- **文本缓存。** `weft-render` 的 `TextEngine` 按文本、字号与字重保留每段整形结果，供下一次重绘使用。测量、文本查询与绘制共用该缓存；宽度或对齐方式不同时，只对整形结果重新断行。宿主在每次重绘后调用 `TextEngine::end_frame`，丢弃该次重绘没有用到的文本；两次重绘之间另有硬上限（[威胁模型](threat-model.zh-CN.md)）。
 - **`TextInput`、`ScrollView` 与四项文本查询。** `TextInput` 按固定内容尺寸（宽 `10 × size`、高 `ceil(1.25 × size)`）布局为叶子节点，`ScrollView` 启用 `LayoutStyle::scroll_container`（双轴 `overflow: hidden`、`justify-content: flex-start`）并在 `LayoutNodeResult` 中暴露取整后的 `Layout::scroll_height()`。由于 `weft-engine` 不能依赖 Parley，`RedrawHost: TextQuery` 在与 `DrawTextLine` 相同的单行无宽限起始对齐排版上提供四项查询（[RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)）：
   - `line_width`：含尾随空格的视觉宽度；
   - `line_caret_x`：指定字节偏移处光标的下游 x 坐标；
@@ -129,7 +130,7 @@ CI 的依赖门禁确保 `winit`、`wgpu`、`vello`、`parley` 和 `pollster` �
 | `measure` | 宿主 | 全部文本测量与文本查询，从其打断的阶段中扣除 |
 | `paint` | `weft-engine` | 从布局结束到绘制列表完成的全部工作，包括悬停查找、命中表与焦点顺序 |
 | `acquire` | `weft-render` | 重新配置表面并获取其纹理 |
-| `encode` | `weft-render` | 把绘制列表转为 Vello 场景，包括再次进行文本整形 |
+| `encode` | `weft-render` | 把绘制列表转为 Vello 场景，包括按绘制宽度断行，以及对不在文本缓存中的文本进行整形。位于当前裁剪区域之外的指令（例如滚出 `ScrollView` 的行）不会编码，但仍保留在绘制列表中 |
 | `submit` | `weft-render` | 渲染到纹理、blit 与队列提交 |
 | `present` | `weft-render` | 呈现纹理 |
 

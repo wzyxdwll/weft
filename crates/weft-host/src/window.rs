@@ -472,10 +472,13 @@ impl WeftApp {
             text_engine: &mut self.text_engine,
             recorder: self.core.frame_recorder(),
         };
-        match self
+        let outcome = self
             .core
-            .render_frame(scale_factor, phys.width, phys.height, &mut host)
-        {
+            .render_frame(scale_factor, phys.width, phys.height, &mut host);
+        if let Some(text_engine) = self.text_engine.as_mut() {
+            text_engine.end_frame();
+        }
+        match outcome {
             RenderOutcome::Continue {
                 needs_redraw,
                 sync_cursor,

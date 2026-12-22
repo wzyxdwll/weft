@@ -181,4 +181,4 @@ The numbers are CPU time on the window thread in microseconds, not GPU time. The
 | Checklist | 900 × 700 | 311 | 427 | 208 | 905 | 1,962 | 2,325 | 3,141 | 15,665 |
 | 1,000 tasks | 560 × 380 | 158 | 22,240 | 14,550 | 9,130 | 62,550 | 110,853 | 122,881 | 125,609 |
 
-With 1,000 tasks, every frame measures and shapes the text of all rows again, visible or not.
+With 1,000 tasks, every frame of these runs measured and shaped the text of all rows again, visible or not. The text cache and the culling added afterwards ([architecture](../architecture.md)) avoid that; these numbers predate them.
