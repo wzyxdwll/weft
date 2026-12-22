@@ -13,7 +13,7 @@ use weft_engine::{
 use weft_layout::{Rect, Size};
 use weft_render::{
     run_with_suppressed_panic_hook, Color, DisplayList, FontWeight, FrameStatus, GpuWindowRenderer,
-    TextEngine,
+    RenderStage, TextEngine,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
@@ -23,12 +23,12 @@ use winit::keyboard::{Key as WinitKey, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use crate::core::{
-    ErrorHandler, EventHandler, HostCore, ReloadReceiveOutcome, RenderOutcome, StepOutcome,
-    WakeOutcome,
+    ErrorHandler, EventHandler, FrameHandler, HostCore, ReloadReceiveOutcome, RenderOutcome,
+    SharedRecorder, StepOutcome, WakeOutcome,
 };
 use crate::dev::ProjectWatch;
 use crate::queue::{EndOnDrop, SharedState};
-use crate::{write_line_safe, Error, Program};
+use crate::{write_line_safe, Error, FrameStage, Program};
 
 #[derive(Debug, Clone, Copy)]
 enum AppEvent {
@@ -87,6 +87,8 @@ impl TextQuery for TextEngineQuery<'_> {
 struct GpuSurfaceHost<'a> {
     renderer: &'a mut Option<GpuWindowRenderer>,
     text_engine: &'a mut Option<TextEngine>,
+    /// Receives the renderer's stages while frames are timed.
+    recorder: Option<SharedRecorder>,
 }
 
 impl TextQuery for GpuSurfaceHost<'_> {
@@ -150,7 +152,22 @@ impl RedrawHost for GpuSurfaceHost<'_> {
         scale_factor: f64,
     ) -> Result<FrameStatus, String> {
         match (self.renderer.as_mut(), self.text_engine.as_mut()) {
-            (Some(r), Some(te)) => r.render_frame(display_list, te, background, scale_factor),
+            (Some(r), Some(te)) => {
+                let mut observe = self.recorder.as_ref().map(|recorder| {
+                    |stage| {
+                        recorder.borrow_mut().stage(match stage {
+                            RenderStage::Acquire => FrameStage::Acquire,
+                            RenderStage::Encode => FrameStage::Encode,
+                            RenderStage::Submit => FrameStage::Submit,
+                            RenderStage::Present => FrameStage::Present,
+                        });
+                    }
+                });
+                let observer = observe
+                    .as_mut()
+                    .map(|observe| observe as &mut dyn FnMut(RenderStage));
+                r.render_frame(display_list, te, background, scale_factor, observer)
+            }
             (None, _) => Err("GPU renderer not initialized".to_string()),
             (_, None) => Err("text engine not initialized".to_string()),
         }
@@ -453,6 +470,7 @@ impl WeftApp {
         let mut host = GpuSurfaceHost {
             renderer: &mut self.renderer,
             text_engine: &mut self.text_engine,
+            recorder: self.core.frame_recorder(),
         };
         match self
             .core
@@ -1049,6 +1067,7 @@ pub(crate) fn run_app_window(
     end_guard: EndOnDrop,
     event_handlers: HashMap<String, EventHandler>,
     error_handler: Option<ErrorHandler>,
+    frame_handler: Option<FrameHandler>,
     custom_title: Option<String>,
     inner_size: (f64, f64),
     exit_on_escape: bool,
@@ -1099,6 +1118,9 @@ pub(crate) fn run_app_window(
         #[cfg(test)]
         None,
     )?;
+    if let Some(handler) = frame_handler {
+        core.set_frame_handler(handler);
+    }
 
     // Step 6: early return without creating an event loop.
     if core.should_exit() {
@@ -1228,6 +1250,7 @@ mod tests {
         let mut host = GpuSurfaceHost {
             renderer: &mut renderer,
             text_engine: &mut text_engine,
+            recorder: None,
         };
         assert_eq!(host.line_width("abc", 16.0, FontWeight::Regular), 0.0);
         assert_eq!(host.line_caret_x("abc", 16.0, FontWeight::Regular, 2), 0.0);

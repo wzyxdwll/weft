@@ -3038,3 +3038,152 @@ fn cli_snapshot_explain_bg_follows_conditional_style_selection_and_later_modifie
         Some(JsonValue::Null)
     ));
 }
+
+/// Run the binary and require empty stderr; returns the exit code and stdout.
+fn run_weft_play(args: &[&str]) -> (Option<i32>, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .arg("play")
+        .args(args)
+        .output()
+        .expect("spawn weft binary");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+    let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    (output.status.code(), stdout)
+}
+
+#[test]
+fn cli_play_prints_one_line_for_success_and_failure() {
+    let dir = TempDir::new();
+    let entry = counter_entry_path();
+    let entry = entry.to_str().expect("UTF-8 path");
+    let script = dir.path.join("s.play");
+    let script_text = script.to_str().expect("UTF-8 path");
+    let run = |text: &[u8], options: &[&str]| {
+        fs::write(&script, text).unwrap();
+        let mut args = vec![entry, script_text];
+        args.extend_from_slice(options);
+        run_weft_play(&args)
+    };
+    let success = |steps: u32, frames: u32| {
+        format!(
+            "{{\"schema_version\":1,\"kind\":\"play\",\"ok\":true,\"steps\":{steps},\"frames\":{frames}}}\n"
+        )
+    };
+    let counter = concat!(
+        "# examples/counter/app.wf\r\n",
+        "key Tab\r\n",
+        "key Tab\r\n",
+        "expect focus view[0].3.1\r\n",
+        "key Enter\r\n",
+        "key Enter\r\n",
+        "expect text view[0].1 \"Count: 2\"\r\n",
+        "click view[0].3.2\r\n",
+        "expect text view[0].1 \"Count: 0\"\r\n",
+    );
+    assert_eq!(run(counter.as_bytes(), &[]), (Some(0), success(8, 6)));
+    assert_eq!(
+        run(b"click view[0].3.1\n", &["--repeat", "3"]),
+        (Some(0), success(3, 4))
+    );
+
+    let failure = |line: &str, code: &str, message: &str| {
+        format!(
+            "{{\"schema_version\":1,\"kind\":\"play\",\"ok\":false,\"line\":{line},\"code\":\"{code}\",\"message\":\"{message}\"}}\n"
+        )
+    };
+    for (text, line, code, message) in [
+        (
+            &b"\nexpect text view[0].1 \"Count: 9\""[..],
+            "2",
+            "play.expect",
+            r#"expected text \"Count: 9\" at view[0].1, found \"Count: 0\""#,
+        ),
+        (b"click view[7]", "1", "play.node", "no node at view[7]"),
+        (b"jump", "1", "play.syntax", "unknown step `jump`"),
+    ] {
+        assert_eq!(run(text, &[]), (Some(1), failure(line, code, message)));
+    }
+    for (text, code) in [
+        (vec![0xff], "play.io"),
+        (vec![b'\n'; 1024 * 1024 + 1], "play.limit"),
+    ] {
+        let (status, out) = run(&text, &[]);
+        assert_eq!(status, Some(1));
+        let report = JsonParser::parse(&out).expect("JSON");
+        assert!(matches!(report.get("line"), Some(JsonValue::Null)));
+        assert_eq!(report.get("code").and_then(JsonValue::as_str), Some(code));
+    }
+    let missing = dir.path.join("missing.play");
+    let (status, out) = run_weft_play(&[entry, missing.to_str().expect("UTF-8 path")]);
+    assert_eq!(status, Some(1));
+    assert!(out.contains(r#""line":null,"code":"play.io""#), "{out}");
+}
+
+#[test]
+fn cli_play_frame_stats_hold_the_headless_stages() {
+    let dir = TempDir::new();
+    let entry = counter_entry_path();
+    let script = dir.path.join("s.play");
+    fs::write(&script, "click view[0].3.1\n").unwrap();
+    let report = run_weft_json(&[
+        "play",
+        entry.to_str().expect("UTF-8 path"),
+        script.to_str().expect("UTF-8 path"),
+        "--frame-stats",
+    ]);
+    assert_eq!(report.get("frames").and_then(JsonValue::as_u64), Some(2));
+    let stats = report.get("frame_stats").expect("frame_stats");
+    let keys: Vec<_> = stats.as_object().expect("object").keys().collect();
+    assert_eq!(
+        keys,
+        ["frames", "source", "stages", "total", "unit", "window"]
+    );
+    assert_eq!(
+        stats.get("source").and_then(JsonValue::as_str),
+        Some("headless")
+    );
+    assert_eq!(stats.get("unit").and_then(JsonValue::as_str), Some("us"));
+    for key in ["frames", "window"] {
+        assert_eq!(stats.get(key).and_then(JsonValue::as_u64), Some(2), "{key}");
+    }
+    let stages = stats
+        .get("stages")
+        .and_then(JsonValue::as_object)
+        .expect("stages");
+    assert_eq!(
+        stages.keys().collect::<Vec<_>>(),
+        ["layout", "measure", "paint", "prepare"]
+    );
+    for numbers in stages.values().chain(stats.get("total")) {
+        for key in ["p50", "p95", "p99", "max"] {
+            assert!(numbers.get(key).and_then(JsonValue::as_u64).is_some());
+        }
+    }
+}
+
+#[test]
+fn cli_play_reports_a_bad_program_like_snapshot() {
+    let dir = TempDir::new();
+    let entry = dir.path.join("app.wf");
+    // The program is checked before the script is read.
+    let script = dir.path.join("missing.play");
+    let args = [
+        entry.to_str().expect("UTF-8 path"),
+        script.to_str().expect("UTF-8 path"),
+    ];
+    let snapshot = || run_weft_json_expect_failure(&["snapshot", args[0]]).to_string();
+    let play = || {
+        let (status, out) = run_weft_play(&args);
+        assert_eq!(status, Some(1));
+        JsonParser::parse(&out).expect("JSON").to_string()
+    };
+    assert_eq!(play(), snapshot(), "unreadable entry");
+    fs::write(&entry, "component C { view { Row.use(missing) } }").unwrap();
+    assert_eq!(play(), snapshot(), "diagnostics");
+    fs::write(&entry, "style local {}").unwrap();
+    assert_eq!(
+        play(),
+        snapshot().replace("snapshot.component", "play.component")
+    );
+}

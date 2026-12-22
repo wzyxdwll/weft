@@ -59,6 +59,7 @@ If you change any `Cargo.toml` or `Cargo.lock`, also run the engine dependency g
 - **Lockfile policy**: `Cargo.lock` is tracked in Git for reproducible builds. Only modify `Cargo.lock` when intentionally changing dependencies.
 - **Regression tests**: Every bug fix in `weft-syntax`, `weft-compiler`, `weft-runtime`, `weft-engine`, `weft-layout`, or `weft-render` should include a unit test covering the failure case.
 - **GPU smoke testing**: Changes to `weft-render` (`gpu` feature) or `winit` event handling should be tested interactively with `weft run examples/counter/app.wf` (note your OS and GPU backend in the PR description). Layout or text-measurement changes should also resize a `weft run examples/checklist/app.wf` window from 900 to 360 logical pixels wide and back: the long task title wraps onto more lines, and the first picture returns. Theme changes should also switch the checklist's theme in `weft run` and `weft dev`. Changes to focus, keys, `TextInput`, IME, `ScrollView` or the embedding API should also smoke-test `cargo run --locked -p weft-host --example todo` (typing, editing keys and IME; Tab, Enter, Space and Escape; wheel scrolling and scrolling into view; theme switching; persistence across a restart) and run it with `-- --watch` for a style edit and an invalid save.
+- **Interaction scripts**: `cargo run --locked -p weft-cli -- play examples/counter/app.wf examples/counter/app.play` runs one without a window; `cargo test --workspace` runs every `examples/*/*.play`, so update a script when its example's behavior changes.
 
 ---
 

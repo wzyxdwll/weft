@@ -35,11 +35,12 @@
   [weft-host]        实验性嵌入 crate（`Program`、`App`、`AppHandle`、`Context`）：
         │            winit 窗口与事件循环、按键/IME/滚轮翻译、Parley 文本测量与单行查询、
         │            经由 weft-render（wgpu 30 + vello 0.12）的 GPU 呈现、有界线程安全
-        │            写入/补丁队列、事件与错误投递、开发期文件监听及文本诊断格式化
+        │            写入/补丁队列、事件与错误投递、帧耗时记录、开发期文件监听及文本诊断格式化
         ▼
   [weft-cli]         基于 `weft-host` 的轻量命令行工具：参数解析、经由 `weft-host` 运行
-                     `run`/`dev`、`check`/`ast`/`ir` 输出，以及无头 `snapshot` JSON 契约
-                     （使用 `weft-engine` + Parley `TextEngine`，不打开窗口）
+                     `run`/`dev`、`check`/`ast`/`ir` 输出、无头 `snapshot` JSON 契约
+                     与 `play` 脚本运行器（两者均使用 `weft-engine` + Parley
+                     `TextEngine`，不打开窗口）
 ```
 
 引擎在各实例的所有权作用域（`create_scope`/`dispose_scope`，见 [RFC 0005](rfcs/0005-reactive-scopes.md)）内仅使用静态依赖的 Signals memo（`create_memo_with_deps`），不创建任何 effect。每次重绘都会重新求值视图、暂存式协调实例树，并重建布局和显示列表。RFC 0001 中将 `weft-cli` 称为 `.wf` 运行时宿主；自 M2.5 起无窗口运行时语义归属 `weft-engine`，自 M3c 起窗口、GPU 宿主、开发期监听与实验性嵌入 API 归属 `weft-host`（[RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)）。
@@ -117,6 +118,26 @@ CI 的依赖门禁确保 `winit`、`wgpu`、`vello`、`parley` 和 `pollster` �
 
 窗口线程通过 `weft-engine` 的 `FrameCoordinator` 按实例身份以兼容状态的当前值（加上延续的宿主根 `prop` 与回调绑定）构建新的程序世代，并在 GPU 帧提交成功时让新世代、命中区域、重置后的焦点/编辑/滚动状态及新增身份的挂载钩子一起生效。跳过帧提交后会放弃候选并带着最新状态重试。候选版本的第一帧按新布局和 DPI 对物理指针做命中测试。如果排版期间收到了更新的修订，交给渲染器前会丢弃过时的候选帧。如果候选版本失败，终端报告诊断，原有世代继续处理输入。详见 [RFC 0003](rfcs/0003-hot-reload-state-identity.md)、[RFC 0007](rfcs/0007-components-and-control-flow.md)、[RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md) 与 [RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)。
 
+### 帧耗时记录
+
+一个已提交帧分为八个阶段（[RFC 0013](rfcs/0013-frame-timing-and-headless-scripts.md)）：
+
+| 阶段 | 上报方 | 覆盖范围 |
+| --- | --- | --- |
+| `prepare` | `weft-engine` | 重载迁移、求值、实例树与元素树 |
+| `layout` | `weft-engine` | Flexbox 计算 |
+| `measure` | 宿主 | 全部文本测量与文本查询，从其打断的阶段中扣除 |
+| `paint` | `weft-engine` | 从布局结束到绘制列表完成的全部工作，包括悬停查找、命中表与焦点顺序 |
+| `acquire` | `weft-render` | 重新配置表面并获取其纹理 |
+| `encode` | `weft-render` | 把绘制列表转为 Vello 场景，包括再次进行文本整形 |
+| `submit` | `weft-render` | 渲染到纹理、blit 与队列提交 |
+| `present` | `weft-render` | 呈现纹理 |
+
+- **谁读时钟。** 引擎与渲染器只告知宿主某个阶段开始（`RedrawHost::stage_started`，以及渲染器的可选观察者）。记录耗时所读的唯一时钟归宿主所有：窗口下是 `weft-host`，无窗口时是 `weft play` 的运行器。没有读取方（即没有 `App::on_frame` 或 `--frame-stats`）时，耗时记录不读任何时钟。
+- **记录。** 每个已提交帧产生一条记录；跳过、被遮挡、重试或失败的尝试不产生记录。重载候选失败时，同一次重绘会重新构帧当前程序，失败的尝试只计入 `total`。`total` 从重绘开始到呈现结束，因此可能大于各阶段之和。`interval` 是两个已提交帧开始时刻之间的时间，首帧没有；窗口按需重绘，因此它不是帧率。
+- **仅为 CPU 时间。** 所有时间都是窗口线程上的 CPU 时间。`submit` 在命令入队时结束，不测量 GPU 时间。
+- **读取方。** `weft-host` 提供 `App::on_frame`、`FrameTiming` 与 `FrameStats`（按最近序位计算分位数），与该 crate 其余部分一样属于实验性接口。尚未实现：`gpu` 阶段。
+
 ### 机器可读调试输出
 
 `weft check FILE --format json` 和 `weft snapshot FILE` 在参数有效时向标准输出写入一份 UTF-8 JSON 文档，包含 `schema_version: 1` 和 `ok`（M3c 保持模式版本 1 不变：未新增、重命名或移除任何键）。成功退出码为 0，分析、入口 I/O 或构帧失败的退出码为 1。用法和输出流错误写入标准错误。字体排版库也可能在此输出提示，例如某种文字缺少分词数据时。调用方从标准输出解析 JSON，用退出码判断运行结果。
@@ -127,13 +148,16 @@ CI 的依赖门禁确保 `winit`、`wgpu`、`vello`、`parley` 和 `pollster` �
 - 快照使用 `weft-engine` 的构帧流程（带宽度感知文本测量与主题解析的单遍 Taffy 布局）以及宿主的 Parley `TextEngine`。该命令不打开窗口也不申请 GPU 设备，但 `TextEngine` 依赖 `weft-render` 的 `gpu` feature，因此构建 `weft-cli` 仍会编译 GPU 依赖栈。比较多次快照的几何时应使用相同的视口和系统字体。
 - `weft ir` 以确定性文本格式打印已校验的 `ExecutableProgram`，包含 `option<T>` 类型、可选值表达式（`none`、`some(...)`、`option_is_some(...)`、`option_is_none(...)`、`option_unwrap_or(...)`）、条件表达式（`(if COND { VALUE } else if COND { VALUE } else { VALUE }):T@...`）、模式分支（`branch some(lN name: T @...) = ...`）、弹性样式槽位（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）、主题形式（`theme tN [pub] NAME file=... @...` 及每条 `token NAME = VALUE @...`、`theme` 字段/上下文类型、主题值 `tN:theme@...`、组件 `theme = EXPR @...` 行以及如 `bg=theme.surface` 的样式值）、条件 `.use(...)` 修饰符（在元素的 `style={...}` 之后打印 ` use=(if COND {SLOTS} else if COND {SLOTS} [else {SLOTS}])`，其后若还有无条件修饰符则再打印一段 ` style={...}`）、`TextInput` 节点（`node nN PATH TextInput @a..b value=EXPR [placeholder=EXPR] [on_change=aN] [on_submit=aN] style={...} [bindings=[...]]`，`bind:` 以已降级形式打印）以及 `ScrollView` 节点（打印格式与 `Column` 相同）。
 - 不带 `--format json` 的 `weft check` 输出 `<path>:<line>:<col>: error[<code>]: <message>`，详见[诊断](language.zh-CN.md#十一诊断)。
+- `weft run --frame-stats` 与 `weft dev --frame-stats` 在窗口无错误关闭时打印占一行的一个对象：`schema_version: 1`、`"kind": "frame_stats"`、`"source": "window"`、`frames`（全部已提交帧数）、`window`（分位数所覆盖的最近帧数，最多 4,096）、`"unit": "us"`、`stages` 与 `total`。`stages` 把每个测得的阶段名映射到 `{"p50", "p95", "p99", "max"}`，单位为整数微秒，向下取整；`total` 有同样的四个键。没有任何已提交帧时，`stages` 为 `{}` 且 `total` 为 `null`。`weft dev` 中已提交的重载不会清零这些数值。所有时间都是窗口线程上的 CPU 时间，不测量 GPU 时间。
+- `weft play FILE SCRIPT` 写出占一行的一个对象，成功时退出码为 0，失败时为 1。成功输出为 `{"schema_version":1,"kind":"play","ok":true,"steps":N,"frames":N}`，其中 `steps` 是已执行的步骤数（含 `--repeat N` 的重复），`frames` 是已提交帧数。对计数器及其脚本，输出为 `{"schema_version":1,"kind":"play","ok":true,"steps":10,"frames":7}`。带 `--frame-stats` 时，成功的运行增加键 `frame_stats`，该对象含 `source`（`"headless"`）、`frames`、`window`、`unit`、`stages`（仅 `prepare`、`layout`、`measure` 与 `paint`）和 `total`，其 `total` 到 `paint` 结束。
+- 失败的运行给出 `"ok":false` 以及 `line`、`code` 和 `message`。`line` 是从 1 起的脚本行号；没有对应行时为 `null`：`play.io`、脚本过大或步骤过多，以及第一个步骤之前的失败。错误码为 `play.io`（脚本无法读取或不是 UTF-8）、`play.syntax`（某行不是一个步骤；脚本是不带 BOM 的 UTF-8）、`play.node`（指针或滚轮目标不存在、没有可见部分，或其中心被 `ScrollView` 的圆角裁掉）、`play.expect`（`expect` 不成立，包括在未报告运行时错误的步骤之后使用 `expect error`）、`play.runtime`（下一步没有用匹配的 `expect error` 应答的运行时错误，行号为出错步骤所在行；文字不匹配的 `expect error` 即属此类）和 `play.limit`（脚本超过 1 MiB、重复后超过 10,000 个步骤，或单个步骤超过 100 帧）。无法读取或含有错误的 `.wf` 文件打印 `weft snapshot` 的诊断报告；不含组件的文件打印带错误码 `play.component` 的报告。
 
 ### 当前已知限制
 - **执行路径**。`weft-engine` 执行编译器产出的已校验程序，动态求值带类型表达式与事件动作，尚未进行提前（AOT）编译。
 - **绘制层全量重建**：数据层（`weft-runtime`）已具备带作用域的细粒度依赖通知，但每次重绘仍会重建当前实例树的 `TaffyTree` 与 `DisplayList`。
 - **命中区提交语义**：交互控件（`Button` 与 `TextInput`）的命中区、焦点/编辑/滚动状态、实例成员关系与生命周期钩子在 `FrameStatus::Rendered` 时原子提交，保证与**最后成功提交到交换链的帧**一致；原生 `wgpu::Queue::present` 在设备保持健康时会丢弃呈现阶段返回的 `Outdated`/`Lost` 状态，因此一致性保证限定于“最后提交的帧”，而非合成器最终上屏确认。
 - **当前支持元素**：目前共实现六个内置元素——`Column`、`Row`、`Text`、`Button`、`TextInput` 和 `ScrollView`。`weft_compiler::BUILTIN_ELEMENTS` 定义这六个元素，`SUPPORTED_ELEMENTS` 列出其名称。
-- **无头快照仍需编译 GPU 栈**：`weft snapshot` 通过 `weft-engine` 构帧并借助 `weft-render` 的 `TextEngine` 测量文本，而 `TextEngine` 依赖 `gpu` feature，因此尽管快照不打开窗口也不申请 GPU 设备，构建 CLI 仍会编译 GPU 依赖栈；将文本测量从 `gpu` 拆出尚未排期。
+- **无头快照与脚本仍需编译 GPU 栈**：`weft snapshot` 与 `weft play` 通过 `weft-engine` 构帧并借助 `weft-render` 的 `TextEngine` 测量文本，而 `TextEngine` 依赖 `gpu` feature，因此尽管它们不打开窗口也不申请 GPU 设备，构建 CLI 仍会编译 GPU 依赖栈；将文本测量从 `gpu` 拆出尚未排期。
 - **按内容决定宽度的 `Row`**：当未设置 `width` 的 `Row` 仅从父级获得可用空间提示（例如作为视图根节点或非拉伸 `Column` 的子项）时，它保持各子项基础尺寸、间距与内边距之和（不小于自身的 `min_width`），除非通过自身 `width`/`max_width`、父级 `align: stretch` 或在外层 `Row` 中参与弹性分配获得有界宽度，否则其子项不会收缩（[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)）。
 - **小于 1 的弹性系数与间距**：当一行内的 `grow` 或 `shrink` 系数之和小于 1 时，Taffy 0.16 会从按比例分配的空间中再扣除一次整行总间距，因此在存在非零 `gap` 时结果与 CSS 不同（[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)）。
 - **标签 `max_width` 影响基础尺寸**：标签自身的 `max_width` 同时约束其固有尺寸贡献，因此在 `Row` 中由内容决定的基础尺寸不超过 `max_width`（除非其 `min_width` 或水平内边距更大），与 CSS 仅限制假设尺寸的行为不同（[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)）。

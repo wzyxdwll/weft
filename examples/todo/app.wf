@@ -15,13 +15,13 @@ import "./styles.wf" {
     task_title_done,
 }
 
-record Task {
+pub record Task {
     id: int,
     title: string,
     done: bool = false,
 }
 
-component TodoApp {
+pub component TodoApp {
     prop tasks: list<Task> = []
     prop loading: bool = true
     prop on_add: action(string)

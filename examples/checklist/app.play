@@ -1,0 +1,62 @@
+# The checklist: mount hooks, a two-state control, filtering, adding and removing rows, selection,
+# the scope context and the theme.
+# cargo run --locked -p weft-cli -- play examples/checklist/app.wf examples/checklist/app.play
+
+viewport 900 700
+
+# The footer after the mount hooks have run.
+expect text view[0].5.0 "Ready"
+expect text view[0].5.1 "Mounted: 3 | Unmounted: 0 | Active: 3"
+
+# Tab to the first checkbox and toggle the task twice without another Tab.
+key Tab
+key Tab
+key Tab
+key Tab
+key Tab
+expect focus view[0].4.0.0
+expect text view[0].4.0.0 "[x]"
+key Enter
+expect focus view[0].4.0.0
+expect text view[0].4.0.0 "[ ]"
+key Enter
+expect focus view[0].4.0.0
+expect text view[0].4.0.0 "[x]"
+
+# Hide the done task: its row unmounts. Show it again: the row mounts anew.
+click view[0].1.1
+expect text view[0].1.1 "Show All"
+expect text view[0].4.0.2 "2. Update checklist themes and wrapping rows"
+expect node view[0].4.1
+expect no-node view[0].4.2
+expect text view[0].5.1 "Mounted: 3 | Unmounted: 1 | Active: 2"
+click view[0].1.1
+expect text view[0].1.1 "Hide Done"
+expect node view[0].4.2
+expect text view[0].5.1 "Mounted: 4 | Unmounted: 1 | Active: 3"
+
+# Add a task.
+click view[0].1.0
+expect text view[0].1.3 "Tasks: 4"
+expect text view[0].4.3.2 "4. Task 4"
+
+# Select it, then delete it: the selection line goes back.
+expect text view[0].3 "Nothing selected"
+click view[0].4.3.2
+expect text view[0].3.0 "Selected:"
+expect text view[0].3.1 "Task 4"
+click view[0].4.3.3
+expect no-node view[0].4.3
+expect text view[0].1.3 "Tasks: 3"
+expect text view[0].3 "Nothing selected"
+
+# The scope context reaches the badge in each row.
+expect text view[0].4.0.1 "[Work]"
+click view[0].1.2
+expect text view[0].1.2 "Scope: Home"
+expect text view[0].4.0.1 "[Home]"
+
+# The theme button names the other theme.
+expect text view[0].0.1 "Light Theme"
+click view[0].0.1
+expect text view[0].0.1 "Dark Theme"

@@ -2148,7 +2148,7 @@ fn hot_reload_asserts_old_generation_has_no_open_preparation() {
                 true,
                 viewport(),
                 DEFAULT_MAX_FRAME_TEXT_BYTES,
-                measure,
+                &mut measure,
             );
         }))
         .is_err(),

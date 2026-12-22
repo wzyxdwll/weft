@@ -1,0 +1,63 @@
+# The Todo view: typing and the editing keys, an IME composition, a two-state control, the theme,
+# Escape and the mouse wheel. demo.wf stands in for the Rust host and keeps one added task.
+# cargo run --locked -p weft-cli -- play examples/todo/demo.wf examples/todo/demo.play
+
+# Enter in the empty input adds nothing.
+key Tab
+key Tab
+expect focus view[0].0.1.0
+key Enter
+expect no-node view[0].0.2.2
+expect text view[0].0.1.0 ""
+
+# Type, correct with Left, End, Backspace and Home, and submit with Enter.
+type "ash dishs!"
+key Left
+key Left
+type "e"
+key End
+key Backspace
+key Home
+type "W"
+expect text view[0].0.1.0 "Wash dishes"
+key Enter
+expect text view[0].0.2.2.1 "Wash dishes"
+expect text view[0].0.1.0 ""
+
+# Compose with an IME and add with the button. The new title replaces the added task.
+preedit "cafe"
+commit "Café au lait"
+expect text view[0].0.1.0 "Café au lait"
+click view[0].0.1.1
+expect text view[0].0.2.2.1 "Café au lait"
+expect text view[0].0.1.0 ""
+
+# A click on a button leaves the focus in the input. Tab past Add to the first checkbox and toggle
+# the task twice without another Tab.
+key Tab
+key Tab
+expect focus view[0].0.2.0.0
+key Enter
+expect focus view[0].0.2.0.0
+expect text view[0].0.2.0.0 "[x]"
+key Enter
+expect focus view[0].0.2.0.0
+expect text view[0].0.2.0.0 "[ ]"
+
+# Switching the theme keeps the draft.
+click view[0].0.1.0
+type "Call home"
+click view[0].0.0.1
+expect text view[0].0.0.1 "Light Theme"
+expect text view[0].0.1.0 "Call home"
+
+# Escape clears the focus.
+expect focus view[0].0.1.0
+key Escape
+expect focus none
+
+# In a low window the third row is out of view until the list scrolls to its end.
+viewport 560 200
+wheel view[0].0.2 -10
+click view[0].0.2.2.0
+expect text view[0].0.2.2.0 "[x]"

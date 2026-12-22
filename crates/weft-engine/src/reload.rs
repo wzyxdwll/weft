@@ -5,11 +5,10 @@ use std::sync::Arc;
 use weft_compiler::program::{Component, ComponentId, Field};
 use weft_compiler::{ExecutableProgram, ValueType};
 use weft_layout::Size;
-use weft_render::FontWeight;
 use weft_syntax::FieldKind;
 
 use crate::coordinator::FrameCoordinator;
-use crate::frame::{prepare_frame_with_migration, PreparedFrame};
+use crate::frame::{prepare_frame_dyn, PrepareHost, PreparedFrame};
 use crate::host::{HostSetup, HostValueMap};
 use crate::live::{InstanceId, InstanceIdentity, LiveComponent};
 use crate::value::{
@@ -354,17 +353,14 @@ impl LiveComponent {
         Ok(candidate)
     }
 
-    pub(crate) fn migrate_and_prepare<M>(
+    pub(crate) fn migrate_and_prepare(
         &mut self,
         revision: &Revision,
         preserve: bool,
         viewport: Size,
         max_frame_text_bytes: usize,
-        measure_text: M,
-    ) -> Result<(Self, PreparedFrame), String>
-    where
-        M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
-    {
+        host: &mut dyn PrepareHost,
+    ) -> Result<(Self, PreparedFrame), String> {
         assert!(
             !self.has_open_preparation(),
             "old generation must have no open preparation when preparing a reload candidate"
@@ -390,11 +386,11 @@ impl LiveComponent {
             HostValueMap::default(),
             host_state,
         )?;
-        let frame = prepare_frame_with_migration(
+        let frame = prepare_frame_dyn(
             &mut candidate,
             viewport,
             max_frame_text_bytes,
-            measure_text,
+            host,
             Some(&mut ctx),
         )?;
         drop(ctx);

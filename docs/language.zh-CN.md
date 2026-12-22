@@ -212,9 +212,9 @@ hex         = digit | "A" | ... | "F" | "a" | ... | "f" ;
 
 ### 入口组件与命名空间
 
-`weft run`、`weft dev` 和 `weft snapshot` 执行入口文件中声明的第一个组件。组件可以调用同文件中声明的其他组件或导入的 `pub component`（第八节）；`weft check` 校验所有可达模块，`weft ir` 先打印入口组件，再打印其他文件中被传递调用的组件。
+`weft run`、`weft dev`、`weft snapshot` 和 `weft play` 执行入口文件中声明的第一个组件。组件可以调用同文件中声明的其他组件或导入的 `pub component`（第八节）；`weft check` 校验所有可达模块，`weft ir` 先打印入口组件，再打印其他文件中被传递调用的组件。
 
-`weft check` 接受不含任何组件的文件（例如纯样式模块）。使用 `weft run` 运行无组件文件会输出 ``error: no component found in `PATH` `` 并以退出码 1 结束；`weft snapshot` 会报告 `snapshot.component`。
+`weft check` 接受不含任何组件的文件（例如纯样式模块）。使用 `weft run` 运行无组件文件会输出 ``error: no component found in `PATH` `` 并以退出码 1 结束；`weft snapshot` 会报告 `snapshot.component`，`weft play` 会报告 `play.component`。
 
 在同一文件中，组件、上下文、记录、样式和主题共用一个命名空间，导入的名称也计入其中。同一名称被声明或导入两次报 `name.duplicate`，但两个样式重名仍报 `style.duplicate`（第九节）。记录不能使用内置类型的名称（`int`、`float`、`string`、`bool`、`theme`、`list`、`option` 或 `action`），组件也不能使用内置元素的名称（`Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView`）或 `slot`，否则均在对应名称处报 `name.duplicate`。字段名属于各组件自己的命名空间，因此字段可以与所属组件、某个上下文、某个记录、某个样式、某个主题或 `slot` 同名。
 
@@ -1868,7 +1868,7 @@ order.wf:2:24: error[name.undefined]: undefined identifier `base`
 
 如果入口文件无法读取、超过 1 MiB 或不是合法 UTF-8，文本命令会输出 ``error: failed to read `PATH`: ...`` 并退出 1；JSON 输出则报告 `io.entry`。
 
-JSON 输出（来自 `weft check --format json` 与 `weft snapshot`）遵循[机器可读调试输出](architecture.zh-CN.md#机器可读调试输出)中的模式。
+JSON 输出（来自 `weft check --format json`、`weft snapshot` 与 `weft play`）遵循[机器可读调试输出](architecture.zh-CN.md#机器可读调试输出)中的模式。
 
 ### 错误恢复与各命令要求
 
@@ -1884,7 +1884,7 @@ JSON 输出（来自 `weft check --format json` 与 `weft snapshot`）遵循[机
 
 - `weft check` 分析整个可达模块图并输出所有诊断。
 - `weft ast` 仅读取指定文件，不解析导入也不执行语义校验。若文件无法读取则报入口 I/O 错误；否则向标准输出打印恢复后的语法树。若存在语法诊断，同时输出这些诊断并以退出码 1 结束；否则即使 `weft check` 会报语义错误，也以退出码 0 结束。
-- `weft ir`、`weft run`、`weft dev` 和 `weft snapshot` 均要求整个可达模块图无错误。一旦存在任意诊断，`weft ir` 以空标准输出退出 1；`weft run` 与启动阶段的 `weft dev` 输出诊断并退出 1（启动后，`weft dev` 在保存无效文件时保持当前版本继续运行）；`weft snapshot` 以 JSON 输出诊断并退出 1。
+- `weft ir`、`weft run`、`weft dev`、`weft snapshot` 和 `weft play` 均要求整个可达模块图无错误。一旦存在任意诊断，`weft ir` 以空标准输出退出 1；`weft run` 与启动阶段的 `weft dev` 输出诊断并退出 1（启动后，`weft dev` 在保存无效文件时保持当前版本继续运行）；`weft snapshot` 与 `weft play` 以 JSON 输出诊断并退出 1。
 - `weft-lsp` 分析宿主针对部分分析结果返回诊断和补全。用于检查项目中某个选定依赖的 `analyze_module` 不产出可执行程序。
 
 ### 诊断码列表
@@ -1949,6 +1949,13 @@ JSON 输出（来自 `weft check --format json` 与 `weft snapshot`）遵循[机
 | `snapshot.component` | 入口文件中没有组件（`snapshot`） |
 | `snapshot.node` | 格式合法的 `--node` 路径未命中任何节点（`snapshot`）；路径格式非法属于用法错误 |
 | `snapshot.frame` | 构建快照帧时求值、布局或帧预算失败 |
+| `play.component` | 入口文件没有组件（`play`） |
+| `play.io` | 脚本无法读取或不是 UTF-8 |
+| `play.syntax` | 脚本中某行不是一个步骤（脚本是不带 BOM 的 UTF-8） |
+| `play.node` | 指针或 `wheel` 目标不存在、没有可见部分，或其中心被 `ScrollView` 的圆角裁掉 |
+| `play.expect` | `expect` 步骤不成立，包括在未报告运行时错误的步骤之后使用 `expect error` |
+| `play.runtime` | 下一步没有用匹配的 `expect error` 应答的运行时错误，或程序启动失败 |
+| `play.limit` | 脚本超过 1 MiB、重复后超过 10,000 个步骤，或单个步骤或启动阶段超过 100 帧 |
 
 ### `run` 与 `dev` 的运行时消息
 

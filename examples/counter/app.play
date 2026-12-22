@@ -1,0 +1,16 @@
+# The counter: keyboard activation with Tab and Enter, then Reset and -1 with the pointer.
+# cargo run --locked -p weft-cli -- play examples/counter/app.wf examples/counter/app.play
+
+# Tab to +1 and press it twice.
+key Tab
+key Tab
+expect focus view[0].3.1
+key Enter
+key Enter
+expect text view[0].1 "Count: 2"
+
+# Reset, then -1.
+click view[0].3.2
+expect text view[0].1 "Count: 0"
+click view[0].3.0
+expect text view[0].1 "Count: -1"

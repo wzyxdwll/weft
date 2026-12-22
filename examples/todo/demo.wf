@@ -1,0 +1,24 @@
+// The Todo view without its Rust host, for `weft play`. It answers the callbacks with its own
+// state: two fixed tasks and at most one added task.
+import "./app.wf" { Task, TodoApp }
+
+component TodoDemo {
+    state milk: Task = Task(id: 1, title: "Buy milk")
+    state bread: Task = Task(id: 2, title: "Bake bread", done: true)
+    state added: option<Task> = none
+
+    view {
+        TodoApp(
+            tasks: if added.is_some() { [milk, bread, added.unwrap_or(milk)] } else { [milk, bread] },
+            loading: false,
+            on_add: |title| {
+                added = if title == "" { added } else { some(Task(id: 3, title: title)) }
+            },
+            on_toggle: |id, done| {
+                milk = if id == 1 { milk.with(done: done) } else { milk }
+                bread = if id == 2 { bread.with(done: done) } else { bread }
+                added = if id == 3 { some(added.unwrap_or(milk).with(done: done)) } else { added }
+            },
+        )
+    }
+}

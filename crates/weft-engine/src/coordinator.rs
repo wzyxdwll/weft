@@ -9,9 +9,10 @@ use weft_layout::{Rect, Size};
 use weft_render::{should_redraw_after_occlusion, Color, DisplayList, FontWeight, FrameStatus};
 
 use crate::frame::{
-    hit_test_button, normalize_displayed_line_borrowed, prepare_frame, CommittedScrollView,
-    CompositionState, EditState, FocusEntry, FocusKind, HitButton, ImePreedit, OccurrenceId,
-    ScrollOffsetMap, DEFAULT_MAX_FRAME_TEXT_BYTES,
+    hit_test_button, normalize_displayed_line_borrowed, path_of, prepare_frame_dyn, record_at,
+    CommittedNode, CommittedScrollView, CompositionState, EditState, FocusEntry, FocusKind,
+    FrameStage, HitButton, ImePreedit, NodeRecord, OccurrenceId, PrepareHost, ScrollOffsetMap,
+    DEFAULT_MAX_FRAME_TEXT_BYTES,
 };
 use crate::host::{HostEvent, HostEventQueue, HostWrite, RuntimeError, RuntimeErrorSink};
 #[cfg(test)]
@@ -82,6 +83,7 @@ struct FrameSubmission {
     staged_cursor_area: Option<Rect>,
     scroll_views: Vec<CommittedScrollView>,
     scroll_offsets: ScrollOffsetMap,
+    nodes: Vec<NodeRecord>,
     replacement: Option<(LiveComponent, Option<OccurrenceId>)>,
 }
 
@@ -136,6 +138,10 @@ pub struct FrameCoordinator {
     pub(crate) occluded: bool,
     pub(crate) exit: AppExit,
     pub(crate) host_events: HostEventQueue,
+    /// Set by [`Self::retain_nodes`].
+    retain_nodes: bool,
+    /// The elements of the last submitted frame, in preorder.
+    pub(crate) committed_nodes: Vec<NodeRecord>,
 }
 
 impl FrameCoordinator {
@@ -171,6 +177,8 @@ impl FrameCoordinator {
             occluded: false,
             exit: AppExit::default(),
             host_events: HostEventQueue::new(),
+            retain_nodes: false,
+            committed_nodes: Vec::new(),
         }
     }
 
@@ -186,6 +194,33 @@ impl FrameCoordinator {
     /// Whether the host should allow IME input: exactly while a `TextInput` has focus (RFC 0011).
     pub fn ime_wanted(&self) -> bool {
         self.focused_text_input_index().is_some()
+    }
+
+    /// Keep the elements of every submitted frame from the next one on, for
+    /// [`node_at`](Self::node_at) and [`focused_path`](Self::focused_path). Off by default.
+    pub fn retain_nodes(&mut self) {
+        self.retain_nodes = true;
+    }
+
+    /// The node of the last submitted frame at a path of child indices, as
+    /// [`PreparedFrame::node_at`](crate::PreparedFrame::node_at) takes it. `None` without such a
+    /// node, and before a frame was submitted after [`retain_nodes`](Self::retain_nodes).
+    pub fn node_at(&self, indices: &[usize]) -> Option<CommittedNode<'_>> {
+        record_at(&self.committed_nodes, indices).map(CommittedNode::new)
+    }
+
+    /// The path of the node of the last submitted frame whose occurrence has focus now.
+    pub fn focused_path(&self) -> Option<Vec<usize>> {
+        let focus = self.focus.as_ref()?;
+        let index = self
+            .focus_order
+            .iter()
+            .position(|entry| &entry.occurrence == focus)?;
+        let target = self
+            .committed_nodes
+            .iter()
+            .position(|node| node.focus_index == Some(index))?;
+        path_of(&self.committed_nodes, target)
     }
 
     /// Take and clear any pending request to end the platform IME composition (RFC 0011).
@@ -500,6 +535,8 @@ impl FrameCoordinator {
                 .edit_state
                 .as_ref()
                 .is_some_and(EditState::has_open_composition);
+            host.stage_started(FrameStage::Prepare);
+            let retain_nodes = self.retain_nodes;
             let candidate = self
                 .component
                 .migrate_and_prepare(
@@ -507,7 +544,7 @@ impl FrameCoordinator {
                     preserve,
                     viewport,
                     self.max_frame_text_bytes,
-                    |text, size, weight, width| host.measure_text(text, size, weight, width),
+                    host,
                 )
                 .and_then(|(mut live, frame)| {
                     let hover = self
@@ -517,6 +554,8 @@ impl FrameCoordinator {
                     let hover_idx = hover.as_ref().map(|(idx, _)| *idx);
                     let background = Color::from_rgba8(frame.window_background().0);
                     let empty_offsets = ScrollOffsetMap::new();
+                    let mut frame = frame;
+                    frame.retain_nodes = retain_nodes;
                     match frame.paint(
                         next_generation,
                         hover_idx,
@@ -538,6 +577,7 @@ impl FrameCoordinator {
                             staged_cursor_area: None,
                             scroll_views: painted.scroll_views,
                             scroll_offsets: painted.scroll_offsets,
+                            nodes: painted.nodes,
                             replacement: Some((live, hover.map(|(_, occ)| occ))),
                         }),
                         Err(err) => {
@@ -558,13 +598,16 @@ impl FrameCoordinator {
             .edit_state
             .as_ref()
             .is_some_and(EditState::has_open_composition);
-        let prepared = prepare_frame(
+        host.stage_started(FrameStage::Prepare);
+        let prepared = prepare_frame_dyn(
             &mut self.component,
             viewport,
             self.max_frame_text_bytes,
-            |text, size, weight, width| host.measure_text(text, size, weight, width),
+            host,
+            None,
         )
-        .and_then(|frame| {
+        .and_then(|mut frame| {
+            frame.retain_nodes = self.retain_nodes;
             let hovered_idx = self
                 .pointer
                 .hovered_button
@@ -617,6 +660,7 @@ impl FrameCoordinator {
                 staged_cursor_area: painted.staged_cursor_area,
                 scroll_views: painted.scroll_views,
                 scroll_offsets: painted.scroll_offsets,
+                nodes: painted.nodes,
                 replacement: None,
             }),
             Err(err) => {
@@ -640,6 +684,7 @@ impl FrameCoordinator {
         drop(candidate.focus_order);
         drop(candidate.scroll_views);
         drop(candidate.scroll_offsets);
+        drop(candidate.nodes);
         if let Some((mut live, _)) = candidate.replacement.take() {
             live.abandon_preparation();
         } else {
@@ -661,6 +706,7 @@ impl FrameCoordinator {
                 self.focus_order = candidate.focus_order;
                 self.scroll_views = candidate.scroll_views;
                 self.scroll_offsets = candidate.scroll_offsets;
+                self.committed_nodes = candidate.nodes;
                 self.pending_scroll_into_view = None;
                 self.focus = candidate
                     .staged_focus
@@ -1602,15 +1648,10 @@ fn filtered_insert_len_and_count(text: &str) -> (usize, usize) {
     (bytes, scalars)
 }
 
-trait FrameHost: TextQuery {
-    fn measure_text(
-        &mut self,
-        text: &str,
-        font_size: f32,
-        weight: FontWeight,
-        max_width: Option<f32>,
-    ) -> Size;
-}
+/// The whole host seam of one redraw: preparation and the text queries of painting.
+trait FrameHost: TextQuery + PrepareHost {}
+
+impl<T: TextQuery + PrepareHost + ?Sized> FrameHost for T {}
 
 struct RedrawHostFrameAdapter<'a, H: RedrawHost + ?Sized>(&'a mut H);
 
@@ -1644,7 +1685,7 @@ impl<H: RedrawHost + ?Sized> TextQuery for RedrawHostFrameAdapter<'_, H> {
     }
 }
 
-impl<H: RedrawHost + ?Sized> FrameHost for RedrawHostFrameAdapter<'_, H> {
+impl<H: RedrawHost + ?Sized> PrepareHost for RedrawHostFrameAdapter<'_, H> {
     fn measure_text(
         &mut self,
         text: &str,
@@ -1653,6 +1694,10 @@ impl<H: RedrawHost + ?Sized> FrameHost for RedrawHostFrameAdapter<'_, H> {
         max_width: Option<f32>,
     ) -> Size {
         self.0.measure_text(text, font_size, weight, max_width)
+    }
+
+    fn stage_started(&mut self, stage: FrameStage) {
+        self.0.stage_started(stage);
     }
 }
 
@@ -1694,7 +1739,7 @@ impl<M, Q: TextQuery> TextQuery for ClosureFrameHost<M, Q> {
 }
 
 #[cfg(test)]
-impl<M, Q> FrameHost for ClosureFrameHost<M, Q>
+impl<M, Q> PrepareHost for ClosureFrameHost<M, Q>
 where
     M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
     Q: TextQuery,
@@ -1730,6 +1775,12 @@ pub trait RedrawHost: TextQuery {
         background: Color,
         scale_factor: f64,
     ) -> Result<FrameStatus, String>;
+
+    /// A stage of the frame begins (RFC 0013 Stages). It ends when the next one begins or when
+    /// [`present_frame`](Self::present_frame) is called. A redraw that fails, or whose reload
+    /// candidate is superseded, returns without calling `present_frame`. A failed reload
+    /// candidate is followed by a second [`FrameStage::Prepare`] in the same redraw.
+    fn stage_started(&mut self, _stage: FrameStage) {}
 }
 
 /// Production redraw entry sequence shared directly by native hosts and headless tests:
@@ -1776,6 +1827,20 @@ pub fn drive_window_redraw(
         height: (f64::from(phys_height) / scale_factor) as f32,
     };
 
+    drive_viewport_redraw(coordinator, viewport, scale_factor, host, errors)
+}
+
+/// The part of [`drive_window_redraw`] after the size computation: evaluate a candidate frame
+/// for a viewport in logical pixels, present it, and commit it. It polls no device health and
+/// accepts any viewport, so a tool without a window can ask for fractional sizes. The returned
+/// flag says whether the pointer cursor may have changed.
+pub fn drive_viewport_redraw(
+    coordinator: &mut FrameCoordinator,
+    viewport: Size,
+    scale_factor: f64,
+    host: &mut impl RedrawHost,
+    errors: &mut impl RuntimeErrorSink,
+) -> (RenderStepOutcome, bool) {
     let mut frame_host = RedrawHostFrameAdapter(host);
     let candidate = match coordinator.prepare_candidate_frame(
         viewport,
