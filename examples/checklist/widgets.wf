@@ -62,17 +62,11 @@ pub component TaskRow {
 
     view {
         Row(gap: 8, align: center).use(row_card) {
-            if task.done {
-                Button("[x]", on_click: { on_toggle(index, !task.done) }).use(btn_done)
-            } else {
-                Button("[ ]", on_click: { on_toggle(index, !task.done) }).use(btn_compact)
-            }
+            Button(if task.done { "[x]" } else { "[ ]" }, on_click: { on_toggle(index, !task.done) })
+                .use(if task.done { btn_done } else { btn_compact })
             TagBadge()
-            if task.done {
-                Button("{row_num}. {title}", on_click: { on_select(task) }).use(title_btn_done)
-            } else {
-                Button("{row_num}. {title}", on_click: { on_select(task) }).use(title_btn)
-            }
+            Button("{row_num}. {title}", on_click: { on_select(task) })
+                .use(if task.done { title_btn_done } else { title_btn })
             Button("Del", on_click: { on_remove(index) }).use(btn_danger)
         }
     }

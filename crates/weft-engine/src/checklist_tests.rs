@@ -13,7 +13,7 @@ use weft_render::{Color, DisplayList, FontWeight, FrameStatus, PaintCommand};
 
 use crate::baseline_tests::fake_measure;
 use crate::coordinator::{drive_window_redraw, FrameCoordinator, RedrawHost, RenderStepOutcome};
-use crate::input::{FakeTextQuery, TextQuery};
+use crate::input::{FakeTextQuery, Key, KeyPress, Modifiers, TextQuery};
 use crate::live::LiveComponent;
 
 const CHECKLIST_APP: &str = include_str!("../../../examples/checklist/app.wf");
@@ -572,4 +572,140 @@ fn checklist_long_title_wraps_taller_at_narrow_viewport() {
             "element must not overflow the panel at 360x480"
         );
     }
+}
+
+fn press(host: &mut FrameCoordinator, key: Key) {
+    let mut diag = Vec::new();
+    let outcome = host.on_key_pressed(
+        &KeyPress {
+            key,
+            text: None,
+            modifiers: Modifiers::default(),
+            repeat: false,
+        },
+        &mut diag,
+    );
+    assert!(outcome.consumed, "key was not consumed");
+    assert!(diag.is_empty(), "{}", String::from_utf8_lossy(&diag));
+}
+
+/// Render until no mount or unmount write asks for another frame.
+fn settle(host: &mut FrameCoordinator) -> DisplayList {
+    for _ in 0..3 {
+        let (list, _, needs_redraw) = render_ok(host);
+        if !needs_redraw {
+            return list;
+        }
+    }
+    panic!("frames did not settle");
+}
+
+/// Label and color of the text drawn inside the control that has focus.
+fn focused_label(host: &FrameCoordinator, list: &DisplayList) -> (String, Color) {
+    let focus = host.focus.as_ref().expect("a control has focus");
+    let rect = host
+        .focus_order
+        .iter()
+        .find(|entry| &entry.occurrence == focus)
+        .expect("focused control is rendered")
+        .rect;
+    let labels: Vec<(String, Color)> = list
+        .commands()
+        .iter()
+        .filter_map(|cmd| match cmd {
+            PaintCommand::DrawText {
+                rect: text_rect,
+                text,
+                color,
+                ..
+            } if text_rect.x >= rect.x
+                && text_rect.y >= rect.y
+                && text_rect.x + text_rect.width <= rect.x + rect.width
+                && text_rect.y + text_rect.height <= rect.y + rect.height =>
+            {
+                Some((text.as_ref().to_owned(), *color))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.len(), 1, "one label per control");
+    labels[0].clone()
+}
+
+/// Press Enter, Enter, Space, Space without Tab, checking the label and focus after each.
+fn activate_four_times(host: &mut FrameCoordinator, initial: &str, activated: &str) {
+    let focus = host.focus.clone();
+    let list = settle(host);
+    assert_eq!(focused_label(host, &list).0, initial);
+    for (step, key) in [Key::Enter, Key::Enter, Key::Space, Key::Space]
+        .into_iter()
+        .enumerate()
+    {
+        press(host, key);
+        let list = settle(host);
+        let expected = if step % 2 == 0 { activated } else { initial };
+        assert_eq!(
+            host.focus, focus,
+            "{initial}: focus after activation {step}"
+        );
+        assert_eq!(focused_label(host, &list).0, expected, "activation {step}");
+        if initial == "Hide Done" {
+            let finished_row_drawn = draw_texts(&list).iter().any(|t| t == "1. Write RFC");
+            assert_eq!(finished_row_drawn, step % 2 == 1, "activation {step}");
+        }
+    }
+}
+
+#[test]
+fn checklist_keyboard_activation_keeps_focus_on_two_state_controls() {
+    let mut host = checklist_coordinator();
+    let _ = settle(&mut host);
+
+    // Focus order: theme, add, hide, scope, then toggle, title and delete of each row.
+    press(&mut host, Key::Tab);
+    activate_four_times(&mut host, "Light Theme", "Dark Theme");
+    press(&mut host, Key::Tab);
+    press(&mut host, Key::Tab);
+    activate_four_times(&mut host, "Hide Done", "Show All");
+    press(&mut host, Key::Tab);
+    activate_four_times(&mut host, "Scope: Work", "Scope: Home");
+    press(&mut host, Key::Tab);
+    activate_four_times(&mut host, "[x]", "[ ]");
+    let toggle = host.focus.clone();
+
+    press(&mut host, Key::Tab);
+    let title = host.focus.clone();
+    let list = settle(&mut host);
+    assert!(draw_texts(&list).iter().any(|t| t == "Nothing selected"));
+    let done_color = focused_label(&host, &list).1;
+    for key in [Key::Enter, Key::Enter, Key::Space, Key::Space] {
+        press(&mut host, key);
+        let list = settle(&mut host);
+        assert_eq!(host.focus, title);
+        assert_eq!(focused_label(&host, &list).0, "1. Write RFC");
+        let texts = draw_texts(&list);
+        assert!(texts
+            .windows(2)
+            .any(|pair| pair == ["Selected:", "Write RFC"]));
+    }
+
+    // Change the row's `done` without moving focus by running its toggle's action, which no
+    // key or pointer input can do while the title keeps focus.
+    let entry = host
+        .focus_order
+        .iter()
+        .find(|entry| Some(&entry.occurrence) == toggle.as_ref())
+        .expect("toggle of the first row");
+    let (owner, action) = (entry.occurrence.owner, entry.action.expect("toggle action"));
+    let loop_values = entry.loop_values.clone();
+    host.component
+        .run_action_in_with_loops_and_events(owner, action, &loop_values, &mut host.host_events)
+        .expect("toggle row");
+    let list = settle(&mut host);
+    assert!(draw_texts(&list).iter().any(|t| t == "[ ]"));
+    assert!(!draw_texts(&list).iter().any(|t| t == "[x]"));
+    assert_eq!(host.focus, title, "title keeps focus when `done` changes");
+    let (label, open_color) = focused_label(&host, &list);
+    assert_eq!(label, "1. Write RFC");
+    assert!(open_color != done_color, "title style follows `done`");
 }
