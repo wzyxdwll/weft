@@ -10,10 +10,12 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 
 #[cfg(feature = "gpu")]
+mod text_cache;
+
+#[cfg(feature = "gpu")]
 use parley::{
-    Affinity, Alignment, AlignmentOptions, Cursor, FontContext, FontFamily,
-    FontWeight as ParleyWeight, GenericFamily, Layout, LayoutContext, PositionedLayoutItem,
-    StyleProperty,
+    Affinity, Cursor, FontContext, FontFamily, FontWeight as ParleyWeight, GenericFamily, Layout,
+    LayoutContext, PositionedLayoutItem, StyleProperty,
 };
 #[cfg(feature = "gpu")]
 use vello::kurbo::{Affine, Diagonal2, RoundedRect, Shape, Stroke};
@@ -72,7 +74,7 @@ impl Color {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FontWeight {
     #[default]
     Regular,
@@ -1137,6 +1139,10 @@ fn encode_layout_glyphs(
 pub struct TextEngine {
     font_cx: FontContext,
     layout_cx: LayoutContext<()>,
+    cache: text_cache::TextCache,
+    /// Calls of `build_layout`.
+    #[cfg(test)]
+    builds: usize,
 }
 
 #[cfg(feature = "gpu")]
@@ -1152,7 +1158,18 @@ impl TextEngine {
         Self {
             font_cx: FontContext::new(),
             layout_cx: LayoutContext::new(),
+            cache: text_cache::TextCache::new(),
+            #[cfg(test)]
+            builds: 0,
         }
+    }
+
+    /// Call once at the end of every redraw.
+    ///
+    /// Drops the cached layout of every text not used since the previous call. If no text at all
+    /// was used since then, as while a window is minimized, everything is kept.
+    pub fn end_frame(&mut self) {
+        self.cache.end_frame();
     }
 
     fn build_layout(
@@ -1163,6 +1180,10 @@ impl TextEngine {
         max_width: Option<f32>,
         align: TextAlign,
     ) -> Layout<()> {
+        #[cfg(test)]
+        {
+            self.builds += 1;
+        }
         let mut builder = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, 1.0, true);
@@ -1173,17 +1194,33 @@ impl TextEngine {
         )));
 
         let mut layout = builder.build(text);
-        let parley_align = match align {
-            TextAlign::Left => Alignment::Start,
-            TextAlign::Center => Alignment::Center,
-        };
-        layout.set_alignment(parley_align, AlignmentOptions::default());
-        layout.break_all_lines(max_width);
+        text_cache::break_layout(&mut layout, max_width, align);
         layout
     }
 
-    fn build_line_layout(&mut self, text: &str, font_size: f32, weight: FontWeight) -> Layout<()> {
-        self.build_layout(text, font_size, weight, None, TextAlign::Left)
+    /// The cache entry of a text. A text not in the cache is shaped and broken as asked for.
+    fn cached(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        max_width: Option<f32>,
+        align: TextAlign,
+    ) -> &mut text_cache::Entry {
+        let style = (font_size.to_bits(), weight);
+        if !self.cache.contains(style, text) {
+            let layout = self.build_layout(text, font_size, weight, max_width, align);
+            self.cache.insert(style, text, layout, max_width, align);
+        }
+        self.cache
+            .get_mut(style, text)
+            .expect("the text was found or inserted above")
+    }
+
+    /// The layout of `text` as one line, with no width limit and start alignment.
+    fn line_layout(&mut self, text: &str, font_size: f32, weight: FontWeight) -> &Layout<()> {
+        self.cached(text, font_size, weight, None, TextAlign::Left)
+            .broken(None, TextAlign::Left)
     }
 
     /// Measure natural bounding size of a text run in logical pixels.
@@ -1194,11 +1231,17 @@ impl TextEngine {
         weight: FontWeight,
         max_width: Option<f32>,
     ) -> Size {
-        let layout = self.build_layout(text, font_size, weight, max_width, TextAlign::Left);
-        Size {
+        let entry = self.cached(text, font_size, weight, max_width, TextAlign::Left);
+        if let Some(size) = entry.size(max_width) {
+            return size;
+        }
+        let layout = entry.broken(max_width, TextAlign::Left);
+        let size = Size {
             width: layout.width().ceil().max(1.0),
             height: layout.height().ceil().max(font_size * 1.25),
-        }
+        };
+        entry.remember_size(max_width, size);
+        size
     }
 
     /// Visual width of `text` laid out as a single line, including trailing spaces.
@@ -1206,7 +1249,7 @@ impl TextEngine {
         if !font_size.is_finite() || font_size <= 0.0 {
             return 0.0;
         }
-        let layout = self.build_line_layout(text, font_size, weight);
+        let layout = self.line_layout(text, font_size, weight);
         let w = layout.full_width();
         if w.is_finite() {
             w.max(0.0)
@@ -1229,11 +1272,11 @@ impl TextEngine {
         if !font_size.is_finite() || font_size <= 0.0 {
             return 0.0;
         }
-        let layout = self.build_line_layout(text, font_size, weight);
-        let line_left = line_left_offset(&layout);
+        let layout = self.line_layout(text, font_size, weight);
+        let line_left = line_left_offset(layout);
         let clamped = floor_char_boundary(text, byte);
-        let cursor = Cursor::from_byte_index(&layout, clamped, Affinity::Downstream);
-        let x = cursor.geometry(&layout, 0.0).x0 as f32 - line_left;
+        let cursor = Cursor::from_byte_index(layout, clamped, Affinity::Downstream);
+        let x = cursor.geometry(layout, 0.0).x0 as f32 - line_left;
         if x.is_finite() {
             x.max(0.0)
         } else {
@@ -1254,13 +1297,13 @@ impl TextEngine {
         if !x.is_finite() || !font_size.is_finite() || font_size <= 0.0 {
             return None;
         }
-        let layout = self.build_line_layout(text, font_size, weight);
+        let layout = self.line_layout(text, font_size, weight);
         let line = layout.get(0)?;
         let metrics = line.metrics();
         let line_left = metrics.offset + metrics.inline_min_coord;
         let mid_y = (metrics.block_min_coord + metrics.block_max_coord) * 0.5;
         let query_x = (x + line_left).clamp(f32::MIN, f32::MAX);
-        let cursor = Cursor::from_point(&layout, query_x, mid_y);
+        let cursor = Cursor::from_point(layout, query_x, mid_y);
         Some(floor_char_boundary(text, cursor.index()))
     }
 
@@ -1281,7 +1324,7 @@ impl TextEngine {
         if start >= end {
             return Vec::new();
         }
-        let layout = self.build_line_layout(text, font_size, weight);
+        let layout = self.line_layout(text, font_size, weight);
         let Some(line) = layout.get(0) else {
             return Vec::new();
         };
@@ -1320,7 +1363,7 @@ impl TextEngine {
     }
 
     /// Build the Parley layout used on the paint path for a [`PaintCommand::DrawText`] command.
-    fn layout_for_draw_text(&mut self, cmd: &PaintCommand) -> Option<Layout<()>> {
+    fn layout_for_draw_text(&mut self, cmd: &PaintCommand) -> Option<&Layout<()>> {
         let PaintCommand::DrawText {
             wrap_width,
             text,
@@ -1332,7 +1375,11 @@ impl TextEngine {
         else {
             return None;
         };
-        Some(self.build_layout(text, *font_size, *weight, Some(*wrap_width), *align))
+        let width = Some(*wrap_width);
+        Some(
+            self.cached(text, *font_size, *weight, width, *align)
+                .broken(width, *align),
+        )
     }
 
     /// Encode shaped vector glyphs directly into a `vello::Scene`.
@@ -1350,7 +1397,7 @@ impl TextEngine {
         let y_offset = ((rect.height - layout.height()).max(0.0)) * 0.5;
         encode_layout_glyphs(
             scene,
-            &layout,
+            layout,
             *rect,
             rect.x,
             rect.y + y_offset,
@@ -1384,12 +1431,12 @@ impl TextEngine {
         {
             return;
         }
-        let layout = self.build_line_layout(text, *font_size, *weight);
-        let line_left = line_left_offset(&layout);
+        let layout = self.line_layout(text, *font_size, *weight);
+        let line_left = line_left_offset(layout);
         let y_offset = (rect.height - layout.height()) * 0.5;
         encode_layout_glyphs(
             scene,
-            &layout,
+            layout,
             *rect,
             rect.x - *offset_x - line_left,
             rect.y + y_offset,
@@ -2248,6 +2295,100 @@ impl LostSurfaceBackend for GpuWindowRenderer {
     }
 }
 
+/// Edges in logical coordinates, for culling. A NaN edge stays NaN through every step, and no
+/// comparison with it culls anything.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, Copy)]
+struct Bounds {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+#[cfg(feature = "gpu")]
+impl Bounds {
+    /// The edges of `rect` as written: a negative width or height makes them cross.
+    fn of(rect: Rect) -> Self {
+        let x = f64::from(rect.x);
+        let y = f64::from(rect.y);
+        Self {
+            x0: x,
+            y0: y,
+            x1: x + f64::from(rect.width),
+            y1: y + f64::from(rect.height),
+        }
+    }
+
+    /// Order the edges, for a shape that covers the same area with a negative width or height.
+    fn sorted(self) -> Self {
+        let (x0, x1) = if self.x0 <= self.x1 {
+            (self.x0, self.x1)
+        } else {
+            (self.x1, self.x0)
+        };
+        let (y0, y1) = if self.y0 <= self.y1 {
+            (self.y0, self.y1)
+        } else {
+            (self.y1, self.y0)
+        };
+        Self { x0, y0, x1, y1 }
+    }
+
+    fn extended(self, by: f64) -> Self {
+        Self {
+            x0: self.x0 - by,
+            y0: self.y0 - by,
+            x1: self.x1 + by,
+            y1: self.y1 + by,
+        }
+    }
+
+    fn intersection(self, other: Self) -> Self {
+        // Unlike `f64::max` and `f64::min`, these keep a NaN from either side.
+        let larger = |a: f64, b: f64| if a.is_nan() || a > b { a } else { b };
+        let smaller = |a: f64, b: f64| if a.is_nan() || a < b { a } else { b };
+        Self {
+            x0: larger(self.x0, other.x0),
+            y0: larger(self.y0, other.y0),
+            x1: smaller(self.x1, other.x1),
+            y1: smaller(self.y1, other.y1),
+        }
+    }
+
+    /// Whether nothing drawn within `self` can show inside `clip`.
+    fn is_outside(self, clip: Self) -> bool {
+        clip.x0 > clip.x1
+            || clip.y0 > clip.y1
+            || self.x1 < clip.x0
+            || self.x0 > clip.x1
+            || self.y1 < clip.y0
+            || self.y0 > clip.y1
+    }
+}
+
+/// What a drawing command can touch; `None` for the clip commands, which are never culled.
+#[cfg(feature = "gpu")]
+fn command_bounds(cmd: &PaintCommand) -> Option<Bounds> {
+    let bounds = match cmd {
+        PaintCommand::FillRoundedRect { rect, .. }
+        | PaintCommand::DrawText { rect, .. }
+        | PaintCommand::DrawTextLine { rect, .. } => Bounds::of(*rect).sorted(),
+        PaintCommand::StrokeRoundedRect {
+            rect, stroke_width, ..
+        } => Bounds::of(*rect)
+            .sorted()
+            .extended(f64::from(stroke_width.abs())),
+        PaintCommand::FillRoundedBorder { rect, width, .. } => {
+            // A negative border width puts the inner contour outside the rectangle.
+            let outward = if *width >= 0.0 { 0.0 } else { -width };
+            Bounds::of(*rect).sorted().extended(f64::from(outward))
+        }
+        PaintCommand::PushClip { .. } | PaintCommand::PopClip => return None,
+    };
+    Some(bounds)
+}
+
 #[cfg(feature = "gpu")]
 fn encode_display_list(
     scene: &mut Scene,
@@ -2256,8 +2397,17 @@ fn encode_display_list(
     scale_factor: f64,
 ) {
     let scale = Affine::scale(scale_factor);
+    // Antialiasing lets a clip and a shape that nearly touch share a pixel, so every clip
+    // counts as one device pixel larger on each side.
+    let margin = 1.0 / scale_factor;
+    let mut clips: Vec<Bounds> = Vec::new();
 
     for cmd in display_list.commands() {
+        if let (Some(clip), Some(bounds)) = (clips.last(), command_bounds(cmd)) {
+            if bounds.is_outside(*clip) {
+                continue;
+            }
+        }
         match cmd {
             PaintCommand::FillRoundedRect { color, .. } if color.a == 0.0 => continue,
             PaintCommand::FillRoundedRect {
@@ -2304,6 +2454,8 @@ fn encode_display_list(
                 text_engine.encode_text_line(scene, cmd, scale_factor);
             }
             PaintCommand::PushClip { rect, radius } => {
+                let bounds = Bounds::of(*rect).extended(margin);
+                clips.push(clips.last().map_or(bounds, |top| bounds.intersection(*top)));
                 if rect.width <= 0.0 || rect.height <= 0.0 {
                     let empty = vello::kurbo::Rect::new(
                         f64::from(rect.x),
@@ -2318,6 +2470,7 @@ fn encode_display_list(
                 }
             }
             PaintCommand::PopClip => {
+                clips.pop();
                 scene.pop_layer();
             }
         }
@@ -2422,7 +2575,7 @@ mod tests {
 
         // Verify `offset_x` shifts glyphs left and vertical centering is not clamped at 0 when
         // `rect.height < layout.height()`.
-        let layout = engine.build_line_layout(&text, 16.0, FontWeight::Regular);
+        let layout = engine.line_layout(&text, 16.0, FontWeight::Regular).clone();
         assert!(
             layout.height() > rect.height,
             "test expects line taller than rect to verify unclamped vertical centering"
@@ -2756,7 +2909,8 @@ mod tests {
 
         let paint_below = engine
             .layout_for_draw_text(&cmd_below)
-            .expect("DrawText layout below threshold");
+            .expect("DrawText layout below threshold")
+            .clone();
         let paint_above = engine
             .layout_for_draw_text(&cmd_above)
             .expect("DrawText layout above threshold");
@@ -2978,7 +3132,287 @@ mod tests {
         let mut empty_scene = Scene::new();
         encode_display_list(&mut empty_scene, &mut text_engine, &empty_dl, scale);
         assert_eq!(empty_scene.encoding().n_open_clips, 0);
-        assert!(empty_scene.encoding().draw_tags.len() >= 3);
+        // The fill lies outside the empty clip and is culled: the layer alone remains.
+        assert_eq!(empty_scene.encoding().draw_tags.len(), 2);
+    }
+
+    #[cfg(feature = "gpu")]
+    fn area(x: f32, y: f32, width: f32, height: f32) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// One command of every drawing kind, each drawn within `rect`.
+    #[cfg(feature = "gpu")]
+    fn drawing_commands(rect: Rect) -> Vec<PaintCommand> {
+        vec![
+            PaintCommand::FillRoundedRect {
+                rect,
+                radius: 2.0,
+                color: Color::WHITE,
+            },
+            PaintCommand::StrokeRoundedRect {
+                rect,
+                radius: 2.0,
+                stroke_width: 1.0,
+                color: Color::WHITE,
+            },
+            PaintCommand::FillRoundedBorder {
+                rect,
+                radius: 0.0,
+                width: 1.0,
+                color: Color::WHITE,
+            },
+            PaintCommand::DrawText {
+                rect,
+                wrap_width: rect.width,
+                text: Arc::from("text"),
+                font_size: 12.0,
+                weight: FontWeight::Regular,
+                color: Color::WHITE,
+                align: TextAlign::Left,
+            },
+            PaintCommand::DrawTextLine {
+                rect,
+                offset_x: 0.0,
+                text: Arc::from("line"),
+                font_size: 12.0,
+                weight: FontWeight::Regular,
+                color: Color::WHITE,
+            },
+        ]
+    }
+
+    #[cfg(feature = "gpu")]
+    fn encoded(engine: &mut TextEngine, commands: &[PaintCommand], scale: f64) -> Scene {
+        let mut list = DisplayList::new();
+        for command in commands {
+            list.push(command.clone());
+        }
+        let mut scene = Scene::new();
+        encode_display_list(&mut scene, engine, &list, scale);
+        scene
+    }
+
+    #[cfg(feature = "gpu")]
+    fn same_encoding(a: &Scene, b: &Scene) -> bool {
+        let (a, b) = (a.encoding(), b.encoding());
+        a.path_tags == b.path_tags
+            && a.path_data == b.path_data
+            && a.draw_tags == b.draw_tags
+            && a.draw_data == b.draw_data
+            && a.transforms == b.transforms
+            && a.styles == b.styles
+            && a.resources.glyphs.len() == b.resources.glyphs.len()
+            && a.resources.glyph_runs.len() == b.resources.glyph_runs.len()
+    }
+
+    #[cfg(feature = "gpu")]
+    fn clipped(clips: &[Rect], inside: &[PaintCommand]) -> Vec<PaintCommand> {
+        let mut commands: Vec<PaintCommand> = clips
+            .iter()
+            .map(|&rect| PaintCommand::PushClip { rect, radius: 0.0 })
+            .collect();
+        commands.extend_from_slice(inside);
+        commands.extend(clips.iter().map(|_| PaintCommand::PopClip));
+        commands
+    }
+
+    /// Whether `command` inside `clips` leaves no trace in the scene.
+    #[cfg(feature = "gpu")]
+    fn is_culled(
+        engine: &mut TextEngine,
+        clips: &[Rect],
+        command: &PaintCommand,
+        scale: f64,
+    ) -> bool {
+        let with = encoded(
+            engine,
+            &clipped(clips, std::slice::from_ref(command)),
+            scale,
+        );
+        let without = encoded(engine, &clipped(clips, &[]), scale);
+        same_encoding(&with, &without)
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn commands_far_outside_a_clip_are_not_encoded_or_shaped() {
+        let mut engine = TextEngine::new();
+        let clip = area(0.0, 0.0, 100.0, 100.0);
+        for outside in [
+            area(500.0, 10.0, 40.0, 20.0),
+            area(-500.0, 10.0, 40.0, 20.0),
+            area(10.0, 500.0, 40.0, 20.0),
+            area(10.0, -500.0, 40.0, 20.0),
+        ] {
+            for command in drawing_commands(outside) {
+                assert!(is_culled(&mut engine, &[clip], &command, 1.0));
+            }
+        }
+        assert_eq!(engine.builds, 0);
+
+        for command in drawing_commands(area(10.0, 10.0, 40.0, 20.0)) {
+            assert!(!is_culled(&mut engine, &[clip], &command, 1.0));
+        }
+        // Without a clip nothing is culled.
+        for command in drawing_commands(area(500.0, 500.0, 40.0, 20.0)) {
+            assert!(!is_culled(&mut engine, &[], &command, 1.0));
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn commands_within_one_device_pixel_of_a_clip_are_encoded() {
+        let mut engine = TextEngine::new();
+        let clip = area(100.0, 100.0, 100.0, 100.0);
+        for scale in [1.0_f64, 1.25, 2.0] {
+            let pixel = (1.0 / scale) as f32;
+            // Left, right, above and below, at `gap` from the clip.
+            let around = |gap: f32| {
+                [
+                    area(60.0 - gap, 120.0, 40.0, 20.0),
+                    area(200.0 + gap, 120.0, 40.0, 20.0),
+                    area(120.0, 80.0 - gap, 40.0, 20.0),
+                    area(120.0, 200.0 + gap, 40.0, 20.0),
+                ]
+            };
+            for gap in [0.0, pixel * 0.5] {
+                for rect in around(gap) {
+                    for command in drawing_commands(rect) {
+                        assert!(!is_culled(&mut engine, &[clip], &command, scale));
+                    }
+                }
+            }
+            for side in 0..4 {
+                for (kind, command) in drawing_commands(around(pixel + 0.5)[side])
+                    .into_iter()
+                    .enumerate()
+                {
+                    // A stroke also reaches out by its width, 1.0 here.
+                    let command = match command {
+                        PaintCommand::StrokeRoundedRect { .. } => {
+                            drawing_commands(around(pixel + 1.5)[side]).swap_remove(kind)
+                        }
+                        other => other,
+                    };
+                    assert!(is_culled(&mut engine, &[clip], &command, scale));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn nested_disjoint_and_empty_clips_cull_by_their_intersection() {
+        let mut engine = TextEngine::new();
+        let outer = area(0.0, 0.0, 100.0, 100.0);
+        let inner = area(50.0, 0.0, 100.0, 100.0);
+        for command in drawing_commands(area(10.0, 10.0, 20.0, 20.0)) {
+            assert!(!is_culled(&mut engine, &[outer], &command, 1.0));
+            assert!(is_culled(&mut engine, &[outer, inner], &command, 1.0));
+        }
+        for command in drawing_commands(area(60.0, 10.0, 20.0, 20.0)) {
+            assert!(!is_culled(&mut engine, &[outer, inner], &command, 1.0));
+        }
+
+        let disjoint = area(400.0, 0.0, 100.0, 100.0);
+        for rect in [
+            area(10.0, 10.0, 20.0, 20.0),
+            area(410.0, 10.0, 20.0, 20.0),
+            area(0.0, 0.0, 600.0, 100.0),
+        ] {
+            for command in drawing_commands(rect) {
+                assert!(is_culled(&mut engine, &[outer, disjoint], &command, 1.0));
+                assert!(is_culled(
+                    &mut engine,
+                    &[outer, disjoint, outer],
+                    &command,
+                    1.0
+                ));
+            }
+        }
+
+        // An empty clip culls what is away from it, and a negative one culls everything.
+        let empty = area(10.0, 10.0, 0.0, 0.0);
+        let negative = area(50.0, 50.0, -20.0, 20.0);
+        for command in drawing_commands(area(60.0, 60.0, 20.0, 20.0)) {
+            assert!(is_culled(&mut engine, &[empty], &command, 1.0));
+        }
+        for command in drawing_commands(area(0.0, 0.0, 100.0, 100.0)) {
+            assert!(is_culled(&mut engine, &[negative], &command, 1.0));
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn strokes_count_their_width_and_nan_is_never_culled() {
+        let mut engine = TextEngine::new();
+        let clip = area(0.0, 0.0, 100.0, 100.0);
+        let stroke = |stroke_width| PaintCommand::StrokeRoundedRect {
+            rect: area(110.0, 10.0, 20.0, 20.0),
+            radius: 0.0,
+            stroke_width,
+            color: Color::WHITE,
+        };
+        assert!(is_culled(&mut engine, &[clip], &stroke(2.0), 1.0));
+        assert!(!is_culled(&mut engine, &[clip], &stroke(30.0), 1.0));
+
+        // A negative width reaches back into the clip.
+        let backwards = PaintCommand::FillRoundedRect {
+            rect: area(150.0, 10.0, -100.0, 20.0),
+            radius: 0.0,
+            color: Color::WHITE,
+        };
+        assert!(!is_culled(&mut engine, &[clip], &backwards, 1.0));
+
+        let fill = |rect| PaintCommand::FillRoundedRect {
+            rect,
+            radius: 0.0,
+            color: Color::WHITE,
+        };
+        let bounds = |command: &PaintCommand| command_bounds(command).expect("drawing command");
+        let clip_bounds = Bounds::of(clip);
+        for rect in [
+            area(f32::NAN, 10.0, 20.0, 20.0),
+            area(10.0, f32::NAN, 20.0, 20.0),
+        ] {
+            assert!(!bounds(&fill(rect)).is_outside(clip_bounds));
+        }
+        assert!(!bounds(&stroke(f32::NAN)).is_outside(clip_bounds));
+        // A NaN clip edge culls nothing along its axis, also through a further clip.
+        let nan_clip = Bounds::of(area(f32::NAN, 0.0, 100.0, 100.0));
+        let far = bounds(&fill(area(900.0, 10.0, 20.0, 20.0)));
+        assert!(!far.is_outside(nan_clip));
+        assert!(!far.is_outside(nan_clip.intersection(clip_bounds)));
+        assert!(!far.is_outside(clip_bounds.intersection(nan_clip)));
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn commands_after_a_popped_clip_are_encoded_again() {
+        let mut engine = TextEngine::new();
+        let clip = area(0.0, 0.0, 50.0, 50.0);
+        for command in drawing_commands(area(200.0, 200.0, 40.0, 20.0)) {
+            let mut list = clipped(&[clip], std::slice::from_ref(&command));
+            list.push(command.clone());
+            let mut expected = clipped(&[clip], &[]);
+            expected.push(command.clone());
+
+            let actual = encoded(&mut engine, &list, 1.0);
+            assert!(same_encoding(
+                &actual,
+                &encoded(&mut engine, &expected, 1.0)
+            ));
+            assert!(!same_encoding(
+                &actual,
+                &encoded(&mut engine, &clipped(&[clip], &[]), 1.0)
+            ));
+        }
     }
 
     #[test]
