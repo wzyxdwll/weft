@@ -282,7 +282,7 @@ mod tests {
                 && c.detail == "State: int"
                 && c.component_name.as_deref() == Some("Demo")
         }));
-        assert!(!res.completions.iter().any(|c| c.label == "TextInput"));
+        assert!(!res.completions.iter().any(|c| c.label == "Image"));
     }
 
     #[test]

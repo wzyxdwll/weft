@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -17,8 +18,9 @@ use crate::coordinator::{
 };
 use crate::frame::{
     build_frame, build_frame_with_text_budget, checked_f32_value, hit_test_buttons,
-    ButtonOccurrence, HitButton,
+    ButtonOccurrence, FocusKind, HitButton,
 };
+use crate::input::{FakeTextQuery, TextQuery};
 use crate::live::{InstanceId, LiveComponent};
 use crate::value::{SharedStr, StringMemoryBudget, Value};
 
@@ -406,12 +408,14 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
     let buttons = vec![
         HitButton {
             index: 0,
+            kind: FocusKind::Button,
             rect: Rect {
                 x: 0.0,
                 y: 0.0,
                 width: 100.0,
                 height: 40.0,
             },
+            clips: None,
             owner: InstanceId::ROOT,
             node: dummy_node,
             keys: Box::new([]),
@@ -420,12 +424,14 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
         },
         HitButton {
             index: 1,
+            kind: FocusKind::Button,
             rect: Rect {
                 x: 50.0,
                 y: 0.0,
                 width: 100.0,
                 height: 40.0,
             },
+            clips: None,
             owner: InstanceId::ROOT,
             node: dummy_node,
             keys: Box::new([]),
@@ -434,12 +440,14 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
         },
         HitButton {
             index: 2,
+            kind: FocusKind::Button,
             rect: Rect {
                 x: 150.0,
                 y: 0.0,
                 width: 100.0,
                 height: 40.0,
             },
+            clips: None,
             owner: InstanceId::ROOT,
             node: dummy_node,
             keys: Box::new([]),
@@ -448,12 +456,14 @@ fn coordinator_handles_first_frame_failure_atomic_commit_and_hit_order() {
         },
         HitButton {
             index: 3,
+            kind: FocusKind::Button,
             rect: Rect {
                 x: 75.0,
                 y: 10.0,
                 width: 0.0,
                 height: 20.0,
             },
+            clips: None,
             owner: InstanceId::ROOT,
             node: dummy_node,
             keys: Box::new([]),
@@ -503,6 +513,13 @@ fn headless_frame_builder_supports_every_registered_builtin_element() {
             ),
             BuiltinElement::Text => r#"Text("plain") Text("large", size: 36)"#.to_owned(),
             BuiltinElement::Button => r#"Button("+1") Button("Reset")"#.to_owned(),
+            BuiltinElement::TextInput => {
+                r#"TextInput("hello") TextInput("", placeholder: "hint")"#.to_owned()
+            }
+            BuiltinElement::ScrollView => {
+                r#"ScrollView {} ScrollView { Text("child") } ScrollView.width(8).height(4).bg(#12345600) {}"#
+                    .to_owned()
+            }
         };
         let src = format!("component Sample {{ view {{ {body} }} }}");
         let analysis = analyze_source(&src);
@@ -550,6 +567,56 @@ fn headless_frame_builder_supports_every_registered_builtin_element() {
                         Some(hit.index)
                     );
                 }
+            }
+            BuiltinElement::TextInput => {
+                assert_eq!(hits.len(), 2);
+                assert_eq!(dl.commands().len(), 6);
+                let (triples, _) = dl.commands().as_chunks::<3>();
+                let expected_surface =
+                    Color::from_rgba8(weft_compiler::ThemeValues::BUILTIN.surface.0);
+                let expected_border =
+                    Color::from_rgba8(weft_compiler::ThemeValues::BUILTIN.border.0);
+                let expected_text = Color::from_rgba8(weft_compiler::ThemeValues::BUILTIN.text.0);
+                let expected_muted = Color::from_rgba8(weft_compiler::ThemeValues::BUILTIN.muted.0);
+                for ((triple, hit), (expected_line, expected_color)) in triples
+                    .iter()
+                    .zip(&hits)
+                    .zip([("hello", expected_text), ("hint", expected_muted)])
+                {
+                    assert!(matches!(triple, [
+                        PaintCommand::FillRoundedRect { rect, radius: 0.0, color: fill },
+                        PaintCommand::FillRoundedBorder { rect: border_rect, radius: 0.0, width: 1.0, color: border },
+                        PaintCommand::DrawTextLine { rect: content, offset_x: 0.0, text, font_size: 16.0, weight: FontWeight::Regular, color },
+                    ] if *rect == hit.rect
+                        && *rect == *border_rect
+                        && rect.width == 176.0
+                        && rect.height == 36.0
+                        && *fill == expected_surface
+                        && *border == expected_border
+                        && *content == rect.inset(8.0, 8.0)
+                        && text.as_ref() == expected_line
+                        && *color == expected_color));
+                    assert_eq!(
+                        hit_test_buttons(&hits, hit.rect.x, hit.rect.y),
+                        Some(hit.index)
+                    );
+                }
+            }
+            BuiltinElement::ScrollView => {
+                assert!(hits.is_empty());
+                assert!(matches!(dl.commands(), [
+                    PaintCommand::PushClip { radius: 0.0, .. },
+                    PaintCommand::PopClip,
+                    PaintCommand::PushClip { radius: 0.0, .. },
+                    PaintCommand::DrawText { text, .. },
+                    PaintCommand::PopClip,
+                    PaintCommand::FillRoundedRect { rect: bg_rect, radius: 0.0, color },
+                    PaintCommand::PushClip { rect: clip_rect, radius: 0.0 },
+                    PaintCommand::PopClip,
+                ] if text.as_ref() == "child"
+                    && *bg_rect == *clip_rect
+                    && (bg_rect.width, bg_rect.height) == (8.0, 4.0)
+                    && *color == Color::from_rgba8([0x12, 0x34, 0x56, 0])));
             }
         }
     }
@@ -1404,7 +1471,7 @@ fn dpi_observed_before_scale_event_suspends_clicks() {
     let btn_b = coord.hit_buttons[1].rect;
     coord.on_cursor_moved(f64::from(btn_b.x + 10.0), f64::from(btn_b.y + 10.0), 1.0);
     assert_eq!(coord.pointer.hovered_button, coord.button_occurrence(1));
-    coord.on_mouse_pressed_at_scale(1.0);
+    coord.on_mouse_pressed_at_scale(1.0, &mut FakeTextQuery, &mut Vec::new());
     assert_eq!(coord.pointer.pressed_button, coord.button_occurrence(1));
 
     // 2. Without any ScaleFactorChanged or CursorMoved, render observes 2x and returns
@@ -1457,7 +1524,7 @@ fn dpi_observed_before_scale_event_suspends_clicks() {
 
     // Mouse release from the old 1x press AND a fresh press+release at 2x must fire ZERO actions.
     assert!(coord.on_mouse_released_at_scale(2.0, &mut Vec::new()));
-    coord.on_mouse_pressed_at_scale(2.0);
+    coord.on_mouse_pressed_at_scale(2.0, &mut FakeTextQuery, &mut Vec::new());
     assert!(coord.on_mouse_released_at_scale(2.0, &mut Vec::new()));
     assert_eq!(coord.component.field_value("a_clicks"), Ok(Value::Int(0)));
     assert_eq!(coord.component.field_value("b_clicks"), Ok(Value::Int(0)));
@@ -1486,7 +1553,7 @@ fn dpi_observed_before_scale_event_suspends_clicks() {
         2.0,
     );
     assert_eq!(coord.pointer.hovered_button, coord.button_occurrence(0));
-    coord.on_mouse_pressed_at_scale(2.0);
+    coord.on_mouse_pressed_at_scale(2.0, &mut FakeTextQuery, &mut Vec::new());
     assert!(coord.on_mouse_released_at_scale(2.0, &mut Vec::new()));
 
     coord.on_cursor_moved(
@@ -1495,7 +1562,7 @@ fn dpi_observed_before_scale_event_suspends_clicks() {
         2.0,
     );
     assert_eq!(coord.pointer.hovered_button, coord.button_occurrence(1));
-    coord.on_mouse_pressed_at_scale(2.0);
+    coord.on_mouse_pressed_at_scale(2.0, &mut FakeTextQuery, &mut Vec::new());
     assert!(coord.on_mouse_released_at_scale(2.0, &mut Vec::new()));
 
     assert_eq!(coord.component.field_value("a_clicks"), Ok(Value::Int(1)));
@@ -2132,6 +2199,42 @@ fn production_redraw_syncs_dpi_before_zero_size_and_device_recovery() {
         present_calls: usize,
     }
 
+    impl TextQuery for MockRedrawHost {
+        fn line_width(&mut self, text: &str, font_size: f32, weight: FontWeight) -> f32 {
+            FakeTextQuery.line_width(text, font_size, weight)
+        }
+
+        fn line_caret_x(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            weight: FontWeight,
+            byte: usize,
+        ) -> f32 {
+            FakeTextQuery.line_caret_x(text, font_size, weight, byte)
+        }
+
+        fn line_boundary_at(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            weight: FontWeight,
+            x: f32,
+        ) -> Option<usize> {
+            FakeTextQuery.line_boundary_at(text, font_size, weight, x)
+        }
+
+        fn line_spans(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            weight: FontWeight,
+            range: Range<usize>,
+        ) -> Vec<(f32, f32)> {
+            FakeTextQuery.line_spans(text, font_size, weight, range)
+        }
+    }
+
     impl RedrawHost for MockRedrawHost {
         fn poll_device_health(&mut self) -> Result<bool, String> {
             self.health_polls += 1;
@@ -2183,7 +2286,7 @@ fn production_redraw_syncs_dpi_before_zero_size_and_device_recovery() {
     // 1. Press A at 1x, then receive a 2x redraw that hits the ZERO-SIZE (0x0) early return,
     //    then release back at 1x -> stale 1x press MUST be cleared and NOT trigger A!
     coord.on_cursor_moved(ax_1x, ay_1x, 1.0);
-    coord.on_mouse_pressed_at_scale(1.0);
+    coord.on_mouse_pressed_at_scale(1.0, &mut FakeTextQuery, &mut diag);
     assert_eq!(coord.pointer.pressed_button, coord.button_occurrence(0));
 
     host.health = Ok(false);
@@ -2218,7 +2321,7 @@ fn production_redraw_syncs_dpi_before_zero_size_and_device_recovery() {
     //    (`poll_device_health() -> Ok(true)`), then release back at 1x -> stale 1x press
     //    MUST be cleared and NOT trigger A!
     coord.on_cursor_moved(ax_1x, ay_1x, 1.0);
-    coord.on_mouse_pressed_at_scale(1.0);
+    coord.on_mouse_pressed_at_scale(1.0, &mut FakeTextQuery, &mut diag);
     assert_eq!(coord.pointer.pressed_button, coord.button_occurrence(0));
 
     host.health = Ok(true);
@@ -2259,7 +2362,7 @@ fn production_redraw_syncs_dpi_before_zero_size_and_device_recovery() {
         f64::from(btn_a_2x.y + btn_a_2x.height * 0.5) * 2.0,
         2.0,
     );
-    coord.on_mouse_pressed_at_scale(2.0);
+    coord.on_mouse_pressed_at_scale(2.0, &mut FakeTextQuery, &mut diag);
     coord.on_mouse_released_at_scale(2.0, &mut diag);
     assert_eq!(coord.component.field_value("a_clicks"), Ok(Value::Int(1)));
 
@@ -2268,7 +2371,7 @@ fn production_redraw_syncs_dpi_before_zero_size_and_device_recovery() {
         f64::from(btn_b_2x.y + btn_b_2x.height * 0.5) * 2.0,
         2.0,
     );
-    coord.on_mouse_pressed_at_scale(2.0);
+    coord.on_mouse_pressed_at_scale(2.0, &mut FakeTextQuery, &mut diag);
     coord.on_mouse_released_at_scale(2.0, &mut diag);
     assert_eq!(coord.component.field_value("b_clicks"), Ok(Value::Int(1)));
     assert!(diag.is_empty());

@@ -2,15 +2,15 @@
 
 [English](language.md) | **简体中文**
 
-本文档描述当前已实现的 `.wf` 语言：M0–M3b，包含 [RFC 0004](rfcs/0004-expression-operators.md) 引入的 M3a 表达式运算符、[RFC 0006](rfcs/0006-data-types-and-host-contract.md) 引入的类型语法、记录、列表、回调及 M3b `option<T>` 可选值、[RFC 0007](rfcs/0007-components-and-control-flow.md) 引入的 M3a 组件调用、响应式 `prop`、回调绑定、插槽、控制流、上下文与生命周期钩子、[RFC 0008](rfcs/0008-theme-tokens.md) 引入的 M3b 主题令牌与响应式主题成员，以及 [RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md) 引入的 M3b 弹性尺寸与宽度感知文本测量。规划中的能力列于[尚未实现](#十三尚未实现)及[路线图](../ROADMAP.zh-CN.md)。文档中的每个 `.wf` 示例均由 `crates/weft-compiler/tests/language_reference.rs` 针对编译器自动校验。
+本文档描述当前已实现的 `.wf` 语言：M0–M3c，包含 [RFC 0004](rfcs/0004-expression-operators.md) 引入的 M3a 表达式运算符、[RFC 0006](rfcs/0006-data-types-and-host-contract.md) 引入的类型语法、记录、列表、回调、M3b `option<T>` 可选值与 M3c 宿主事件、[RFC 0007](rfcs/0007-components-and-control-flow.md) 引入的 M3a 组件调用、响应式 `prop`、回调绑定、插槽、控制流、上下文与生命周期钩子、[RFC 0008](rfcs/0008-theme-tokens.md) 引入的 M3b 主题令牌与响应式主题成员、[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md) 引入的 M3b 弹性尺寸与宽度感知文本测量、[RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md) 引入的 M3c 实验性 `weft-host` 嵌入 API 与宿主桥接，以及 [RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md) 引入的 M3c 焦点、键盘激活、`TextInput` 与 `ScrollView` 特性。规划中的能力列于[尚未实现](#十三尚未实现)及[路线图](../ROADMAP.zh-CN.md)。文档中的每个 `.wf` 示例均由 `crates/weft-compiler/tests/language_reference.rs` 针对编译器自动校验。
 
 ## 一、状态与范围
 
-当前实现的 `.wf` 语言（M0–M3b）支持文件级样式、主题、记录、上下文与 `pub component` 声明、跨文件样式、主题、记录、上下文与组件导入、带 `prop`/`state`/`derived`/`inject` 字段及 `provide` 成员、响应式 `theme = expr` 成员和 `on_mount`/`on_unmount` 生命周期钩子的组件声明、带命名 `prop` 参数、响应式 `prop` 传递、回调绑定及默认/命名/转发插槽的组件调用、`if`/`else`（含 `if some(x) = expr` 模式分支）和带键 `for` 控制流、响应式上下文以及生命周期钩子（组件、插槽、控制流、上下文与生命周期钩子见 [RFC 0007](rfcs/0007-components-and-control-flow.md)）、包含列表、`option<T>`、`theme`、记录与回调（`action`）类型的类型语法、记录值、列表值与可选值及其操作、带类型化参数列表的动作块、回调调用语句以及回调转发（类型、记录、列表、可选值与回调见 [RFC 0006](rfcs/0006-data-types-and-host-contract.md)）、算术、比较、逻辑与一元表达式（运算符见 [RFC 0004](rfcs/0004-expression-operators.md)）、字符串模板、四个内置视图元素（`Column`、`Row`、`Text`、`Button`）、含六项弹性尺寸属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）的前置样式修饰符与单遍宽度感知文本测量（[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)），以及主题令牌引用（`theme.TOKEN`）与活跃主题视觉默认值（[RFC 0008](rfcs/0008-theme-tokens.md)）。编译器校验整个可达模块图，并在模块图无错误时将其降级为可执行程序。
+当前实现的 `.wf` 语言（M0–M3c）支持文件级样式、主题、记录、上下文与 `pub component` 声明、跨文件样式、主题、记录、上下文与组件导入、带 `prop`/`state`/`derived`/`inject` 字段及 `provide` 成员、响应式 `theme = expr` 成员和 `on_mount`/`on_unmount` 生命周期钩子的组件声明、带命名 `prop` 参数、响应式 `prop` 传递、回调绑定及默认/命名/转发插槽的组件调用、`if`/`else`（含 `if some(x) = expr` 模式分支）和带键 `for` 控制流、响应式上下文以及生命周期钩子（组件、插槽、控制流、上下文与生命周期钩子见 [RFC 0007](rfcs/0007-components-and-control-flow.md)）、包含列表、`option<T>`、`theme`、记录与回调（`action`）类型的类型语法、记录值、列表值与可选值及其操作、带类型化参数列表的动作块、回调调用语句以及回调转发（类型、记录、列表、可选值、回调与宿主事件见 [RFC 0006](rfcs/0006-data-types-and-host-contract.md) 与 [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)）、算术、比较、逻辑与一元表达式（运算符见 [RFC 0004](rfcs/0004-expression-operators.md)）、字符串模板、六个内置视图元素（`Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView`）、含六项弹性尺寸属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）的前置样式修饰符与单遍宽度感知文本测量（[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)）、主题令牌引用（`theme.TOKEN`）与活跃主题视觉默认值（[RFC 0008](rfcs/0008-theme-tokens.md)），以及焦点、键盘激活、受控单行 `TextInput`（含 `bind:` 语法糖与行内 IME preedit/commit）与垂直 `ScrollView`（含裁剪、滚轮滚动与滚入视口）（[RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)）。编译器校验整个可达模块图，并在模块图无错误时将其降级为可执行程序。
 
 本文档中的每个 `weft` 代码块都是完整且不含导入的 `.wf` 文件，由 `weft_compiler::analyze_source` 检查。每个代码块正上方的标记注释标明了期望结果：`ok`，或编译器按升序排列产出的诊断码列表。
 
-M3c 的后续计划（包括宿主事件、焦点与键盘激活、`TextInput`、`ScrollView` 以及异步宿主桥接）汇总于第十三节，并在[路线图](../ROADMAP.zh-CN.md)中跟踪。
+M3c 之后规划的能力（包括富文本选区、剪贴板、撤销/重做、多行编辑、字素簇与完整双向文本编辑、覆盖预编辑区间的 IME 候选框定位、平滑滚动与滚动条、焦点树与快捷键、无障碍以及组件 `prop` 双向绑定）汇总于第十三节，并在[路线图](../ROADMAP.zh-CN.md)中跟踪。
 
 下面的示例展示了一个有效的计数器组件，包含字段、派生状态、布局元素、修饰符与点击动作（`weft check` 无诊断错误）：
 
@@ -199,7 +199,7 @@ hex         = digit | "A" | ... | "F" | "a" | ... | "f" ;
 
 路径规则、可移植性限制与可见性细则见[模块解析](rfcs/0002-wf-style-and-modules.md#module-resolution)。
 
-跨文件导入样式的完整双文件工程见 [examples/counter/](../examples/counter/)；跨文件导入样式、主题、记录、上下文与组件的完整三文件工程见 [examples/checklist/](../examples/checklist/)。
+跨文件导入样式的完整双文件工程见 [examples/counter/](../examples/counter/)；跨文件导入样式、主题、记录、上下文与组件的完整三文件工程见 [examples/checklist/](../examples/checklist/)；基于实验性 `weft-host` 嵌入 crate 托管的双文件 Todo 应用见 [examples/todo/](../examples/todo/)。
 
 ### 入口组件与命名空间
 
@@ -207,7 +207,7 @@ hex         = digit | "A" | ... | "F" | "a" | ... | "f" ;
 
 `weft check` 接受不含任何组件的文件（例如纯样式模块）。使用 `weft run` 运行无组件文件会输出 ``error: no component found in `PATH` `` 并以退出码 1 结束；`weft snapshot` 会报告 `snapshot.component`。
 
-在同一文件中，组件、上下文、记录、样式和主题共用一个命名空间，导入的名称也计入其中。同一名称被声明或导入两次报 `name.duplicate`，但两个样式重名仍报 `style.duplicate`（第九节）。记录不能使用内置类型的名称（`int`、`float`、`string`、`bool`、`theme`、`list`、`option` 或 `action`），组件也不能使用内置元素的名称（`Column`、`Row`、`Text`、`Button`）或 `slot`，否则均在对应名称处报 `name.duplicate`。字段名属于各组件自己的命名空间，因此字段可以与所属组件、某个上下文、某个记录、某个样式、某个主题或 `slot` 同名。
+在同一文件中，组件、上下文、记录、样式和主题共用一个命名空间，导入的名称也计入其中。同一名称被声明或导入两次报 `name.duplicate`，但两个样式重名仍报 `style.duplicate`（第九节）。记录不能使用内置类型的名称（`int`、`float`、`string`、`bool`、`theme`、`list`、`option` 或 `action`），组件也不能使用内置元素的名称（`Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView`）或 `slot`，否则均在对应名称处报 `name.duplicate`。字段名属于各组件自己的命名空间，因此字段可以与所属组件、某个上下文、某个记录、某个样式、某个主题或 `slot` 同名。
 
 下面的示例让一个记录、一个样式和一个组件使用同一名称，样式和组件各报一条 `name.duplicate`：
 
@@ -242,9 +242,9 @@ component Card { view { Text("x") } }
 
 - **名称。** 除 `int`、`float`、`string`、`bool`、`theme`、`list`、`option` 和 `action` 以外，类型名必须是本文件声明或导入的记录。未知的类型名、不是恰好带一个 `<...>` 参数的 `list` 或 `option`，以及其他类型上的 `<...>` 参数，均报 `type.unknown`。
 - **嵌套。** 列表、可选值与记录可以相互嵌套，最多 32 层：`int` 的深度为 0，`list<int>` 和 `option<int>` 的深度为 1，`list<option<int>>` 的深度为 2，记录比它最深的字段再深一层。第一个使类型超过该深度的标注、记录声明或表达式报 `type.depth`。由初始化表达式推导出的类型（包括 `state a = some(0)`、`state b = some(a)` 这样的链）同样计入。被这样报告的表达式此后没有类型，因此不会再引出其他诊断。
-- **动作类型。** `action` 类型用于声明回调 `prop`，例如 `prop on_select: action(int)`。出现在其他位置时报 `action.context`：作为 `state` 或 `derived` 字段的类型、作为 `context` 类型、记录字段的类型、列表元素或可选值内部类型，或另一个 `action` 类型的参数类型。回调 `prop` 不能带初始化表达式（`action.context`）。回调 `prop` 可以在动作块中以语句形式调用、由调用方通过动作块或转发相同 `action` 类型的回调 `prop` 来提供（第八节和第十节），或者在无参数时转发给 `on_click`。把回调当作值读取或在表达式位置调用它会报 `action.context`。
+- **动作类型。** `action` 类型用于声明回调 `prop`，例如 `prop on_select: action(int)`。出现在其他位置时报 `action.context`：作为 `state` 或 `derived` 字段的类型、作为 `context` 类型、记录字段的类型、列表元素或可选值内部类型，或另一个 `action` 类型的参数类型。回调 `prop` 不能带初始化表达式（`action.context`）。回调 `prop` 可以在动作块中以语句形式调用、由调用方通过动作块或转发相同 `action` 类型的回调 `prop` 来提供（第八节和第十节），在无参数时转发给 `on_click` 或 `on_submit`，或在类型为 `action(string)` 时转发给 `on_change`。把回调当作值读取或在表达式位置调用它会报 `action.context`。
 - **推导。** 当字段带有初始化表达式时，类型标注可省略，此时由初始化表达式推导类型。既无类型标注又无初始化表达式的 `prop` 或 `state` 报 `field.initializer`。`derived` 字段必须提供初始化表达式，否则报 `field.initializer`。`inject` 字段从所命名的上下文取得类型，不书写类型标注也不带初始化表达式。
-- **默认值。** 带有类型标注但省略初始化表达式的 `prop` 或 `state` 使用其类型的默认值。若 `state` 的类型没有默认值（例如 `theme` 或带必填字段的记录），则必须提供初始化表达式（`field.initializer`）。这种类型的 `prop` 在声明处可以通过 `weft check`，每次组件调用都必须传入该 `prop`（`prop.missing`）。入口组件的 `prop` 无人传入，因此 `weft run`、`weft dev` 和 `weft snapshot` 会在首帧之前失败，错误信息会指出该 `prop`，例如 ``root component `App` requires prop `todo` ``。
+- **默认值。** 带有类型标注但省略初始化表达式的 `prop` 或 `state` 使用其类型的默认值。若 `state` 的类型没有默认值（例如 `theme` 或带必填字段的记录），则必须提供初始化表达式（`field.initializer`）。这种类型的 `prop` 在声明处可以通过 `weft check`，每次组件调用都必须传入该 `prop`（`prop.missing`）。CLI 命令（`weft run`、`weft dev` 和 `weft snapshot`）不会传入根组件 `prop`，因此入口组件带有这类 `prop` 时会在首帧之前失败，错误信息会指出该 `prop`，例如 ``root component `App` requires prop `todo` ``；通过实验性 `weft-host` crate 嵌入程序的 Rust 宿主可以通过 `App::set_prop` 供给初始根 `prop`（[RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)）。
 - **转换。** 唯一的隐式类型转换是 `int` 到 `float`。凡是按期望类型检查值的位置都适用：带标注字段的初始化表达式、记录字段或上下文默认值、`provide` 表达式、动作赋值、组件 `prop` 参数、回调调用参数、记录构造或 `with` 的参数、列表方法的参数、处于期望类型位置的 `some(...)` 参数、`unwrap_or` 的参数，以及元素类型为 `float` 的列表字面量中的每个元素。其他类型不匹配均报 `type.mismatch`（例如 `state x: int = 1.5`）。列表值与可选值不会整体转换（见[列表](#列表)与[可选值](#可选值)）。
 
 下面的示例展示了默认值、类型推导和 `int` 到 `float` 的隐式转换（`weft check` 通过）：
@@ -832,21 +832,26 @@ component TwoRoots {
 | `Row` | 无 | `gap`、`padding`、`align`、`width`、`height` | 允许 |
 | `Text` | 恰好 1 个（标签） | `size`、`weight` | 不允许 |
 | `Button` | 恰好 1 个（标签） | `on_click` | 不允许 |
+| `TextInput` | 恰好 1 个（值），或带 `bind` 时为无 | `bind`、`on_change`、`on_submit`、`placeholder` | 不允许 |
+| `ScrollView` | 无 | `gap`、`padding`、`align`、`width`、`height` | 允许 |
 
 参数校验遵循以下规则：
 
-- 位置参数数量不正确报 `element.arity`。
-- `Text` 或 `Button` 带有子元素块报 `element.children`。
+- 位置参数数量不正确报 `element.arity`，包括既无位置值参数又无 `bind`、或位置参数多于 1 个的 `TextInput`。
+- `Text`、`Button` 或 `TextInput` 带有子元素块报 `element.children`。
 - 同一命名参数重复传入报 `argument.duplicate`。
 - 在已知元素上传入该元素不支持的命名参数（包括任何元素都不使用的名称）报 `argument.unsupported`。
-- `argument.unknown` 仅在未知元素上传入任何元素都不使用的参数名时报告。内置元素识别的参数名集合为 `align`、`weight`、`gap`、`padding`、`width`、`height`、`size` 和 `on_click`。
+- `argument.unknown` 仅在未知元素上传入任何元素都不使用的参数名时报告。内置元素识别的参数名集合为 `align`、`weight`、`gap`、`padding`、`width`、`height`、`size`、`on_click`、`bind`、`on_change`、`on_submit` 和 `placeholder`。
 - 位置参数与命名参数可以按任意顺序书写。
 - `Text` 与 `Button` 的标签必须是可显示类型的值：`int`、`float`、`string` 或 `bool`。非字符串值采用第六节的显示格式。以列表、记录、选项、主题或回调作为标签报 `type.mismatch`。
+- 在 `TextInput` 上，位置值与 `placeholder` 都必须是 `string` 表达式，其他任何类型报 `type.mismatch`。二者在每一帧中都会像标签一样重新求值。
 - 数值参数（`gap`、`padding`、`width`、`height`、`size`）接受任意 `int` 或 `float` 表达式，并可读取字段。非数值表达式报 `type.mismatch`。折叠为常量的值（包括前置 `-`）会在检查阶段按第九节的范围规则校验并报 `style.value`，包括折叠零除数（第六节）。例如，`width: -4` 折叠为负数并报 `style.value`，而 `gap: -(2 - 4)` 是合法的。读取字段的表达式在构帧时校验范围。
 - 枚举参数使用裸名称：`align` 接受 `start`、`center`、`end` 或 `stretch`；`weight` 接受 `regular`、`medium` 或 `bold`。传入字符串或其他值报 `argument.enum`。
-- `on_click` 接受无参数的动作块或转发的无参回调 `prop`（第十节）。
+- `Button` 的 `on_click` 与 `TextInput` 的 `on_submit` 接受无参数的动作块或转发的无参回调 `prop`（第十节）。
+- `TextInput` 的 `on_change` 接受带一个参数的动作块（接收提议的 `string`）或类型为 `action(string)` 的转发回调 `prop`。参数个数不符的动作块或签名不符的转发回调报 `type.mismatch`；其他任何值报 `action.context`。
+- `ScrollView` 接受与 `Column` 相同的命名参数，并遵循相同的类型、校验与默认值规则。
 
-下面的示例展示了全部四个元素及布局、响应式尺寸、枚举与动作参数（`weft check` 通过）：
+下面的示例展示了 `Column`、`Row`、`Text` 与 `Button` 及布局、响应式尺寸、枚举与动作参数（`weft check` 通过）：
 
 <!-- check: ok -->
 ```weft
@@ -888,6 +893,61 @@ component WrongEnum {
 ```weft
 component LeafChildren {
     view { Button("Hi") { Text("inner") } }
+}
+```
+
+### `TextInput` 与 `bind:`
+
+`TextInput` 是受控的单行输入框：`TextInput(value, on_change: |text| { ... }, on_submit: { ... })` 显示 `value`，每次编辑都以完整的新文本向 `on_change` 提出修改，并在按下 Enter 时执行 `on_submit`。
+
+`TextInput(bind: name)` 是 `TextInput(name, on_change: |text| { name = text })` 的编译器语法糖，将输入框绑定到编写该元素的组件（作者组件——在插槽内容中即为编写该插槽内容的组件）的 `string` 类型 `state` 字段：
+
+- **目标规则。** `bind` 的参数必须是裸名称：
+  - 未知名称报 `name.undefined`；
+  - 解析到 `state` 字段以外任何目标的名称（包括 `prop`、`derived` 或 `inject` 字段、循环变量、模式绑定、回调参数或可见主题）报 `bind.target`；
+  - 任何其他表达式（例如 `draft.title` 或 `"text"`）同样报 `bind.target`；
+  - 类型不是 `string` 的 `state` 字段报 `type.mismatch`。
+- **冲突规则。** 将 `bind` 与位置值参数或 `on_change` 同时使用会在 `bind` 参数处报 `bind.conflict`。`on_submit` 与 `placeholder` 可以与 `bind` 自由组合。
+- **降级。** 编译器将 `bind: name` 降级为读取该字段的值表达式（携带该名称的源码区间）以及一个合成动作：该动作带一个参数 `text: string` 和一条将该参数赋给该字段的语句（动作、参数与语句均携带整个 `bind` 参数的源码区间）。降级后通过已解析的标识（而非名称）引用字段与参数，因此 `bind: text` 可正常绑定名为 `text` 的字段而不与合成参数冲突（合成参数豁免于动作参数命名规则），在插槽内容中也会写入作者组件的字段。`weft ir` 打印降级后的形式。
+
+下面的示例在 `ScrollView` 中组合使用带 `bind:`、`placeholder` 与 `on_submit` 的 `TextInput`（`weft check` 通过）：
+
+<!-- check: ok -->
+```weft
+component TodoInput {
+    state draft: string = ""
+    state items: list<string> = []
+    view {
+        ScrollView(gap: 8, padding: 12) {
+            TextInput(
+                bind: draft,
+                placeholder: "Add a task...",
+                on_submit: {
+                    items = items.append(draft)
+                    draft = ""
+                },
+            )
+            for item in items {
+                Text(item)
+            }
+        }
+    }
+}
+```
+
+下面的示例将 `bind` 指向 `prop`（`bind.target`）并将 `bind` 与位置值参数混用（`bind.conflict`）：
+
+<!-- check: bind.conflict bind.target -->
+```weft
+component BadBind {
+    prop title: string = "Read-only"
+    state draft: string = ""
+    view {
+        Column {
+            TextInput(bind: title)
+            TextInput(draft, bind: draft)
+        }
+    }
 }
 ```
 
@@ -1038,9 +1098,27 @@ component BadControlFlow {
 
 ### 帧准备与输入
 
-- **暂存构帧。** 构帧会以暂存方式协调实例树并更新循环绑定，只有成功提交帧时才会一并发布新实例、循环绑定与命中表。未提交或失败的帧（例如重复键）会销毁暂存实例，保持已有存活实例、其循环绑定与命中表不变，此前动作写入的状态保持生效。
-- **循环动作。** 写在循环体内的按钮 `on_click` 动作读取已提交帧所展示的循环值，并在执行时读取当前状态。
-- **按压与释放。** 按下操作会记录命中的按钮出现标识（程序世代、所属实例句柄、词法按钮节点及外层循环键），仅当释放操作在释放时的当前帧中命中同一按钮出现标识时才触发动作。因此，在带键循环中于按下与释放之间重排列表绝不会误触发其他项的动作（在释放前将实例移除再以相同身份重建也会产生新句柄，释放时不触发动作）；在不带键的循环中索引即键，释放时会执行当前位于被按下索引处条目的动作。
+- **暂存构帧与热重载。** 构帧会以暂存方式协调实例树并更新循环绑定，同时暂存焦点丢失（聚焦出现消失时）、编辑文本刷新（以及由此导致的组合输入取消）、水平文本偏移调整、滚动偏移钳制与滚入视口。只有成功提交帧（`FrameStatus::Rendered`）时才会连同新命中表和滚动视图一并提交。未提交或失败的帧（例如重复键）会销毁暂存实例，保持已有存活实例、循环绑定、命中表、焦点、编辑状态与滚动偏移不变（待执行的滚入视口请求会留待下一次提交帧），此前动作写入的状态保持生效。提交热重载会清除焦点、编辑状态、所有滚动偏移以及待执行的滚入视口请求；被拒绝的重载保留它们。
+- **焦点与顺序。** 已提交帧中渲染出的每一个 `Button` 和 `TextInput` 出现都可以获得焦点，包括被 `ScrollView` 裁剪到视口之外的出现；同一时刻最多只有一个出现持有焦点。焦点按出现标识记录（程序世代、所属实例句柄、词法元素节点及外层循环键），因此焦点会跟随移动的带键条目，并在不再包含该出现的已提交帧上清除。同一 `if`/`else` 两个分支中的两个按钮（例如 Todo 示例中的 `[x]` 与 `[ ]` 切换按钮）是不同的出现：用键盘激活其中一个并因此切换分支时，焦点会被清除，下一次 Tab 从第一个出现开始。语言目前没有条件表达式，无法在同一个按钮内选择其中一个标签。焦点顺序即绘制顺序（已渲染元素树的前序遍历，与快照索引顺序一致）。Tab 与 Shift+Tab 分别将焦点移向下一个或上一个出现并循环首尾（当前无焦点时，Tab 聚焦第一个、Shift+Tab 聚焦最后一个；无可聚焦出现时两者均无操作）。聚焦出现紧随自身绘制指令之后绘制一条宽 2 逻辑像素的 `StrokeRoundedRect` 焦点环：颜色取其活动主题的 `accent`，在边框盒四边各向外扩 3 逻辑像素，圆角半径为 `元素圆角 + 3`（元素圆角为 `0` 时为 `0`），并受外层滚动视图裁剪。窗口失焦或重获焦点不改变 Weft 的焦点。
+- **键盘输入。** 宿主向引擎传递每次按键按下事件，包含逻辑键、文本、修饰键状态与重复标记（忽略按键释放及窗口获得焦点时的合成按键）。待提交 DPI 变化期间不会挂起按键。
+  - **Tab / Shift+Tab：** 移动焦点（按住重复时持续触发）。
+  - **Enter：** 激活聚焦的 `Button`（`on_click`）或提交聚焦的 `TextInput`（`on_submit`）；重复按键或缺少对应动作时无操作。
+  - **Space：** 激活聚焦的 `Button`（不响应重复），或在聚焦的 `TextInput` 中插入按键文本（按住重复时持续触发）。
+  - **Escape：** 有焦点时清除焦点并消费该按键（重复按下亦忽略且仍被消费）。无焦点时的首次 Escape 不被消费；启用 `exit_on_escape` 时（`weft run` 与 `weft dev` 开启该项），未被消费的 Escape 关闭窗口。
+  - **Left、Right、Home、End：** 在聚焦的 `TextInput` 中移动光标（按住重复时持续触发）。
+  - **Backspace、Delete：** 在聚焦的 `TextInput` 中删除相邻的一个 Unicode 标量值（按住重复时持续触发）。
+  - **其他带文本的按键：** 在聚焦的 `TextInput` 中插入文本（按住重复时持续触发），但按住 Super、或按住 Ctrl 且未按 Alt 时不插入（屏蔽 Ctrl+A/Cmd+A 等快捷键，同时保留 AltGr、Windows 的 Ctrl+Alt 形式及 macOS 的 Option）。
+  - **IME 接管的按键：** 平台标记为由 IME 处理的按键（`NamedKey::Process`）以及存在可见 IME 预编辑文本期间的所有按键（包括 Escape）都会被消费且不执行其他操作。
+  - **其他按键**（包括 Up、Down、Page Up、Page Down）无操作。键盘激活按与点击相同的方式作为外层动作执行聚焦出现的动作，携带已提交帧展示的循环绑定，并遵循相同的动作预算、错误报告与宿主事件投递规则。
+- **编辑与刷新。** 聚焦的 `TextInput` 维护一份编辑状态：编辑文本、位于 Unicode 标量值之间的光标位置（`0..=len`，不按字素簇切分）、可选的 IME 组合状态以及水平文本偏移。输入框的**当前值**是指在作者实例中结合已提交帧展示的循环与模式绑定即时求值其值表达式得到的结果（求值失败时作为动作错误报告，并回退到上一已提交帧求得的值）。**刷新**将目标值与编辑文本比较：若不同，则用目标值替换编辑文本、将光标移至末尾并取消未决的组合输入。获得焦点时以当前值初始化编辑文本（光标在末尾）；每次编辑、按压以及组合开始前都会先以当前值刷新；已提交帧以本帧求得的值刷新。插入操作先剔除 Unicode `Cc` 类控制字符（剔除后为空则不产生编辑）；位于开头时的 Backspace 与位于末尾时的 Delete 亦不产生编辑。每次编辑先在不复制文本的前提下计算提议字符串的 UTF-8 字节长度（超过 1 MiB 则忽略该编辑），然后以提议文本作为参数调用一次 `on_change` 外层动作，并将编辑文本与光标更新为提议结果，直至下一次刷新确认或覆盖它（未设置 `on_change` 时忽略编辑，但光标仍可移动）。强制换行符（U+000A–U+000D、U+0085、U+2028、U+2029）在单行显示文本中映射为空格，而回调与快照保留原始文本。每次构帧会调整水平文本偏移，使光标（或在无光标的组合输入期间取预编辑末尾）保持在 `[0, max(0, w - 2)]` 内，再将其钳制到 `[0, max(0, e + 2 - w)]`（`w` 为内容盒宽度，`e` 为显示行视觉宽度）。
+- **IME。** 宿主精确地在有 `TextInput` 获得焦点期间启用平台 IME（`set_ime_allowed`）。带文本的预编辑事件在组合开始前先刷新编辑文本，再开启或更新组合；预编辑文本在光标处行内显示，并在行盒底部以 `color` 绘制 1 逻辑像素高的下划线，不写入编辑文本。经校验的字节光标区间将光标绘于区间起点（无效或缺失光标时不绘制光标）。空预编辑清除预编辑文本但保持组合开启，以便随后的提交插入同一输入框；在预编辑为空时按普通键会结束组合并照常响应。`Commit` 先刷新，再将文本作为一次编辑插入并结束组合（组合之外的提交同样直接插入）。焦点变更、点击聚焦输入框、刷新替换编辑文本（包括提交前的刷新）或提交热重载都会取消未决组合，请求宿主结束平台组合（先关闭 IME，若仍有输入框聚焦再重新开启），并进入**排空（drain）**阶段丢弃后续提交，直到有带文本的预编辑到达，或在排空期间先收到 `Enabled` 再收到 `Disabled` 为止。`Enabled` 与 `Disabled` 结束组合。在平台 IME 处于启用状态期间，宿主会在收到 `Enabled` 时以及每次已提交帧的光标区域或已提交缩放因子变化后发送 IME 光标区域——一个宽 2 逻辑像素、与行盒同高的锚点矩形（显示占位符时位于内容盒左缘，无光标组合时位于预编辑末尾，否则位于绘制光标处），叠加文本与滚动偏移并按普通矩形与输入框内容盒及外层滚动视口求交裁剪。
+- **循环动作。** 写在循环体内的元素动作（`on_click`、`on_change`、`on_submit`）读取已提交帧所展示的循环值，并在执行时读取当前状态。
+- **按压与指针光标。** 在未因待提交 DPI 变化而挂起点击期间，左键按下仅命中指针既在其命中矩形内又在所有外层 `ScrollView` 圆角视口内的目标：
+  - 命中 `TextInput` 时聚焦该输入框（若已聚焦则取消未决组合并刷新），并通过宿主的文本查询将光标置于最接近按压位置的标量边界（文本为空、超过 512 KiB 或查询无结果时跳过）；
+  - 命中 `Button` 时保持当前焦点不变，并记录该按钮出现标识（程序世代、所属实例句柄、词法按钮节点及外层循环键），仅当释放时在当前帧中命中同一出现标识才触发 `on_click`（因此带键循环在按下与释放之间重排列表绝不会误触发其他项，而无键循环以索引为键）；
+  - 未命中任何目标时清除焦点。
+  指针悬停在 `TextInput` 上时显示文本光标，在 `Button` 上时显示手形指针光标，其余区域显示默认光标。
+- **滚轮与滚入视口。** 鼠标滚轮事件先投递给指针下方最顶层的 `ScrollView`（按绘制顺序最后一个，并经所有外层滚动视图的圆角视口测试）。若该视图无法沿滚轮方向继续移动，事件沿外层滚动视图链向外传递；第一个可移动的视图消费整个增量（按上一已提交帧的范围钳制），剩余部分丢弃。`LineDelta` 每行滚动 `48 × y` 逻辑像素，`PixelDelta` 滚动 `y / scale_factor` 逻辑像素；正 `y` 使内容下移（减小偏移）。水平增量、零或非有限 `y`、指针在窗口外以及待提交 DPI 变化期间均无操作。滚动触发重绘后，下一帧按指针位置重新计算悬停状态。通过 Tab 或 Shift+Tab 移动焦点会为该出现登记一次滚入视口请求（后续 Tab 覆盖之；被处理的左键按压无论命中何处都会取消之，清除焦点的 Escape 亦然，而 DPI 变更待定期间的按压、重复的 Escape 以及被显示中的预编辑消耗的 Escape 不影响之；下一次提交的帧消费之，且仅当该出现仍存在并持有焦点时才执行）。构帧时从最内层滚动视图向外依次调整，以最小位移将该出现的边框盒在竖直方向各外扩 4 逻辑像素（为焦点环留出空间）后移入视口（高于视口的盒与视口顶部对齐）。按压从不触发滚入视口。
 
 ### 上下文
 
@@ -1334,6 +1412,12 @@ component slot { view { Text("x") } }
   - 否则，其内容宽度为 `min(自然宽度, max(最小内容宽度, 可用宽度))`（或在祖先测量自身最小/最大内容尺寸时分别为最小内容宽度 / 自然宽度），再受标签自身转换为内容盒后的 `min_width` 与 `max_width` 钳制（因此标签的 `max_width` 也会限制其在 `Row` 中由内容决定的基础尺寸，除非其 `min_width` 或水平内边距更大）。
   - 内容高度为文本在该内容宽度下的换行高度（当内容宽度不小于自然宽度时等于自然高度）。`height` 设定首选高度，但在 `Column` 中未设 `min_height` 时自动最小尺寸仍使用换行后的内容高度。
 - **断行与绘制。** 系统文本引擎采用 Parley 默认断行规则，不会在单词中间断开；宽于容器的单个长词会溢出并按取整后的内容矩形裁剪。绘制命令接收每个标签最终的未取整内容宽度（`DrawText::wrap_width`），因此布局盒像素取整不会新增、消除或移动换行点。
+- **`TextInput` 布局。** 无论文本内容如何，`TextInput` 都按固定内容尺寸的叶子节点布局：宽 `10 × size` 逻辑像素、高 `ceil(1.25 × size)` 逻辑像素，再加上内边距。其自动最小尺寸遵循 RFC 0009（沿父容器主轴取最小内容尺寸，受自身 `width`/`height` 与 `max_width`/`max_height` 上限约束，且不低于内边距），因此在 `Row` 中不会收缩到小于其内容宽度，除非显式设置了 `width`、`max_width` 或 `min_width(0)`。其单行显示文本在内容盒中垂直居中、按水平文本偏移平移并裁剪至内容盒（`DrawTextLine`）。
+- **`ScrollView` 布局、视口与偏移。** `ScrollView` 像 `Column` 一样垂直堆叠子元素，但有两点区别：子元素从顶部起始排布（`justify-content: flex-start`），使溢出只发生在底部；同时它是 Taffy 滚动容器（双轴 `overflow: hidden`），因此双轴自动最小尺寸均为 `0`，可在有界父容器中收缩至小于其内容。
+  - 与 CSS 一样，按内容定高的父容器会随内容撑大；因此夹在窗口与 `ScrollView` 之间的任何 `Column` 都需要设置 `min_height(0)` 或有界高度，使 `ScrollView` 获得有限高度并可滚动，而非被内容撑开。
+  - **视口**是 `ScrollView` 带圆角半径的边框盒。边框不占用布局空间且绘制在滚动内容之下，内边距随子元素一起滚动。
+  - 最大垂直偏移（**滚动范围**）取取整后 Taffy 布局的 `Layout::scroll_height()`（含底部内边距）。绘制帧时检查每个滚动范围：范围非有限或为负时，该帧失败（`weft snapshot` 不绘制，也不报告滚动范围）。
+  - 每个 `ScrollView` 出现按出现标识保留位于 `[0, 范围]` 内的垂直偏移（每帧重新钳制；出现消失后遗忘；新出现从 `0` 开始）。绘制时先推入带圆角视口的 `PushClip`，将子元素向上平移取整到整逻辑像素的偏移量（嵌套偏移叠加），最后弹出 `PopClip`。命中测试按所有外层滚动视图的圆角视口裁剪。
 
 下面的示例在有界 `Column` 和 `Row` 中组合使用弹性边界、`grow` 与 `shrink`，使标签填满剩余空间并在窄屏下换行，同时按钮保持自身尺寸（`weft check` 通过）：
 
@@ -1358,20 +1442,20 @@ component FlexWrap {
 | 令牌 | 类别 | 内置值 | 默认用于 |
 | --- | --- | --- | --- |
 | `window_bg` | 颜色 | `#181818` | 窗口背景（取自根实例的活动主题） |
-| `text` | 颜色 | `#ffffff` | `Text` 与 `Button` 的标签颜色 |
+| `text` | 颜色 | `#ffffff` | `Text` 与 `Button` 的标签颜色；`TextInput` 的文本、光标与预编辑下划线颜色 |
 | `button_bg` | 颜色 | `#505050` | `Button` 常规背景（见下方优先级） |
 | `button_hover_bg` | 颜色 | `#606060` | `Button` 悬停背景（见下方优先级） |
 | `button_pressed_bg` | 颜色 | `#404040` | `Button` 悬停且按下背景（见下方优先级） |
-| `surface` | 颜色 | `#242424` | 无（供样式引用） |
-| `muted` | 颜色 | `#a3a3a3` | 无（供样式引用） |
-| `accent` | 颜色 | `#3b82f6` | 无（供样式引用） |
+| `surface` | 颜色 | `#242424` | `TextInput` 背景 |
+| `muted` | 颜色 | `#a3a3a3` | `TextInput` 占位符颜色（M3c 不可单独样式化） |
+| `accent` | 颜色 | `#3b82f6` | 焦点环描边颜色（宽 2 逻辑像素、外扩 3 像素） |
 | `on_accent` | 颜色 | `#ffffff` | 无（供样式引用） |
-| `border` | 颜色 | `#3a3a3a` | 无（供样式引用） |
+| `border` | 颜色 | `#3a3a3a` | `TextInput` 默认边框颜色（宽度 `1`） |
 | `danger` | 颜色 | `#ef4444` | 无（供样式引用） |
-| `gap` | 数值 | `10` | 未设 `gap` 的 `Column` 或 `Row` 的 `gap` |
-| `button_padding` | 数值 | `8` | `Button` 在未设定方向上的 `padding_x` / `padding_y` |
-| `font_size` | 数值 | `16` | 未设 `size` 的 `Text` 或 `Button` 的字号 |
-| `button_radius` | 数值 | `0` | 未设 `radius` 的 `Button` 的圆角 `radius` |
+| `gap` | 数值 | `10` | 未设 `gap` 的 `Column`、`Row` 或 `ScrollView` 的 `gap` |
+| `button_padding` | 数值 | `8` | `Button` 或 `TextInput` 在未设定方向上的 `padding_x` / `padding_y` |
+| `font_size` | 数值 | `16` | 未设 `size` 的 `Text`、`Button` 或 `TextInput` 的字号 |
+| `button_radius` | 数值 | `0` | 未设 `radius` 的 `Button` 或 `TextInput` 的圆角 `radius` |
 
 `Button` 的实际背景按以下优先级选取：
 
@@ -1381,10 +1465,11 @@ component FlexWrap {
 
 其余默认值为固定规则，不属于主题令牌：
 
-- 主轴：子元素沿主轴居中对齐；视图根元素在窗口中垂直堆叠并居中。
+- 主轴：`Column` 与 `Row` 沿主轴居中对齐子元素；`ScrollView` 从顶部开始排布子元素（`flex-start`）；视图根元素在窗口中垂直堆叠并居中。
 - `align`：`start`。
-- 字重：`regular`；标签文本对齐：居中。
-- 非按钮元素的内边距与圆角：`0` 逻辑像素。
+- 字重：`regular`（在 `TextInput` 上除非设置了 `bold`，否则为 `regular`）；标签文本对齐：`Text` 与 `Button` 居中，`TextInput` 为起始对齐单行。
+- `TextInput` 默认边框宽度：`1` 逻辑像素（颜色取活动主题的 `border`）。
+- `Column`、`Row`、`Text` 与 `ScrollView` 的内边距与圆角：`0` 逻辑像素。
 - 弹性属性：`grow` 为 `0`，`shrink` 为 `1`，`min_width`、`max_width`、`min_height` 与 `max_height` 均未设置。
 
 快照节点路径（如 `view[0].3.2`）索引已渲染的内置元素树（组件、`if`、`for` 和插槽不增加路径步长）。`weft snapshot` 索引会列出已渲染的元素树以及顶层 `window` 背景和主题；`--node` 报告每个节点的活动 `theme`、解析后的样式值与默认值；`--explain` 会穿透组件、控制流和插槽解析到生效写入者以及提供该值的 `token`（若有）。
@@ -1407,9 +1492,9 @@ component FlexWrap {
 | `bg` | 颜色（字面量或颜色令牌） | 所有元素 |
 | `border` | `(width, color)`（字面量或匹配类别的令牌） | 所有元素 |
 | `hover_bg` | 颜色（字面量或颜色令牌） | `Button` |
-| `size` | 数字（字面量或数值令牌） | `Text`、`Button` |
-| `color` | 颜色（字面量或颜色令牌） | `Text`、`Button` |
-| `bold` | 布尔值；修饰符 `.bold()` 不带参数 | `Text`、`Button` |
+| `size` | 数字（字面量或数值令牌） | `Text`、`Button`、`TextInput` |
+| `color` | 颜色（字面量或颜色令牌） | `Text`、`Button`、`TextInput` |
+| `bold` | 布尔值；修饰符 `.bold()` 不带参数 | `Text`、`Button`、`TextInput` |
 | `use` | 样式名 | 遵循其所包含属性的适用范围 |
 
 ### 取值范围、优先级与诊断
@@ -1553,17 +1638,17 @@ component ModifierArgument {
 
 ## 十、动作
 
-按钮点击处理、组件回调 `prop` 参数和生命周期钩子（`on_mount`、`on_unmount`）均执行动作块（`{ statement, ... }` 或 `|params| { statement, ... }`）。按钮 `on_click` 和回调 `prop` 参数还接受转发的回调 `prop`（`on_click: on_confirm`、`on_pick: my_pick`）。语句之间的逗号可选，也允许空动作块 `{}`。
+按钮点击处理（`on_click`）、`TextInput` 事件处理（`on_change`、`on_submit`）、组件回调 `prop` 参数和生命周期钩子（`on_mount`、`on_unmount`）均执行动作块（`{ statement, ... }` 或 `|params| { statement, ... }`）。`on_click`、`on_change`、`on_submit` 和回调 `prop` 参数还接受转发的回调 `prop`（`on_click: on_confirm`、`on_change: on_edit`、`on_submit: on_send`、`on_pick: my_pick`）。语句之间的逗号可选，也允许空动作块 `{}`。
 
 ### 参数列表
 
 动作块可以在 `{` 之前以参数列表开头：`|a, b|`、`|a,|`、`|a|`、`||` 或 `| |`。省略参数列表、写作 `||` 以及写作 `| |` 都表示零个参数。
 
-- 参数个数必须与期望的回调签名一致（`on_click`、`on_mount` 和 `on_unmount` 期望零个参数；组件回调 `prop` 期望其 `action(...)` 类型的参数列表）；个数不符时在参数列表处（未写参数列表时在动作块处）报 `type.mismatch`，并将这些参数以未知类型绑定到作用域中，从而避免其使用处产生级联诊断。
-- 当个数一致时，每个参数获得回调 `prop` 的 `action(...)` 类型中对应位置的类型，可以在表达式中读取、作为回调或方法参数传入，并在其类型为可显示类型时插入字符串模板。
+- 参数个数必须与期望的回调签名一致（`on_click`、`on_submit`、`on_mount` 和 `on_unmount` 期望零个参数；`on_change` 期望一个 `string` 参数；组件回调 `prop` 期望其 `action(...)` 类型的参数列表）；个数不符时在参数列表处（未写参数列表时在动作块处）报 `type.mismatch`，并将这些参数以未知类型绑定到作用域中，从而避免其使用处产生级联诊断。
+- 当个数一致时，每个参数获得期望的类型（`on_change` 为 `string`，组件回调 `prop` 为其 `action(...)` 类型中对应位置的类型），可以在表达式中读取、作为回调或方法参数传入，并在其类型为可显示类型时插入字符串模板。
 - 参数是只读局部名称。向参数赋值报 `action.immutable`。
 - 参数与组件字段、外层循环或模式名称、或先前参数重名时，在该参数处报 `name.duplicate`。
-- 将动作块（无论是否带参数）用在 `on_click`、组件回调 `prop` 参数或生命周期钩子之外的任何位置都会报 `action.context`。
+- 将动作块（无论是否带参数）用在 `on_click`、`on_change`、`on_submit`、组件回调 `prop` 参数或生命周期钩子之外的任何位置都会报 `action.context`。
 
 ### 赋值与调用语句
 
@@ -1574,7 +1659,8 @@ component ModifierArgument {
 
 ### 转发
 
-- 在 `Button` 上，当 `name` 是无参回调 `prop`（`action` 或 `action()`）时，`on_click: name` 会直接转发该回调。转发带参数的回调 `prop` 报 `type.mismatch`。向 `on_click` 传入其他非动作块值仍报 `action.context`。
+- 在 `Button` 上的 `on_click: name` 以及在 `TextInput` 上的 `on_submit: name`，当 `name` 是无参回调 `prop`（`action` 或 `action()`）时会直接转发该回调。转发带参数的回调 `prop` 报 `type.mismatch`。传入其他非动作块值仍报 `action.context`。
+- 在 `TextInput` 上的 `on_change: name`，当 `name` 是类型为 `action(string)` 的回调 `prop` 时会直接转发该回调。转发其他签名的回调 `prop` 报 `type.mismatch`。传入其他非动作块值报 `action.context`。
 - 在组件调用上，当调用方的回调 `prop` 的 `action` 类型与被调 `prop` 的类型完全相同时，`prop_name: name` 会直接转发该回调。传入具有不同 `action` 类型的回调或其他任何非动作块值均报 `type.mismatch`。
 
 ### 执行、顺序与失败
@@ -1583,9 +1669,9 @@ component ModifierArgument {
 
 每次回调调用都在外层动作的同一个响应式批处理中按顺序执行以下三步：
 
-1. 检查单次动作限制（每次外层点击动作与每个生命周期钩子均各自独立计算）：调用深度不得超过 64，单次外层动作或钩子中的总调用次数不得超过 65,536（空操作调用也计入）。超出任一限制均为求值错误，在参数求值前即停止动作或钩子。
+1. 检查单次动作限制（每次外层点击/键盘激活、`on_change`/`on_submit` 动作与每个生命周期钩子均各自独立计算）：调用深度不得超过 64，单次外层动作或钩子中的总调用次数不得超过 65,536（空操作调用也计入）。超出任一限制均为求值错误，在参数求值前即停止动作或钩子。
 2. 在调用方块的上下文中（包括其自身参数）按从左到右的顺序对所有参数求值。
-3. 在调用方实例中解析被调用方，并在编写该动作块的作者组件实例中执行其绑定的回调块，将实参绑定到其形参上。块中的赋值写入作者实例的 `state` 字段，嵌套调用也在作者实例中解析；转发的回调保持其原始作者实例。写在循环体或模式分支内的回调块读取接收该回调的组件调用所创建实例的当前循环与模式绑定（转发时同样保持该关联）。省略的回调 `prop` 或未绑定的根组件回调不执行任何操作（根组件回调的宿主事件绑定规划于 M3c），但参数仍会求值，因此失败的参数（例如除以零）同样会中止整个外层动作。
+3. 在调用方实例中解析被调用方，并在编写该动作块的作者组件实例中执行其绑定的回调块，将实参绑定到其形参上。块中的赋值写入作者实例的 `state` 字段，嵌套调用也在作者实例中解析；转发的回调保持其原始作者实例。写在循环体或模式分支内的回调块读取接收该回调的组件调用所创建实例的当前循环与模式绑定（转发时同样保持该关联）。通过实验性 `weft-host` crate 嵌入程序的 Rust 宿主可用 `App::on_event` 绑定根组件回调 `prop`（[RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)）；调用已绑定的根回调（包括转发给子组件或 `on_click`、`on_change`、`on_submit` 的情形）会以该根 `prop` 的名称入队一条宿主事件，并在外层动作或当次提交的钩子结束后于 UI 线程投递。省略的回调 `prop` 或未绑定的根组件回调仍不执行任何操作，但参数仍会求值，因此失败的参数（例如除以零）同样会中止整个外层动作。
 
 若任意语句在任意深度求值失败，整个外层动作即告中止，各层级上此前已执行的赋值均保持生效；运行中的窗口会向标准错误输出 `action error: ...` 并继续响应交互。
 
@@ -1734,13 +1820,13 @@ JSON 输出（来自 `weft check --format json` 与 `weft snapshot`）遵循[机
 | `style.value` | 样式值、主题令牌值、数值令牌引用（在内置主题或任意可达主题中越界）或折叠后的数值参数超出范围，或在折叠数值参数时发生算术错误（例如零除数，即使分子读取了字段） |
 | `theme.token` | 主题声明条目或 `theme.TOKEN` 引用中的未知主题令牌名 |
 | `theme.context` | `theme` 类型（标注或推导得到，例如 `[dark]` 或 `some(dark)`）出现在 `prop`、`state`、`derived` 字段或 `context` 的完整类型之外的位置 |
-| `name.duplicate` | 同一文件的组件、上下文、记录、样式和主题之间出现重名，导入的名称也计入（两个样式重名报 `style.duplicate`）；记录使用了内置类型（`int`、`float`、`string`、`bool`、`theme`、`list`、`option`、`action`）的名称；组件使用了内置元素（`Column`、`Row`、`Text`、`Button`）或 `slot` 的名称；同一组件（含 `inject`）或同一记录中字段重名；同一主题中令牌重名；同一组件中出现第二个 `theme = expr` 成员；同一组件中对同一上下文出现两条 `provide`；同一组件中出现第二个 `on_mount` 或 `on_unmount` 生命周期钩子；循环或模式变量与同一 `for` 的另一个变量、字段（含 `inject`）或外层循环/模式变量重名；或动作块参数与字段（含 `inject`）、外层循环/模式变量或先前参数重名 |
-| `name.undefined` | 表达式（包括在 `for` 的 `key` 子句中读取当前循环自身的 `index`、记录或上下文默认值中的名称，或在 `prop`/`state` 初始化表达式中读取 `inject` 字段；以上情形若有同名的可见主题，则引用该主题）、模板占位符（包括未匹配到局部字段、参数、循环或模式名称的主题声明名）、赋值目标、调用语句中的未定义名称，或 `provide`/`inject` 指向可见上下文以外的名称 |
+| `name.duplicate` | 同一文件的组件、上下文、记录、样式和主题之间出现重名，导入的名称也计入（两个样式重名报 `style.duplicate`）；记录使用了内置类型（`int`、`float`、`string`、`bool`、`theme`、`list`、`option`、`action`）的名称；组件使用了内置元素（`Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView`）或 `slot` 的名称；同一组件（含 `inject`）或同一记录中字段重名；同一主题中令牌重名；同一组件中出现第二个 `theme = expr` 成员；同一组件中对同一上下文出现两条 `provide`；同一组件中出现第二个 `on_mount` 或 `on_unmount` 生命周期钩子；循环或模式变量与同一 `for` 的另一个变量、字段（含 `inject`）或外层循环/模式变量重名；或动作块参数与字段（含 `inject`）、外层循环/模式变量或先前参数重名 |
+| `name.undefined` | 表达式（包括在 `for` 的 `key` 子句中读取当前循环自身的 `index`、记录或上下文默认值中的名称，或在 `prop`/`state` 初始化表达式中读取 `inject` 字段；以上情形若有同名的可见主题，则引用该主题）、模板占位符（包括未匹配到局部字段、参数、循环或模式名称的主题声明名）、`TextInput` 的 `bind:` 目标、赋值目标、调用语句中的未定义名称，或 `provide`/`inject` 指向可见上下文以外的名称 |
 | `type.unknown` | 类型标注没有指明任何类型：未知的名称、不是恰好带一个类型参数的 `list` 或 `option`，或其他类型上的类型参数 |
 | `type.depth` | 类型中列表、选项与记录的嵌套超过 32 层，出现在标注、记录声明或推导出的表达式类型中 |
 | `type.recursive` | 记录经由字段类型（含列表与选项）包含自身，或其字段默认值再次构造它（环中每个记录各报一条） |
 | `type.inference` | 空的列表字面量 `[]` 或 `none` 出现在没有期望类型的位置（包括 `if some(x) = none`） |
-| `type.mismatch` | 操作数、初始化表达式、上下文默认值、`provide` 表达式、`theme = expr` 成员表达式、参数、列表元素、赋值、`if` 条件（必须为 `bool`）、`if some(x) = expr` 操作数（必须为选项）、`for` 列表（必须为 `list`）或 `for` 键（必须为 `int` 或 `string`）的类型不匹配，包括把列表、记录、选项、主题或回调用作标签或占位符，动作块参数个数与期望回调类型不符（包括声明了参数的生命周期钩子），转发的回调 `prop` 签名不匹配，或向回调 `prop` 传入非回调值 |
+| `type.mismatch` | 操作数、初始化表达式、上下文默认值、`provide` 表达式、`theme = expr` 成员表达式、参数、列表元素、赋值、`if` 条件（必须为 `bool`）、`if some(x) = expr` 操作数（必须为选项）、`for` 列表（必须为 `list`）或 `for` 键（必须为 `int` 或 `string`）的类型不匹配，包括把列表、记录、选项、主题或回调用作标签或占位符，非 `string` 的 `TextInput` 值、`placeholder` 或 `bind` 目标 `state` 字段，动作块参数个数与期望回调类型不符（包括 `on_change`、`on_submit` 与生命周期钩子），转发的回调 `prop` 签名不匹配，或向回调 `prop` 传入非回调值 |
 | `field.initializer` | 既无类型又无初始化表达式的 `prop`/`state`，类型没有默认值（如 `theme` 或含必填字段的记录）且缺少默认值/初始化表达式的 `state` 或 `context`，或缺少初始化表达式的 `derived` |
 | `prop.missing` | 组件调用省略了既无初始化表达式又无类型默认值的 `prop`（每个缺失 `prop` 报一次） |
 | `record.field` | 记录构造或 `with` 中缺少必填字段或出现未知字段，或 `.name` 不是该值的字段 |
@@ -1751,9 +1837,9 @@ JSON 输出（来自 `weft check --format json` 与 `weft snapshot`）遵循[机
 | `number.division_by_zero` | 数值表达式中除以字面量 `0` 或 `0.0`（可带前置负号） |
 | `view.missing` | 组件缺少 `view` 块 |
 | `view.empty` | 存在且格式正确的合并 `view` 中没有根元素 |
-| `element.unknown` | 既不是内置元素（`Column`、`Row`、`Text`、`Button`）也不是可见组件的节点名称 |
-| `element.arity` | 元素的位置参数数量不正确，组件调用、记录构造或 `with` 中出现位置参数，或 `some(...)`、列表/选项方法调用、回调调用语句中出现命名参数 |
-| `element.children` | `Text` 或 `Button` 包含子元素，或向没有默认 `slot` 出口的组件调用提供了默认内容 |
+| `element.unknown` | 既不是内置元素（`Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView`）也不是可见组件的节点名称 |
+| `element.arity` | 元素的位置参数数量不正确（包括既无值又无 `bind` 或多于一个位置参数的 `TextInput`），组件调用、记录构造或 `with` 中出现位置参数，或 `some(...)`、列表/选项方法调用、回调调用语句中出现命名参数 |
+| `element.children` | `Text`、`Button` 或 `TextInput` 包含子元素，或向没有默认 `slot` 出口的组件调用提供了默认内容 |
 | `slot.unknown` | `slot(name) { ... }` 提供者的名称在被调组件中没有对应出口 |
 | `slot.duplicate` | 同一组件中同一插槽名（含默认插槽）出现两个出口，或同一次调用中同一插槽名出现两个提供者 |
 | `slot.context` | `slot(name) { ... }` 提供者出现在组件调用子块的直接子节点以外的位置（包括子块内的 `if` 或 `for` 中），或 `slot` / `slot(name)` 出口出现在 `for` 循环体内 |
@@ -1761,7 +1847,9 @@ JSON 输出（来自 `weft check --format json` 与 `weft snapshot`）遵循[机
 | `argument.unsupported` | 已知元素不支持该命名参数，或名称不是被调组件的 `prop`（包括 `state` 和 `derived` 字段） |
 | `argument.unknown` | 在未知元素上传入了任何元素都不使用的参数名 |
 | `argument.enum` | `align` 或 `weight` 的值不在允许的名称集合中 |
-| `action.context` | 动作块（无论是否带参数）出现在 `on_click`、回调 `prop` 参数和生命周期钩子（`on_mount`、`on_unmount`）之外，`on_click` 的值既不是动作块也不是转发的回调 `prop`，`action` 类型不是 `prop` 的完整类型（包括用在 `context` 上或位于 `option<T>` 内部），回调 `prop` 带有初始化表达式，或把回调当作值使用、在表达式位置调用 |
+| `bind.target` | `TextInput` 的 `bind:` 参数不是裸 `state` 字段名（包括 `prop`、`derived` 或 `inject` 字段、循环变量、模式绑定、回调参数、可见主题或非名称表达式） |
+| `bind.conflict` | `TextInput` 的 `bind:` 参数与位置值参数或 `on_change` 同时使用 |
+| `action.context` | 动作块（无论是否带参数）出现在 `on_click`、`on_change`、`on_submit`、回调 `prop` 参数和生命周期钩子（`on_mount`、`on_unmount`）之外，`on_click`、`on_change` 或 `on_submit` 的值既不是动作块也不是转发的回调 `prop`，`action` 类型不是 `prop` 的完整类型（包括用在 `context` 上或位于 `option<T>` 内部），回调 `prop` 带有初始化表达式，或把回调当作值使用、在表达式位置调用 |
 | `action.immutable` | 尝试向 `prop`（包括回调 `prop`）、`derived` 字段、`inject` 字段、动作块参数、循环变量或模式绑定赋值 |
 | `internal.lowering` | 不应发生的编译器内部错误，请向维护者报告 |
 | `io.entry` | 仅 JSON 输出：入口文件无法读取、超过 1 MiB 或不是 UTF-8 |
@@ -1772,10 +1860,10 @@ JSON 输出（来自 `weft check --format json` 与 `weft snapshot`）遵循[机
 ### `run` 与 `dev` 的运行时消息
 
 - **`weft run` 的致命错误**输出一行 `runtime error: ...` 并退出 1。包括窗口、GPU 或文本引擎启动失败，打开窗口前的字段初始化、记录字段默认值或上下文默认值求值失败（如 `runtime error: integer division by zero` 或 ``runtime error: default of context `theme` failed: integer division by zero``），根组件的 `prop` 既无初始化表达式又无默认值（``runtime error: root component `App` requires prop `todo` ``），首帧求值失败（`initial frame evaluation failed: ...`），以及任意时刻的呈现错误（`render error: ...`）。
-- **后续帧失败。** 在成功提交过一帧之后，任何构帧失败（包括重复键）都会向标准错误输出 `frame evaluation error: ...`，同时保持最后提交的帧及其已提交的命中区域继续响应交互。在 DPI 变化尚未由新渲染帧提交前，点击交互会暂时挂起。
-- **动作与钩子错误。** 点击动作或生命周期钩子求值失败均输出 `action error: ...`，并保留此前已生效的赋值；钩子失败时，该次提交的其余钩子仍会继续运行。
+- **后续帧失败。** 在成功提交过一帧之后，任何构帧失败（包括重复键或非法文本查询结果）都会向标准错误输出 `frame evaluation error: ...`，同时保持最后提交的帧及其已提交的命中区域继续响应交互。在 DPI 变化尚未由新渲染帧提交前，点击与鼠标滚轮事件会暂时挂起（键盘输入不挂起）。
+- **动作、钩子与宿主写入错误。** 点击、键盘激活、`on_change`、`on_submit` 动作或生命周期钩子求值失败均输出 `action error: ...`，并保留此前已生效的赋值；钩子失败时，该次提交的其余钩子仍会继续运行。在未安装 `on_error` 处理器的 `weft-host` 中，应用阶段失败的宿主写入或补丁输出 `host write failed: <prop>: <reason>`。
 - **`weft dev`。** 启动阶段的源码错误会输出文件诊断并退出 1；启动或首帧致命错误输出 `error: ...` 并退出 1。启动后，保存有源码错误的文件会输出文本诊断；入口 I/O 失败输出 ``error: failed to read `PATH`: ...``；依赖 I/O 失败以 `module.import` 文件诊断输出；状态迁移或候选首帧失败输出 `reload failed: ...`。被拒绝的热重载不会替换当前生效版本。
-- **转义。** `runtime error:` 行和 `weft dev` 的 `error:` 行仅转义 CR 和 LF。引擎输出的 `frame evaluation error:`、`action error:` 与 `reload failed:` 行原样输出、不做转义。
+- **转义。** `runtime error:` 行和 `weft dev` 的 `error:` 行仅转义 CR 和 LF。引擎输出的 `frame evaluation error:`、`action error:` 与 `reload failed:` 行原样输出、不做转义（`host write failed:` 仅转义 `prop` 名中的 CR 和 LF，其余部分不做转义）。
 
 ## 十二、限制
 
@@ -1801,18 +1889,24 @@ JSON 输出（来自 `weft check --format json` 与 `weft snapshot`）遵循[机
 | 实例 | 组件实例嵌套深度（根实例深度为 1） | 256 |
 | 动作 | 回调调用深度 | 64 |
 | 动作 | 单次外层动作或钩子中的回调调用次数 | 65,536 |
+| 输入 | `TextInput` 编辑提议 | 1 MiB UTF-8 字节（复制前排除 `Cc` 控制字符计算；超限编辑直接忽略） |
+| 输入 | IME 预编辑文本 | 64 KiB UTF-8 字节（超限预编辑视作空文本，但保持组合开启） |
+| 输入 | 指针按压定位光标时查询的编辑文本 | 512 KiB UTF-8 字节（超限时跳过宿主查询并保留刷新后的光标位置） |
 | 帧 | 单次构帧的循环迭代次数（包括不渲染任何内容的迭代） | 100,000 |
-| 帧 | 单帧渲染的内置元素数 | 20,000 |
+| 帧 | 单帧渲染的内置元素数（同时约束焦点、编辑状态与滚动偏移数量） | 20,000 |
 | 帧 | 单帧渲染的内置元素嵌套深度（根元素深度为 1） | 256 |
-| 帧 | 单帧标签文本总量 | 512 KiB |
-| 帧 | 测得的标签尺寸 | 有限数，每轴 `0..=1,000,000` 逻辑像素 |
+| 帧 | 单帧标签与 `TextInput` 显示文本总量 | 512 KiB（`Text` 与 `Button` 标签在求值之后、测量之前计费；`TextInput` 在构帧时按规范化后的值计费，值为空时按占位文字计费，聚焦输入框显示预编辑时改按组合后的行计费） |
+| 帧 | 测得的标签尺寸与 `TextInput` 文本查询几何 | 有限数，每轴/每项指标 `0..=1,000,000` 逻辑像素；预编辑区间须满足 `end >= start`（非法结果令当次构帧失败） |
 | 帧 | 每次构帧单个标签出现位置测量的不同正换行宽度 | 16（加上自然宽度和零宽度 2 次预测量，合计最多 18 次宿主调用） |
 
-保留的字符串、列表、记录和 `some` 分配（包括 `for` 键、组件循环/模式绑定以及命中表持有的循环/模式绑定中的值）在某个实例首次保留、或世代将其存储为记录或上下文默认值时计费一次，后续共享不重复计费，并在不再被任何保留值引用时释放。字符串字节同时计入该实例预算和世代总量；列表元素、记录字段与 `some` 单元只计入世代总量。`none` 与 `theme` 值不是分配，不计入任何预算。构帧期间，新暂存的保留值与上一已提交帧同时计费（共享分配只计费一次）；被放弃的构帧会释放仅由其暂存状态持有的费用，提交时则释放仅由被替换帧持有的费用。memo 不参与暂存：依据暂存绑定完成计算的存活 memo 会保留其值与费用，直到重新计算或所属实例被销毁。记录与上下文默认值在每个世代存储一次，只计入世代总量。丢弃世代会释放它对这些默认值的引用，每笔费用在该分配的最后一个保留引用被丢弃时释放。完整预算、实施位置与威胁模型假设见[资源预算](threat-model.zh-CN.md#五资源预算)。
+保留的字符串、列表、记录和 `some` 分配——包括 `for` 键、组件循环/模式绑定、命中表与焦点顺序（为 `TextInput` 的值、`on_change` 和 `on_submit`）持有的循环/模式绑定，以及焦点、编辑状态、焦点顺序和每个 `ScrollView` 出现（即使不含可聚焦后代）持有的带循环键出现标识——在某个实例首次保留、或世代将其存储为记录或上下文默认值时计费一次，后续在各映射表与暂存/已提交帧之间共享且不重复计费，并在不再被任何保留值引用时释放。字符串字节同时计入该实例预算和世代总量；列表元素、记录字段与 `some` 单元只计入世代总量。`none` 与 `theme` 值不是分配，不计入任何预算。构帧期间，新暂存的保留值与上一已提交帧同时计费（共享分配只计费一次）；被放弃的构帧会释放仅由其暂存状态持有的费用，提交时则释放仅由被替换帧持有的费用。memo 不参与暂存：依据暂存绑定完成计算的存活 memo 会保留其值与费用，直到重新计算或所属实例被销毁。记录与上下文默认值在每个世代存储一次，只计入世代总量。丢弃世代会释放它对这些默认值的引用，每笔费用在该分配的最后一个保留引用被丢弃时释放。完整预算（含 `weft-host` 写入队列与宿主事件上限）、实施位置与威胁模型假设见[资源预算](threat-model.zh-CN.md#五资源预算)。
 
 ## 十三、尚未实现
 
-- **规划于 M3c**：绑定根组件 `action` `prop` 的宿主事件、焦点与键盘激活、`TextInput`、`ScrollView`、公开嵌入 API 以及异步宿主数据桥。
+- **规划于 M5 或更晚阶段**：
+  - **富文本编辑与 IME**：文本选区（含双击/三击选词选行）、剪贴板、撤销/重做、按词或字素簇移动光标、完整双向文本编辑、多行文本输入、闪烁光标、焦点样式以及原生 IME 候选框覆盖预编辑区间定位。
+  - **滚动**：平滑滚动、按手势链式滚动、滚动条以及水平或键盘滚动。
+  - **焦点、输入与组合**：带作用域或自定义顺序的焦点树、全局/局部快捷键、无障碍（`accesskit`）以及组件 `prop` 的双向绑定。
 - **尚未排期**：块注释、指数形式与前导小数点浮点字面量、字符串 `+` 运算符，以及字面量 `{name}` 的转义语法。
 - **已知缺口**（当前行为，并非设计特性）：
   - 同一组件内的多个 `view` 块会被接受，其根元素会被拼接在一起；

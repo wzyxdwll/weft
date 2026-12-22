@@ -1,0 +1,115 @@
+pub theme light {
+    window_bg: #f1f5f9
+    text: #0f172a
+    button_bg: #e2e8f0
+    button_hover_bg: #cbd5e1
+    button_pressed_bg: #94a3b8
+    surface: #ffffff
+    muted: #475569
+    accent: #0369a1
+    on_accent: #ffffff
+    border: #cbd5e1
+    danger: #dc2626
+    button_radius: 8
+}
+
+pub theme dark {
+    window_bg: #181818
+    text: #f8fafc
+    button_bg: #334155
+    button_hover_bg: #475569
+    button_pressed_bg: #1e293b
+    surface: #1e293b
+    muted: #94a3b8
+    accent: #0ea5e9
+    on_accent: #f8fafc
+    border: #334155
+    danger: #991b1b
+    button_radius: 8
+}
+
+pub style shell {
+    padding: 16
+    grow: 1
+    min_height: 0
+}
+
+pub style card {
+    padding_x: 20
+    padding_y: 16
+    width: 480
+    grow: 1
+    min_height: 0
+    bg: theme.surface
+    radius: 16
+    border: (1, theme.border)
+}
+
+pub style input_field {
+    min_width: 0
+    grow: 1
+    padding_x: 10
+    padding_y: 6
+    size: 14
+    bg: theme.window_bg
+}
+
+pub style list_view {
+    grow: 1
+    padding: 4
+}
+
+pub style row_card {
+    padding_x: 10
+    padding_y: 6
+    shrink: 0
+    bg: theme.window_bg
+    radius: 10
+    border: (1, theme.border)
+}
+
+pub style btn {
+    padding_x: 10
+    padding_y: 6
+    size: 13
+}
+
+pub style btn_primary {
+    use: btn
+    color: theme.on_accent
+    bg: theme.accent
+    hover_bg: #38bdf8
+}
+
+pub style btn_compact {
+    use: btn
+    padding_x: 8
+    padding_y: 4
+    width: 40
+    shrink: 0
+    size: 12
+}
+
+pub style btn_done {
+    use: btn_compact
+    color: theme.on_accent
+    bg: theme.accent
+    hover_bg: #38bdf8
+}
+
+pub style task_title {
+    width: 0
+    grow: 1
+    size: 14
+    color: theme.text
+}
+
+pub style task_title_done {
+    use: task_title
+    color: theme.muted
+}
+
+pub style muted {
+    size: 12
+    color: theme.muted
+}

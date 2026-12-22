@@ -19,7 +19,7 @@ weft-compiler.workspace = true
 weft-layout.workspace = true
 weft-render = { workspace = true, features = ["gpu"] }
 weft-engine.workspace = true
-winit.workspace = true
+weft-host.workspace = true
 
 [dev-dependencies]
 weft-engine = { workspace = true, features = ["test-support"] }

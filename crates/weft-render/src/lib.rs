@@ -6,11 +6,14 @@ use weft_layout::Rect;
 
 #[cfg(feature = "gpu")]
 use std::num::NonZeroUsize;
+#[cfg(feature = "gpu")]
+use std::ops::Range;
 
 #[cfg(feature = "gpu")]
 use parley::{
-    Alignment, AlignmentOptions, FontContext, FontFamily, FontWeight as ParleyWeight,
-    GenericFamily, Layout, LayoutContext, PositionedLayoutItem, StyleProperty,
+    Affinity, Alignment, AlignmentOptions, Cursor, FontContext, FontFamily,
+    FontWeight as ParleyWeight, GenericFamily, Layout, LayoutContext, PositionedLayoutItem,
+    StyleProperty,
 };
 #[cfg(feature = "gpu")]
 use vello::kurbo::{Affine, Diagonal2, RoundedRect, Shape, Stroke};
@@ -128,6 +131,23 @@ pub enum PaintCommand {
         color: Color,
         align: TextAlign,
     },
+    /// Shape `text` as one line, with no width limit and start alignment:
+    /// - its left edge is at `rect.x - offset_x`;
+    /// - its line is centered vertically in `rect`, and that offset is not clamped at 0;
+    /// - the drawing is clipped to `rect`.
+    DrawTextLine {
+        rect: Rect,
+        offset_x: f32,
+        text: Arc<str>,
+        font_size: f32,
+        weight: FontWeight,
+        color: Color,
+    },
+    /// Push a rounded-rectangle clip layer in logical coordinates.
+    /// Every `PushClip` must be balanced by a matching [`PaintCommand::PopClip`].
+    PushClip { rect: Rect, radius: f32 },
+    /// Pop the most recently pushed clip layer.
+    PopClip,
 }
 
 #[cfg(feature = "gpu")]
@@ -1041,6 +1061,77 @@ fn compute_font_embolden(
     }
 }
 
+#[cfg(feature = "gpu")]
+fn floor_char_boundary(text: &str, byte: usize) -> usize {
+    let mut idx = byte.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+#[cfg(feature = "gpu")]
+fn line_left_offset(layout: &Layout<()>) -> f32 {
+    layout.get(0).map_or(0.0, |line| {
+        line.metrics().offset + line.metrics().inline_min_coord
+    })
+}
+
+#[cfg(feature = "gpu")]
+fn encode_layout_glyphs(
+    scene: &mut Scene,
+    layout: &Layout<()>,
+    rect: Rect,
+    origin_x: f32,
+    origin_y: f32,
+    color: Color,
+    scale_factor: f64,
+) {
+    let scale = Affine::scale(scale_factor);
+    let base_transform = scale * Affine::translate((f64::from(origin_x), f64::from(origin_y)));
+    let brush = color.to_peniko();
+
+    scene.push_clip_layer(Fill::NonZero, scale, &kurbo_rect(rect));
+    for line in layout.lines() {
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                let run = glyph_run.run();
+                let font = run.font();
+                let font_size = run.font_size();
+                let synthesis = run.synthesis();
+                let has_wght = synthesis
+                    .variation_settings()
+                    .iter()
+                    .any(|(tag, _)| &tag.to_be_bytes() == b"wght");
+                let embolden = compute_font_embolden(synthesis.embolden(), has_wght, font_size);
+                let coords: Vec<i16> = run
+                    .normalized_coords()
+                    .iter()
+                    .map(|c| c.to_bits())
+                    .collect();
+
+                scene
+                    .draw_glyphs(font)
+                    .font_size(font_size)
+                    .font_embolden(embolden)
+                    .transform(base_transform)
+                    .normalized_coords(&coords)
+                    .brush(brush)
+                    .hint(true)
+                    .draw(
+                        Fill::NonZero,
+                        glyph_run.positioned_glyphs().map(|g| Glyph {
+                            id: g.id,
+                            x: g.x,
+                            y: g.y,
+                        }),
+                    );
+            }
+        }
+    }
+    scene.pop_layer();
+}
+
 /// Shared text shaping & measurement engine powered by `parley` + system fonts.
 #[cfg(feature = "gpu")]
 pub struct TextEngine {
@@ -1091,6 +1182,10 @@ impl TextEngine {
         layout
     }
 
+    fn build_line_layout(&mut self, text: &str, font_size: f32, weight: FontWeight) -> Layout<()> {
+        self.build_layout(text, font_size, weight, None, TextAlign::Left)
+    }
+
     /// Measure natural bounding size of a text run in logical pixels.
     pub fn measure(
         &mut self,
@@ -1104,6 +1199,124 @@ impl TextEngine {
             width: layout.width().ceil().max(1.0),
             height: layout.height().ceil().max(font_size * 1.25),
         }
+    }
+
+    /// Visual width of `text` laid out as a single line, including trailing spaces.
+    pub fn line_width(&mut self, text: &str, font_size: f32, weight: FontWeight) -> f32 {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return 0.0;
+        }
+        let layout = self.build_line_layout(text, font_size, weight);
+        let w = layout.full_width();
+        if w.is_finite() {
+            w.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// X position of the caret at `byte` (downstream place), measured from the line's left edge.
+    ///
+    /// An offset past the end counts as the end, and an offset inside a UTF-8 scalar rounds down
+    /// to its start.
+    pub fn line_caret_x(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        byte: usize,
+    ) -> f32 {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return 0.0;
+        }
+        let layout = self.build_line_layout(text, font_size, weight);
+        let line_left = line_left_offset(&layout);
+        let clamped = floor_char_boundary(text, byte);
+        let cursor = Cursor::from_byte_index(&layout, clamped, Affinity::Downstream);
+        let x = cursor.geometry(&layout, 0.0).x0 as f32 - line_left;
+        if x.is_finite() {
+            x.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Byte offset of the char boundary nearest to `x` (measured from the line's left edge).
+    ///
+    /// Returns `None` when `x` is not finite, `font_size` is invalid, or the layout has no line.
+    pub fn line_boundary_at(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        x: f32,
+    ) -> Option<usize> {
+        if !x.is_finite() || !font_size.is_finite() || font_size <= 0.0 {
+            return None;
+        }
+        let layout = self.build_line_layout(text, font_size, weight);
+        let line = layout.get(0)?;
+        let metrics = line.metrics();
+        let line_left = metrics.offset + metrics.inline_min_coord;
+        let mid_y = (metrics.block_min_coord + metrics.block_max_coord) * 0.5;
+        let query_x = (x + line_left).clamp(f32::MIN, f32::MAX);
+        let cursor = Cursor::from_point(&layout, query_x, mid_y);
+        Some(floor_char_boundary(text, cursor.index()))
+    }
+
+    /// Visual x extents of every cluster that contains a byte of `range`, measured from the
+    /// line's left edge, sorted by x with touching or overlapping extents merged.
+    pub fn line_spans(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        range: Range<usize>,
+    ) -> Vec<(f32, f32)> {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return Vec::new();
+        }
+        let start = range.start.min(text.len());
+        let end = range.end.min(text.len());
+        if start >= end {
+            return Vec::new();
+        }
+        let layout = self.build_line_layout(text, font_size, weight);
+        let Some(line) = layout.get(0) else {
+            return Vec::new();
+        };
+        let mut raw: Vec<(f32, f32)> = Vec::new();
+        let mut run_offset = 0.0_f32;
+        for run in line.runs() {
+            let mut offset = run_offset;
+            for cluster in run.visual_clusters() {
+                let advance = cluster.advance();
+                let x0 = offset;
+                let x1 = offset + advance;
+                offset = x1;
+                let c_range = cluster.text_range();
+                if c_range.start < end && start < c_range.end {
+                    let lo = x0.min(x1).max(0.0);
+                    let hi = x0.max(x1).max(lo);
+                    if hi > lo && lo.is_finite() && hi.is_finite() {
+                        raw.push((lo, hi));
+                    }
+                }
+            }
+            run_offset += run.advance();
+        }
+        raw.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        let mut merged: Vec<(f32, f32)> = Vec::with_capacity(raw.len());
+        for (lo, hi) in raw {
+            if let Some(last) = merged.last_mut() {
+                if lo <= last.1 {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+            }
+            merged.push((lo, hi));
+        }
+        merged
     }
 
     /// Build the Parley layout used on the paint path for a [`PaintCommand::DrawText`] command.
@@ -1135,50 +1348,54 @@ impl TextEngine {
         };
 
         let y_offset = ((rect.height - layout.height()).max(0.0)) * 0.5;
-        let scale = Affine::scale(scale_factor);
-        let base_transform =
-            scale * Affine::translate((f64::from(rect.x), f64::from(rect.y + y_offset)));
-        let brush = color.to_peniko();
+        encode_layout_glyphs(
+            scene,
+            &layout,
+            *rect,
+            rect.x,
+            rect.y + y_offset,
+            *color,
+            scale_factor,
+        );
+    }
 
-        scene.push_clip_layer(Fill::NonZero, scale, &kurbo_rect(*rect));
-        for line in layout.lines() {
-            for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                    let run = glyph_run.run();
-                    let font = run.font();
-                    let font_size = run.font_size();
-                    let synthesis = run.synthesis();
-                    let has_wght = synthesis
-                        .variation_settings()
-                        .iter()
-                        .any(|(tag, _)| &tag.to_be_bytes() == b"wght");
-                    let embolden = compute_font_embolden(synthesis.embolden(), has_wght, font_size);
-                    let coords: Vec<i16> = run
-                        .normalized_coords()
-                        .iter()
-                        .map(|c| c.to_bits())
-                        .collect();
-
-                    scene
-                        .draw_glyphs(font)
-                        .font_size(font_size)
-                        .font_embolden(embolden)
-                        .transform(base_transform)
-                        .normalized_coords(&coords)
-                        .brush(brush)
-                        .hint(true)
-                        .draw(
-                            Fill::NonZero,
-                            glyph_run.positioned_glyphs().map(|g| Glyph {
-                                id: g.id,
-                                x: g.x,
-                                y: g.y,
-                            }),
-                        );
-                }
-            }
+    /// Encode a single-line [`PaintCommand::DrawTextLine`] into a `vello::Scene`.
+    fn encode_text_line(&mut self, scene: &mut Scene, cmd: &PaintCommand, scale_factor: f64) {
+        let PaintCommand::DrawTextLine {
+            rect,
+            offset_x,
+            text,
+            font_size,
+            weight,
+            color,
+        } = cmd
+        else {
+            return;
+        };
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || !offset_x.is_finite()
+            || !font_size.is_finite()
+            || *font_size <= 0.0
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            return;
         }
-        scene.pop_layer();
+        let layout = self.build_line_layout(text, *font_size, *weight);
+        let line_left = line_left_offset(&layout);
+        let y_offset = (rect.height - layout.height()) * 0.5;
+        encode_layout_glyphs(
+            scene,
+            &layout,
+            *rect,
+            rect.x - *offset_x - line_left,
+            rect.y + y_offset,
+            *color,
+            scale_factor,
+        );
     }
 }
 
@@ -1903,55 +2120,7 @@ impl GpuWindowRenderer {
         };
 
         self.scene.reset();
-        let scale = Affine::scale(scale_factor);
-
-        for cmd in display_list.commands() {
-            match cmd {
-                PaintCommand::FillRoundedRect { color, .. } if color.a == 0.0 => continue,
-                PaintCommand::FillRoundedRect {
-                    rect,
-                    radius,
-                    color,
-                } => {
-                    let shape = rounded_shape(*rect, *radius);
-                    self.scene
-                        .fill(Fill::NonZero, scale, color.to_peniko(), None, &shape);
-                }
-                PaintCommand::StrokeRoundedRect {
-                    rect,
-                    radius,
-                    stroke_width,
-                    color,
-                } => {
-                    let shape = rounded_shape(*rect, *radius);
-                    self.scene.stroke(
-                        &Stroke::new(f64::from(*stroke_width)),
-                        scale,
-                        color.to_peniko(),
-                        None,
-                        &shape,
-                    );
-                }
-                PaintCommand::FillRoundedBorder {
-                    rect,
-                    radius,
-                    width,
-                    color,
-                } => {
-                    let tolerance = 0.1 / scale_factor.clamp(1.0, 16.0);
-                    let mut ring = rounded_shape(*rect, *radius).to_path(tolerance);
-                    let inner = rect.inset(*width, *width);
-                    ring.extend(
-                        rounded_shape(inner, (radius - width).max(0.0)).path_elements(tolerance),
-                    );
-                    self.scene
-                        .fill(Fill::EvenOdd, scale, color.to_peniko(), None, &ring);
-                }
-                cmd @ PaintCommand::DrawText { .. } => {
-                    text_engine.encode_text(&mut self.scene, cmd, scale_factor);
-                }
-            }
-        }
+        encode_display_list(&mut self.scene, text_engine, display_list, scale_factor);
 
         let surface = self.surface.as_ref().expect("surface present");
         let width = surface.config.width;
@@ -2050,6 +2219,82 @@ impl LostSurfaceBackend for GpuWindowRenderer {
     }
 }
 
+#[cfg(feature = "gpu")]
+fn encode_display_list(
+    scene: &mut Scene,
+    text_engine: &mut TextEngine,
+    display_list: &DisplayList,
+    scale_factor: f64,
+) {
+    let scale = Affine::scale(scale_factor);
+
+    for cmd in display_list.commands() {
+        match cmd {
+            PaintCommand::FillRoundedRect { color, .. } if color.a == 0.0 => continue,
+            PaintCommand::FillRoundedRect {
+                rect,
+                radius,
+                color,
+            } => {
+                let shape = rounded_shape(*rect, *radius);
+                scene.fill(Fill::NonZero, scale, color.to_peniko(), None, &shape);
+            }
+            PaintCommand::StrokeRoundedRect {
+                rect,
+                radius,
+                stroke_width,
+                color,
+            } => {
+                let shape = rounded_shape(*rect, *radius);
+                scene.stroke(
+                    &Stroke::new(f64::from(*stroke_width)),
+                    scale,
+                    color.to_peniko(),
+                    None,
+                    &shape,
+                );
+            }
+            PaintCommand::FillRoundedBorder {
+                rect,
+                radius,
+                width,
+                color,
+            } => {
+                let tolerance = 0.1 / scale_factor.clamp(1.0, 16.0);
+                let mut ring = rounded_shape(*rect, *radius).to_path(tolerance);
+                let inner = rect.inset(*width, *width);
+                ring.extend(
+                    rounded_shape(inner, (radius - width).max(0.0)).path_elements(tolerance),
+                );
+                scene.fill(Fill::EvenOdd, scale, color.to_peniko(), None, &ring);
+            }
+            cmd @ PaintCommand::DrawText { .. } => {
+                text_engine.encode_text(scene, cmd, scale_factor);
+            }
+            cmd @ PaintCommand::DrawTextLine { .. } => {
+                text_engine.encode_text_line(scene, cmd, scale_factor);
+            }
+            PaintCommand::PushClip { rect, radius } => {
+                if rect.width <= 0.0 || rect.height <= 0.0 {
+                    let empty = vello::kurbo::Rect::new(
+                        f64::from(rect.x),
+                        f64::from(rect.y),
+                        f64::from(rect.x),
+                        f64::from(rect.y),
+                    );
+                    scene.push_clip_layer(Fill::NonZero, scale, &empty);
+                } else {
+                    let shape = rounded_shape(*rect, *radius);
+                    scene.push_clip_layer(Fill::NonZero, scale, &shape);
+                }
+            }
+            PaintCommand::PopClip => {
+                scene.pop_layer();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2105,6 +2350,277 @@ mod tests {
         };
         engine.encode_text(&mut scene, &hidden, 2.0);
         assert!(scene.encoding().is_empty());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn draw_text_line_clips_to_rect_centers_without_clamping_and_skips_empty_rects() {
+        let rect = Rect {
+            x: 11.0,
+            y: 13.0,
+            width: 24.0,
+            height: 7.0,
+        };
+        let scale = 2.0_f64;
+        let offset_x = 5.0_f32;
+        let text = Arc::<str>::from("Single line text that overflows horizontally");
+        let mut scene = Scene::new();
+        let mut engine = TextEngine::new();
+        let cmd = PaintCommand::DrawTextLine {
+            rect,
+            offset_x,
+            text: Arc::clone(&text),
+            font_size: 16.0,
+            weight: FontWeight::Regular,
+            color: Color::WHITE,
+        };
+        engine.encode_text_line(&mut scene, &cmd, scale);
+
+        let mut clip = Scene::new();
+        clip.push_clip_layer(
+            Fill::NonZero,
+            Affine::scale(scale),
+            &vello::kurbo::Rect::new(11.0, 13.0, 35.0, 20.0),
+        );
+        clip.pop_layer();
+        let actual = scene.encoding();
+        let expected = clip.encoding();
+        assert!(actual.path_data.starts_with(&expected.path_data));
+        assert!(actual.transforms.starts_with(&expected.transforms));
+        assert!(actual.draw_tags.first() == expected.draw_tags.first());
+        assert!(actual.draw_tags.last() == expected.draw_tags.last());
+        assert_eq!(actual.n_open_clips, 0);
+
+        // Verify `offset_x` shifts glyphs left and vertical centering is not clamped at 0 when
+        // `rect.height < layout.height()`.
+        let layout = engine.build_line_layout(&text, 16.0, FontWeight::Regular);
+        assert!(
+            layout.height() > rect.height,
+            "test expects line taller than rect to verify unclamped vertical centering"
+        );
+        let expected_y_offset = (rect.height - layout.height()) * 0.5;
+        assert!(expected_y_offset < 0.0);
+
+        let mut scene_zero_offset = Scene::new();
+        let cmd_zero_offset = PaintCommand::DrawTextLine {
+            rect,
+            offset_x: 0.0,
+            text: Arc::clone(&text),
+            font_size: 16.0,
+            weight: FontWeight::Regular,
+            color: Color::WHITE,
+        };
+        engine.encode_text_line(&mut scene_zero_offset, &cmd_zero_offset, scale);
+
+        let mut scene_clamped = Scene::new();
+        let cmd_clamped = PaintCommand::DrawText {
+            rect,
+            wrap_width: 10_000.0,
+            text: Arc::clone(&text),
+            font_size: 16.0,
+            weight: FontWeight::Regular,
+            color: Color::WHITE,
+            align: TextAlign::Left,
+        };
+        engine.encode_text(&mut scene_clamped, &cmd_clamped, scale);
+
+        let run_shifted = actual
+            .resources
+            .glyph_runs
+            .first()
+            .expect("encoded glyph run");
+        let run_zero = scene_zero_offset
+            .encoding()
+            .resources
+            .glyph_runs
+            .first()
+            .expect("encoded glyph run");
+        let run_clamped = scene_clamped
+            .encoding()
+            .resources
+            .glyph_runs
+            .first()
+            .expect("encoded glyph run");
+        assert!(
+            ((f64::from(run_zero.transform.translation[0])
+                - f64::from(run_shifted.transform.translation[0]))
+                - f64::from(offset_x) * scale)
+                .abs()
+                < 1e-3,
+            "offset_x must shift glyphs left by offset_x * scale"
+        );
+        assert!(
+            ((f64::from(run_zero.transform.translation[1])
+                - f64::from(run_clamped.transform.translation[1]))
+                - f64::from(expected_y_offset) * scale)
+                .abs()
+                < 1e-3,
+            "DrawTextLine vertical centering must not clamp at 0"
+        );
+
+        // Empty width or empty height encodes nothing.
+        for empty_rect in [
+            Rect { width: 0.0, ..rect },
+            Rect {
+                height: 0.0,
+                ..rect
+            },
+            Rect {
+                width: -5.0,
+                ..rect
+            },
+        ] {
+            scene.reset();
+            let hidden = PaintCommand::DrawTextLine {
+                rect: empty_rect,
+                offset_x: 0.0,
+                text: Arc::from("hidden"),
+                font_size: 16.0,
+                weight: FontWeight::Regular,
+                color: Color::WHITE,
+            };
+            engine.encode_text_line(&mut scene, &hidden, scale);
+            assert!(scene.encoding().is_empty());
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn text_engine_line_queries_cover_ascii_cjk_trailing_spaces_spans_and_edge_inputs() {
+        let mut engine = TextEngine::new();
+        let size = 16.0;
+        let weight = FontWeight::Regular;
+
+        // Trailing spaces contribute to `line_width`.
+        let w_a = engine.line_width("a", size, weight);
+        let w_a_space = engine.line_width("a ", size, weight);
+        assert!(w_a > 0.0);
+        assert!(
+            w_a_space > w_a,
+            "trailing space must increase line_width ({w_a_space} <= {w_a})"
+        );
+
+        // Caret x and boundary round-trip on ASCII, CJK, and trailing spaces.
+        for sample in ["hello", "中文测试", "a ", "a中b "] {
+            let width = engine.line_width(sample, size, weight);
+            assert!(width > 0.0);
+            assert_eq!(engine.line_caret_x(sample, size, weight, 0), 0.0);
+            assert_eq!(
+                engine.line_caret_x(sample, size, weight, sample.len()),
+                width
+            );
+            assert_eq!(
+                engine.line_caret_x(sample, size, weight, sample.len() + 50),
+                width
+            );
+
+            let mut boundaries: Vec<usize> = sample.char_indices().map(|(i, _)| i).collect();
+            boundaries.push(sample.len());
+            let mut prev_x = 0.0_f32;
+            for &byte in &boundaries {
+                let x = engine.line_caret_x(sample, size, weight, byte);
+                assert!(
+                    x >= prev_x,
+                    "caret x decreased for `{sample}` at byte {byte}: {x} < {prev_x}"
+                );
+                assert_eq!(
+                    engine.line_boundary_at(sample, size, weight, x),
+                    Some(byte),
+                    "boundary round-trip failed for `{sample}` at byte {byte} (x={x})"
+                );
+                prev_x = x;
+            }
+            assert_eq!(
+                engine.line_boundary_at(sample, size, weight, -10.0),
+                Some(0)
+            );
+            assert_eq!(
+                engine.line_boundary_at(sample, size, weight, width + 50.0),
+                Some(sample.len())
+            );
+        }
+
+        // Mid-scalar byte offset rounds down to the scalar's start.
+        let cjk = "a中b";
+        let x_start_cjk = engine.line_caret_x(cjk, size, weight, 1);
+        let x_end_cjk = engine.line_caret_x(cjk, size, weight, 4);
+        assert_eq!(engine.line_caret_x(cjk, size, weight, 2), x_start_cjk);
+        assert_eq!(engine.line_caret_x(cjk, size, weight, 3), x_start_cjk);
+
+        // Spans: CJK scalar runs from its caret x to the next one.
+        let cjk_spans = engine.line_spans(cjk, size, weight, 1..4);
+        assert_eq!(cjk_spans, vec![(x_start_cjk, x_end_cjk)]);
+        assert!(x_end_cjk > x_start_cjk);
+
+        // Spans: touching cluster extents merge into a single span.
+        let merged_ascii = engine.line_spans("hello", size, weight, 0..5);
+        assert_eq!(
+            merged_ascii,
+            vec![(0.0, engine.line_width("hello", size, weight))]
+        );
+
+        // Spans: a range of one combining mark between a letter and another combining mark
+        // still has a nonempty span (its containing cluster's extent).
+        let combining = "a\u{0300}\u{0301}";
+        let mark_start = 1;
+        let mark_end = 1 + '\u{0300}'.len_utf8();
+        let mark_spans = engine.line_spans(combining, size, weight, mark_start..mark_end);
+        assert_eq!(mark_spans.len(), 1);
+        assert!(
+            mark_spans[0].1 > mark_spans[0].0,
+            "combining mark span must be nonempty"
+        );
+
+        // Empty, reversed, and out-of-range ranges yield no spans.
+        assert!(engine.line_spans("hello", size, weight, 2..2).is_empty());
+        let reversed = Range { start: 4, end: 2 };
+        assert!(engine
+            .line_spans("hello", size, weight, reversed)
+            .is_empty());
+        assert!(engine.line_spans("hello", size, weight, 50..60).is_empty());
+
+        // Non-finite x returns None; no query panics on edge inputs.
+        assert_eq!(
+            engine.line_boundary_at("hello", size, weight, f32::NAN),
+            None
+        );
+        assert_eq!(
+            engine.line_boundary_at("hello", size, weight, f32::INFINITY),
+            None
+        );
+        assert_eq!(
+            engine.line_boundary_at("hello", size, weight, f32::NEG_INFINITY),
+            None
+        );
+        assert_eq!(
+            engine.line_caret_x("hello", size, weight, usize::MAX),
+            engine.line_width("hello", size, weight)
+        );
+        assert_eq!(engine.line_width("", size, weight), 0.0);
+        assert_eq!(engine.line_caret_x("", size, weight, 0), 0.0);
+        assert_eq!(engine.line_caret_x("", size, weight, 5), 0.0);
+        assert_eq!(engine.line_boundary_at("", size, weight, 0.0), Some(0));
+        assert!(engine.line_spans("", size, weight, 0..1).is_empty());
+        assert_eq!(engine.line_width("hello", f32::NAN, weight), 0.0);
+        assert_eq!(engine.line_caret_x("hello", 0.0, weight, 2), 0.0);
+        assert_eq!(engine.line_boundary_at("hello", -1.0, weight, 5.0), None);
+        assert!(engine
+            .line_spans("hello", f32::NAN, weight, 0..2)
+            .is_empty());
+
+        // RTL with trailing space stays non-negative and within [0, line_width].
+        let rtl = "שלום ";
+        let rtl_w = engine.line_width(rtl, size, weight);
+        assert!(rtl_w > 0.0);
+        let rtl_start = engine.line_caret_x(rtl, size, weight, 0);
+        let rtl_end = engine.line_caret_x(rtl, size, weight, rtl.len());
+        assert!(rtl_start >= 0.0 && rtl_start <= rtl_w + 1e-3);
+        assert!(rtl_end >= 0.0 && rtl_end <= rtl_w + 1e-3);
+        let rtl_spans = engine.line_spans(rtl, size, weight, 0..rtl.len());
+        assert!(!rtl_spans.is_empty());
+        for (lo, hi) in rtl_spans {
+            assert!(lo >= 0.0 && hi > lo);
+        }
     }
 
     #[cfg(feature = "gpu")]
@@ -2319,6 +2835,121 @@ mod tests {
         assert_eq!(dl.commands().len(), 2);
         dl.clear();
         assert!(dl.commands().is_empty());
+    }
+
+    #[test]
+    fn records_push_clip_and_pop_clip_commands() {
+        let clip_rect = Rect {
+            x: 10.0,
+            y: 20.0,
+            width: 120.0,
+            height: 80.0,
+        };
+        let mut dl = DisplayList::new();
+        dl.push(PaintCommand::PushClip {
+            rect: clip_rect,
+            radius: 12.0,
+        });
+        dl.push(PaintCommand::PopClip);
+        assert_eq!(
+            dl.commands(),
+            &[
+                PaintCommand::PushClip {
+                    rect: clip_rect,
+                    radius: 12.0,
+                },
+                PaintCommand::PopClip,
+            ]
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn push_clip_and_pop_clip_encode_scaled_rounded_layers_and_stay_balanced() {
+        let outer = Rect {
+            x: 10.0,
+            y: 12.0,
+            width: 100.0,
+            height: 80.0,
+        };
+        let inner = Rect {
+            x: 18.0,
+            y: 20.0,
+            width: 50.0,
+            height: 40.0,
+        };
+        let child = Rect {
+            x: 20.0,
+            y: 24.0,
+            width: 30.0,
+            height: 16.0,
+        };
+        let scale = 2.0_f64;
+
+        let mut dl = DisplayList::new();
+        dl.push(PaintCommand::PushClip {
+            rect: outer,
+            radius: 10.0,
+        });
+        dl.push(PaintCommand::PushClip {
+            rect: inner,
+            radius: 6.0,
+        });
+        dl.push(PaintCommand::FillRoundedRect {
+            rect: child,
+            radius: 0.0,
+            color: Color::WHITE,
+        });
+        dl.push(PaintCommand::PopClip);
+        dl.push(PaintCommand::PopClip);
+
+        let mut actual_scene = Scene::new();
+        let mut text_engine = TextEngine::new();
+        encode_display_list(&mut actual_scene, &mut text_engine, &dl, scale);
+
+        let mut expected_scene = Scene::new();
+        let affine = Affine::scale(scale);
+        expected_scene.push_clip_layer(Fill::NonZero, affine, &rounded_shape(outer, 10.0));
+        expected_scene.push_clip_layer(Fill::NonZero, affine, &rounded_shape(inner, 6.0));
+        expected_scene.fill(
+            Fill::NonZero,
+            affine,
+            Color::WHITE.to_peniko(),
+            None,
+            &rounded_shape(child, 0.0),
+        );
+        expected_scene.pop_layer();
+        expected_scene.pop_layer();
+
+        let actual = actual_scene.encoding();
+        let expected = expected_scene.encoding();
+        assert_eq!(actual.path_data, expected.path_data);
+        assert_eq!(actual.transforms, expected.transforms);
+        assert!(actual.draw_tags == expected.draw_tags);
+        assert_eq!(actual.n_open_clips, 0);
+
+        // Zero-area clip still pushes and pops a balanced layer.
+        let mut empty_dl = DisplayList::new();
+        empty_dl.push(PaintCommand::PushClip {
+            rect: Rect {
+                x: 5.0,
+                y: 6.0,
+                width: 0.0,
+                height: 20.0,
+            },
+            radius: 8.0,
+        });
+        empty_dl.push(PaintCommand::FillRoundedRect {
+            rect: child,
+            radius: 0.0,
+            color: Color::WHITE,
+        });
+        empty_dl.push(PaintCommand::PopClip);
+
+        let mut empty_scene = Scene::new();
+        encode_display_list(&mut empty_scene, &mut text_engine, &empty_dl, scale);
+        assert_eq!(empty_scene.encoding().n_open_clips, 0);
+        assert!(empty_scene.encoding().draw_tags.len() >= 3);
     }
 
     #[test]

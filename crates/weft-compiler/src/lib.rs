@@ -51,6 +51,8 @@ pub enum BuiltinElement {
     Row,
     Text,
     Button,
+    TextInput,
+    ScrollView,
 }
 
 impl BuiltinElement {
@@ -60,6 +62,8 @@ impl BuiltinElement {
             Self::Row => "Row",
             Self::Text => "Text",
             Self::Button => "Button",
+            Self::TextInput => "TextInput",
+            Self::ScrollView => "ScrollView",
         }
     }
 }
@@ -105,6 +109,20 @@ pub const BUILTIN_ELEMENTS: &[ElementSpec] = &[
         allowed_named: &["on_click"],
         allows_children: false,
     },
+    ElementSpec {
+        kind: BuiltinElement::TextInput,
+        name: "TextInput",
+        positional_range: (0, 1),
+        allowed_named: &["bind", "on_change", "on_submit", "placeholder"],
+        allows_children: false,
+    },
+    ElementSpec {
+        kind: BuiltinElement::ScrollView,
+        name: "ScrollView",
+        positional_range: (0, 0),
+        allowed_named: &["gap", "padding", "align", "width", "height"],
+        allows_children: true,
+    },
 ];
 
 /// Names of currently supported `.wf` built-in elements, derived from [`BUILTIN_ELEMENTS`].
@@ -113,6 +131,8 @@ pub const SUPPORTED_ELEMENTS: &[&str] = &[
     BUILTIN_ELEMENTS[1].name,
     BUILTIN_ELEMENTS[2].name,
     BUILTIN_ELEMENTS[3].name,
+    BUILTIN_ELEMENTS[4].name,
+    BUILTIN_ELEMENTS[5].name,
 ];
 
 /// Look up a built-in `.wf` element specification by tag name.
@@ -174,6 +194,7 @@ pub fn analyze_source(src: &str) -> AnalysisOutput {
         p.with_types(types)
             .with_contexts(contexts)
             .with_themes(themes)
+            .with_source_visible_themes(compiled.visible_themes)
     });
     AnalysisOutput {
         document: parsed.document,
@@ -295,6 +316,8 @@ pub(crate) struct CompileResult {
     pub(crate) contexts: Vec<(Arc<str>, ContextInfo)>,
     /// Themes declared by this module and bound in its namespace, for its export table.
     pub(crate) themes: Vec<(Arc<str>, ThemeId)>,
+    /// All themes visible in this module (imported and declared), keyed by bare name.
+    pub(crate) visible_themes: BTreeMap<Arc<str>, ThemeId>,
     /// Components declared by this module and bound in its namespace, for its export table.
     pub(crate) components: Vec<(Arc<str>, Arc<ComponentSignature>)>,
 }
@@ -687,6 +710,11 @@ fn compile_with_imports(
         None => Ok(lowered_components),
     };
 
+    let visible_themes = theme_scope
+        .into_iter()
+        .filter_map(|(name, id)| id.map(|id| (name, id)))
+        .collect();
+
     CompileResult {
         module: CompiledModule {
             components,
@@ -697,6 +725,7 @@ fn compile_with_imports(
         records: local_records,
         contexts: local_contexts,
         themes: local_themes,
+        visible_themes,
         components: local_components,
     }
 }
@@ -3402,6 +3431,10 @@ fn validate_and_collect_element(
     lowering: &mut ViewLowering<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Option<NodeId> {
+    let is_text_input = spec.map(|s| s.kind) == Some(BuiltinElement::TextInput);
+    let has_bind = is_text_input && node.named_args.iter().any(|arg| arg.name == "bind");
+    let has_on_change = is_text_input && node.named_args.iter().any(|arg| arg.name == "on_change");
+
     if let Some(spec) = &spec {
         let count = node.positional_args.len();
         let (min_pos, max_pos) = spec.positional_range;
@@ -3416,6 +3449,16 @@ fn validate_and_collect_element(
             ));
             lowering.fail(
                 format!("invalid positional arity on element `{}`", node.tag),
+                node.span,
+            );
+        } else if is_text_input && count == 0 && !has_bind {
+            diagnostics.push(Diagnostic::coded(
+                "element.arity",
+                "element `TextInput` requires a value or `bind` argument",
+                node.span,
+            ));
+            lowering.fail(
+                "element `TextInput` requires a value or `bind` argument",
                 node.span,
             );
         }
@@ -3448,6 +3491,7 @@ fn validate_and_collect_element(
 
     let mut refs = Vec::new();
     let mut label: Option<TypedExpr> = None;
+    let mut value: Option<TypedExpr> = None;
     let expects_label = matches!(
         spec.map(|s| s.kind),
         Some(BuiltinElement::Text | BuiltinElement::Button)
@@ -3455,6 +3499,14 @@ fn validate_and_collect_element(
     for (pos_idx, arg) in node.positional_args.iter().enumerate() {
         let checked = if pos_idx == 0 && expects_label {
             check_label(cx, arg, scope, diagnostics)
+        } else if pos_idx == 0 && is_text_input {
+            check_expr(
+                cx,
+                arg,
+                Expected::Type(ValueType::String),
+                scope,
+                diagnostics,
+            )
         } else {
             check_expr(cx, arg, Expected::Infer, scope, diagnostics)
         };
@@ -3467,6 +3519,30 @@ fn validate_and_collect_element(
                     format!("failed to lower label expression on `{}`", node.tag),
                     arg.span,
                 );
+            }
+        } else if pos_idx == 0 && is_text_input {
+            match coerce_checked(ValueType::String, checked) {
+                Ok(Some(expr)) => value = Some(expr),
+                Ok(None) => {
+                    lowering.fail(
+                        format!("failed to lower value expression on `{}`", node.tag),
+                        arg.span,
+                    );
+                }
+                Err(found) => {
+                    diagnostics.push(Diagnostic::coded(
+                        "type.mismatch",
+                        format!(
+                            "element `TextInput` value expects `string`, found `{}`",
+                            cx.types.label(found)
+                        ),
+                        arg.span,
+                    ));
+                    lowering.fail(
+                        format!("non-string value expression on `{}`", node.tag),
+                        arg.span,
+                    );
+                }
             }
         }
     }
@@ -3489,11 +3565,15 @@ fn validate_and_collect_element(
     node_styles.push(style);
     let mut align: Option<Align> = None;
     let mut gap: Option<TypedExpr> = None;
+    let mut placeholder: Option<TypedExpr> = None;
     let mut on_click: Option<ActionId> = None;
+    let mut on_change: Option<ActionId> = None;
+    let mut on_submit: Option<ActionId> = None;
     let mut surviving_bindings: BTreeMap<usize, BindingId> = BTreeMap::new();
     let mut node_bindings: Vec<BindingId> = Vec::new();
     for (index, arg) in node.named_args.iter().enumerate() {
-        if !seen_named.insert(arg.name.as_str()) {
+        let is_duplicate = !seen_named.insert(arg.name.as_str());
+        if is_duplicate {
             diagnostics.push(Diagnostic::coded(
                 "argument.duplicate",
                 format!("duplicate argument `{}`", arg.name),
@@ -3638,8 +3718,15 @@ fn validate_and_collect_element(
                 }
             }
             "on_click" => {
-                let lowered_action =
-                    validate_action(cx, &arg.value, &[], scope, arg.span, diagnostics);
+                let lowered_action = validate_action(
+                    cx,
+                    "on_click",
+                    &arg.value,
+                    &[],
+                    scope,
+                    arg.span,
+                    diagnostics,
+                );
                 if supported_on_element {
                     if let Some((params, statements)) = lowered_action {
                         let action_id = ActionId::new(lowering.actions.len());
@@ -3653,6 +3740,268 @@ fn validate_and_collect_element(
                     } else {
                         lowering.fail("failed to lower `on_click` action", arg.span);
                     }
+                }
+            }
+            "on_change" => {
+                let lowered_action = validate_action(
+                    cx,
+                    "on_change",
+                    &arg.value,
+                    &[ValueType::String],
+                    scope,
+                    arg.span,
+                    diagnostics,
+                );
+                if supported_on_element && is_text_input {
+                    if let Some((params, statements)) = lowered_action {
+                        if !is_duplicate {
+                            let action_id = ActionId::new(lowering.actions.len());
+                            lowering.actions.push(Action::new(
+                                action_id,
+                                params,
+                                statements,
+                                arg.value.span,
+                            ));
+                            on_change = Some(action_id);
+                        }
+                    } else {
+                        lowering.fail("failed to lower `on_change` action", arg.span);
+                    }
+                }
+            }
+            "on_submit" => {
+                let lowered_action = validate_action(
+                    cx,
+                    "on_submit",
+                    &arg.value,
+                    &[],
+                    scope,
+                    arg.span,
+                    diagnostics,
+                );
+                if supported_on_element && is_text_input {
+                    if let Some((params, statements)) = lowered_action {
+                        if !is_duplicate {
+                            let action_id = ActionId::new(lowering.actions.len());
+                            lowering.actions.push(Action::new(
+                                action_id,
+                                params,
+                                statements,
+                                arg.value.span,
+                            ));
+                            on_submit = Some(action_id);
+                        }
+                    } else {
+                        lowering.fail("failed to lower `on_submit` action", arg.span);
+                    }
+                }
+            }
+            "placeholder" => {
+                if supported_on_element && is_text_input {
+                    let checked = check_expr(
+                        cx,
+                        &arg.value,
+                        Expected::Type(ValueType::String),
+                        scope,
+                        diagnostics,
+                    );
+                    arg.value.collect_identifiers(&mut refs);
+                    match coerce_checked(ValueType::String, checked) {
+                        Ok(Some(expr)) => {
+                            if !is_duplicate {
+                                placeholder = Some(expr);
+                            }
+                        }
+                        Ok(None) => {
+                            lowering.fail("failed to lower `placeholder` expression", arg.span);
+                        }
+                        Err(found) => {
+                            diagnostics.push(Diagnostic::coded(
+                                "type.mismatch",
+                                format!(
+                                    "argument `placeholder` expects `string`, found `{}`",
+                                    cx.types.label(found)
+                                ),
+                                arg.value.span,
+                            ));
+                            lowering.fail("non-string `placeholder` argument", arg.span);
+                        }
+                    }
+                } else {
+                    check_expr(cx, &arg.value, Expected::Infer, scope, diagnostics);
+                }
+            }
+            "bind" => {
+                if supported_on_element && is_text_input {
+                    let has_conflict = !node.positional_args.is_empty() || has_on_change;
+                    if has_conflict {
+                        diagnostics.push(Diagnostic::coded(
+                            "bind.conflict",
+                            "`bind` cannot be combined with a positional value or `on_change`",
+                            arg.span,
+                        ));
+                        lowering.fail("conflicting `bind` argument on `TextInput`", arg.span);
+                    }
+                    match &arg.value.kind {
+                        ExprKind::Ident(name) => {
+                            arg.value.collect_identifiers(&mut refs);
+                            match scope.get(name) {
+                                None => {
+                                    if cx.themes.contains_key(name.as_str()) {
+                                        diagnostics.push(Diagnostic::coded(
+                                            "bind.target",
+                                            format!(
+                                                "cannot bind to theme `{name}`; `bind` requires a `state` field"
+                                            ),
+                                            arg.value.span,
+                                        ));
+                                    } else {
+                                        diagnostics.push(Diagnostic::coded(
+                                            "name.undefined",
+                                            format!("undefined identifier `{name}`"),
+                                            arg.value.span,
+                                        ));
+                                    }
+                                    lowering.fail(
+                                        format!("invalid `bind` target `{name}`"),
+                                        arg.value.span,
+                                    );
+                                }
+                                Some(PendingField {
+                                    kind:
+                                        ScopeEntryKind::Field {
+                                            id,
+                                            kind: FieldKind::State,
+                                        },
+                                    ty,
+                                }) => match ty {
+                                    Some(ValueType::String) => {
+                                        if !has_conflict && !is_duplicate {
+                                            value = Some(TypedExpr::new(
+                                                ValueType::String,
+                                                arg.value.span,
+                                                TypedExprKind::FieldRead(*id),
+                                            ));
+                                            let action_id = ActionId::new(lowering.actions.len());
+                                            let param_id = ParamId::new(0);
+                                            let param = ActionParam::new(
+                                                param_id,
+                                                "text".to_string(),
+                                                ValueType::String,
+                                                arg.span,
+                                            );
+                                            let param_read = TypedExpr::new(
+                                                ValueType::String,
+                                                arg.span,
+                                                TypedExprKind::ParamRead(param_id),
+                                            );
+                                            let assign = Assignment::new(
+                                                *id,
+                                                arg.value.span,
+                                                param_read,
+                                                arg.span,
+                                            );
+                                            lowering.actions.push(Action::new(
+                                                action_id,
+                                                vec![param],
+                                                vec![ActionStmt::Assign(assign)],
+                                                arg.span,
+                                            ));
+                                            on_change = Some(action_id);
+                                        }
+                                    }
+                                    Some(other_ty) => {
+                                        diagnostics.push(Diagnostic::coded(
+                                            "type.mismatch",
+                                            format!(
+                                                "`bind` target `{name}` has type `{}`, expected `string`",
+                                                cx.types.label(*other_ty)
+                                            ),
+                                            arg.value.span,
+                                        ));
+                                        lowering.fail(
+                                            format!("non-string `bind` target `{name}`"),
+                                            arg.value.span,
+                                        );
+                                    }
+                                    None => {
+                                        lowering.fail(
+                                            format!("unresolved `bind` target `{name}`"),
+                                            arg.value.span,
+                                        );
+                                    }
+                                },
+                                Some(PendingField {
+                                    kind: ScopeEntryKind::Field { kind, .. },
+                                    ..
+                                }) => {
+                                    let kind_label = match kind {
+                                        FieldKind::Prop => "prop",
+                                        FieldKind::Derived => "derived",
+                                        FieldKind::Inject => "inject",
+                                        FieldKind::State => "state",
+                                    };
+                                    diagnostics.push(Diagnostic::coded(
+                                        "bind.target",
+                                        format!(
+                                            "cannot bind to `{kind_label}` field `{name}`; `bind` requires a `state` field"
+                                        ),
+                                        arg.value.span,
+                                    ));
+                                    lowering.fail(
+                                        format!("non-state `bind` target `{name}`"),
+                                        arg.value.span,
+                                    );
+                                }
+                                Some(PendingField {
+                                    kind: ScopeEntryKind::LoopVar { .. },
+                                    ..
+                                }) => {
+                                    diagnostics.push(Diagnostic::coded(
+                                        "bind.target",
+                                        format!(
+                                            "cannot bind to loop or pattern binding `{name}`; `bind` requires a `state` field"
+                                        ),
+                                        arg.value.span,
+                                    ));
+                                    lowering.fail(
+                                        format!("loop/pattern `bind` target `{name}`"),
+                                        arg.value.span,
+                                    );
+                                }
+                                Some(PendingField {
+                                    kind: ScopeEntryKind::Param { .. },
+                                    ..
+                                }) => {
+                                    diagnostics.push(Diagnostic::coded(
+                                        "bind.target",
+                                        format!(
+                                            "cannot bind to parameter `{name}`; `bind` requires a `state` field"
+                                        ),
+                                        arg.value.span,
+                                    ));
+                                    lowering.fail(
+                                        format!("parameter `bind` target `{name}`"),
+                                        arg.value.span,
+                                    );
+                                }
+                            }
+                        }
+                        ExprKind::Error => {
+                            lowering.fail("malformed `bind` target", arg.value.span);
+                        }
+                        _ => {
+                            diagnostics.push(Diagnostic::coded(
+                                "bind.target",
+                                "`bind` target must be a `state` field name",
+                                arg.value.span,
+                            ));
+                            check_expr(cx, &arg.value, Expected::Infer, scope, diagnostics);
+                            lowering.fail("non-identifier `bind` target", arg.value.span);
+                        }
+                    }
+                } else {
+                    check_expr(cx, &arg.value, Expected::Infer, scope, diagnostics);
                 }
             }
             other => {
@@ -3723,6 +4072,13 @@ fn validate_and_collect_element(
         style.max_height,
     );
 
+    if is_text_input && value.is_none() {
+        lowering.fail(
+            format!("element `{}` is missing a lowered value", node.tag),
+            node.span,
+        );
+    }
+
     let node_id = spec.map(|spec| {
         let id = NodeId::new(lowering.nodes.len());
         lowering.nodes.push(ViewNode::new(
@@ -3735,7 +4091,11 @@ fn validate_and_collect_element(
                 align,
                 gap,
                 label,
+                value,
+                placeholder,
                 on_click,
+                on_change,
+                on_submit,
                 Vec::new(),
                 node_bindings,
             ))),
@@ -3858,6 +4218,7 @@ fn check_label(
 
 fn validate_action(
     cx: &mut Cx<'_>,
+    arg_name: &str,
     expr: &Expr,
     expected_params: &[ValueType],
     scope: &Scope,
@@ -3876,13 +4237,26 @@ fn validate_action(
             {
                 let actual_params = cx.types.action_params(*action_ty);
                 if actual_params == expected_params {
+                    let mut params = Vec::with_capacity(expected_params.len());
+                    let mut args = Vec::with_capacity(expected_params.len());
+                    for (idx, &ty) in expected_params.iter().enumerate() {
+                        let param_id = ParamId::new(idx);
+                        let param_name = if expected_params.len() == 1 {
+                            "text".to_string()
+                        } else {
+                            format!("p{idx}")
+                        };
+                        params.push(ActionParam::new(param_id, param_name, ty, expr.span));
+                        args.push(TypedExpr::new(
+                            ty,
+                            expr.span,
+                            TypedExprKind::ParamRead(param_id),
+                        ));
+                    }
                     return Some((
-                        Vec::new(),
+                        params,
                         vec![ActionStmt::Invoke(Invocation::new(
-                            *id,
-                            expr.span,
-                            Vec::new(),
-                            expr.span,
+                            *id, expr.span, args, expr.span,
                         ))],
                     ));
                 }
@@ -3900,7 +4274,7 @@ fn validate_action(
             }
             diagnostics.push(Diagnostic::coded(
                 "action.context",
-                "`on_click` expects an action block such as `{ count = count + 1 }` or a parameterless callback prop",
+                format!("`{arg_name}` expects an action block or a matching callback prop"),
                 arg_span,
             ));
             check_expr(cx, expr, Expected::Infer, scope, diagnostics);
@@ -3910,7 +4284,7 @@ fn validate_action(
         _ => {
             diagnostics.push(Diagnostic::coded(
                 "action.context",
-                "`on_click` expects an action block such as `{ count = count + 1 }` or a parameterless callback prop",
+                format!("`{arg_name}` expects an action block or a matching callback prop"),
                 arg_span,
             ));
             check_expr(cx, expr, Expected::Infer, scope, diagnostics);
@@ -4671,6 +5045,8 @@ mod tests {
                 BuiltinElement::Row => "Row {}".to_string(),
                 BuiltinElement::Text => "Text(\"hi\")".to_string(),
                 BuiltinElement::Button => "Button(\"ok\")".to_string(),
+                BuiltinElement::TextInput => "TextInput(\"hi\")".to_string(),
+                BuiltinElement::ScrollView => "ScrollView {}".to_string(),
             };
             let src = format!("component C {{ view {{ {instance} }} }}");
             let out = analyze_source(&src);

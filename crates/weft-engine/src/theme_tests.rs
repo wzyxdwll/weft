@@ -3,6 +3,7 @@
 //! branches, button states, window background via `present_frame`, and theme hot reload.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use weft_syntax::Rgba8;
 use crate::baseline_tests::fake_measure;
 use crate::coordinator::{drive_window_redraw, FrameCoordinator, RedrawHost, RenderStepOutcome};
 use crate::frame::{build_frame, prepare_frame, ResolvedBorder, DEFAULT_MAX_FRAME_TEXT_BYTES};
+use crate::input::{FakeTextQuery, TextQuery};
 use crate::live::{InstanceId, LiveComponent};
 use crate::reload::{ReloadUpdate, Revision};
 use crate::value::{StringMemoryBudget, ThemeIdentity, Value};
@@ -374,6 +376,36 @@ impl ThemeRecordingHost {
     }
 }
 
+impl TextQuery for ThemeRecordingHost {
+    fn line_width(&mut self, text: &str, font_size: f32, weight: FontWeight) -> f32 {
+        FakeTextQuery.line_width(text, font_size, weight)
+    }
+
+    fn line_caret_x(&mut self, text: &str, font_size: f32, weight: FontWeight, byte: usize) -> f32 {
+        FakeTextQuery.line_caret_x(text, font_size, weight, byte)
+    }
+
+    fn line_boundary_at(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        x: f32,
+    ) -> Option<usize> {
+        FakeTextQuery.line_boundary_at(text, font_size, weight, x)
+    }
+
+    fn line_spans(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        range: Range<usize>,
+    ) -> Vec<(f32, f32)> {
+        FakeTextQuery.line_spans(text, font_size, weight, range)
+    }
+}
+
 impl RedrawHost for ThemeRecordingHost {
     fn poll_device_health(&mut self) -> Result<bool, String> {
         Ok(false)
@@ -439,8 +471,8 @@ fn redraw_coord(coord: &mut FrameCoordinator, w: u32, h: u32) -> ThemeRecordingH
 
 fn click_point(coord: &mut FrameCoordinator, x: f32, y: f32) {
     coord.on_cursor_moved(f64::from(x), f64::from(y), 1.0);
-    coord.on_mouse_pressed_at_scale(1.0);
     let mut diag = Vec::new();
+    coord.on_mouse_pressed_at_scale(1.0, &mut FakeTextQuery, &mut diag);
     assert!(coord.on_mouse_released_at_scale(1.0, &mut diag));
     assert!(
         diag.is_empty(),

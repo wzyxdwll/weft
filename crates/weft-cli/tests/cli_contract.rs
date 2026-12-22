@@ -2480,3 +2480,428 @@ fn cli_snapshot_explain_reports_tokens_defaults_borders_and_hover_bg_fallback() 
         .expect("spawn weft snapshot --explain gap");
     assert_ne!(gap_out.status.code(), Some(0));
 }
+
+#[test]
+fn cli_snapshot_reports_text_input_nodes_defaults_overrides_and_explain_tokens() {
+    let dir = TempDir::new();
+    let app_path = dir.path.join("app.wf");
+    let src = concat!(
+        "theme dusk {\n",
+        "    surface: #1e293b\n",
+        "    border: #475569\n",
+        "    text: #f8fafc\n",
+        "    muted: #94a3b8\n",
+        "    button_padding: 9\n",
+        "    button_radius: 6\n",
+        "    font_size: 18\n",
+        "}\n",
+        "component App {\n",
+        "    theme = dusk\n",
+        "    state populated: string = \"hello\\nworld\"\n",
+        "    state empty: string = \"\"\n",
+        "    view {\n",
+        "        Column {\n",
+        "            TextInput(populated, placeholder: \"unused\")\n",
+        "            TextInput(empty, placeholder: \"type here\")\n",
+        "            TextInput(bind: empty)\n",
+        "                .padding_x(12)\n",
+        "                .bg(#112233)\n",
+        "                .border(2, #445566)\n",
+        "                .radius(4)\n",
+        "                .size(14)\n",
+        "                .color(#aabbcc)\n",
+        "                .bold()\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    fs::write(&app_path, src).unwrap();
+    let entry_arg = app_path.to_str().expect("temp path is UTF-8");
+
+    // 1. Index lists TextInput tags and raw value text (including empty string with placeholder).
+    let index = run_weft_json(&["snapshot", entry_arg]);
+    let nodes = index
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    assert_eq!(nodes.len(), 4);
+    assert_eq!(
+        nodes[1].get("tag").and_then(JsonValue::as_str),
+        Some("TextInput")
+    );
+    assert_eq!(
+        nodes[1].get("text").and_then(JsonValue::as_str),
+        Some("hello\nworld")
+    );
+    assert_eq!(
+        nodes[2].get("tag").and_then(JsonValue::as_str),
+        Some("TextInput")
+    );
+    assert_eq!(nodes[2].get("text").and_then(JsonValue::as_str), Some(""));
+    assert_eq!(
+        nodes[3].get("tag").and_then(JsonValue::as_str),
+        Some("TextInput")
+    );
+    assert_eq!(nodes[3].get("text").and_then(JsonValue::as_str), Some(""));
+
+    // 2. Populated TextInput (`view[0].0`) keeps its raw source text and has hit_rect == rect.
+    let pop_doc = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].0"]);
+    let pop_node = pop_doc.get("node").expect("populated node");
+    assert_eq!(
+        pop_node.get("tag").and_then(JsonValue::as_str),
+        Some("TextInput")
+    );
+    assert_eq!(
+        pop_node.get("text").and_then(JsonValue::as_str),
+        Some("hello\nworld")
+    );
+    let pop_rect = pop_node.get("rect").expect("rect");
+    let pop_hit_rect = pop_node.get("hit_rect").expect("hit_rect");
+    assert!(
+        pop_hit_rect == pop_rect,
+        "TextInput hit_rect {pop_hit_rect} != rect {pop_rect}"
+    );
+
+    // 3. Unstyled TextInput with empty value and placeholder (`view[0].1`).
+    let empty_doc = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].1"]);
+    let empty_node = empty_doc.get("node").expect("node");
+    assert_eq!(
+        empty_node.get("tag").and_then(JsonValue::as_str),
+        Some("TextInput")
+    );
+    assert_eq!(empty_node.get("text").and_then(JsonValue::as_str), Some(""));
+    let empty_rect = empty_node.get("rect").expect("rect");
+    let empty_hit_rect = empty_node.get("hit_rect").expect("hit_rect");
+    assert!(
+        empty_hit_rect == empty_rect,
+        "TextInput hit_rect {empty_hit_rect} != rect {empty_rect}"
+    );
+
+    let style = empty_node.get("style").expect("style");
+    assert_eq!(style.get("padding_x").and_then(JsonValue::as_u64), Some(9));
+    assert_eq!(style.get("padding_y").and_then(JsonValue::as_u64), Some(9));
+    assert_eq!(style.get("radius").and_then(JsonValue::as_u64), Some(6));
+    assert_eq!(style.get("size").and_then(JsonValue::as_u64), Some(18));
+    assert_eq!(
+        style.get("weight").and_then(JsonValue::as_str),
+        Some("regular")
+    );
+    assert_eq!(
+        style.get("color").and_then(JsonValue::as_str),
+        Some("#f8fafcff")
+    );
+    assert!(matches!(style.get("bg"), Some(JsonValue::Null)));
+    assert!(matches!(style.get("border"), Some(JsonValue::Null)));
+    assert!(matches!(style.get("hover_bg"), Some(JsonValue::Null)));
+
+    let paint = empty_node.get("paint").expect("paint");
+    assert_eq!(
+        paint.get("background").and_then(JsonValue::as_str),
+        Some("#1e293bff")
+    );
+    assert!(matches!(
+        paint.get("hover_background"),
+        Some(JsonValue::Null)
+    ));
+
+    // 3. `--explain` default tokens on unstyled TextInput (`view[0].1`).
+    let explain = |node_path: &str, prop: &str| -> JsonValue {
+        let doc = run_weft_json(&[
+            "snapshot",
+            entry_arg,
+            "--node",
+            node_path,
+            "--explain",
+            prop,
+        ]);
+        doc.get("explanation").expect("explanation").clone()
+    };
+    for (prop, expected_tok) in [
+        ("padding_x", "button_padding"),
+        ("padding_y", "button_padding"),
+        ("bg", "surface"),
+        ("radius", "button_radius"),
+        ("size", "font_size"),
+        ("color", "text"),
+    ] {
+        let e = explain("view[0].1", prop);
+        assert!(
+            matches!(e.get("source"), Some(JsonValue::Null)),
+            "TextInput default `{prop}` must have null source: {e}"
+        );
+        assert_eq!(
+            e.get("token").and_then(JsonValue::as_str),
+            Some(expected_tok),
+            "TextInput default `{prop}` token mismatch: {e}"
+        );
+    }
+    let hover_expl = explain("view[0].1", "hover_bg");
+    assert!(matches!(hover_expl.get("source"), Some(JsonValue::Null)));
+    assert!(matches!(hover_expl.get("token"), Some(JsonValue::Null)));
+
+    let border_expl = explain("view[0].1", "border");
+    assert!(matches!(border_expl.get("source"), Some(JsonValue::Null)));
+    let border_tok = border_expl.get("token").expect("border token object");
+    assert!(matches!(border_tok.get("width"), Some(JsonValue::Null)));
+    assert_eq!(
+        border_tok.get("color").and_then(JsonValue::as_str),
+        Some("border")
+    );
+
+    // 4. Styled TextInput (`view[0].2`) reports explicit style overrides and literal explain tokens.
+    let styled_doc = run_weft_json(&["snapshot", entry_arg, "--node", "view[0].2"]);
+    let styled_node = styled_doc.get("node").expect("styled node");
+    let styled_rect = styled_node.get("rect").expect("styled rect");
+    let styled_hit_rect = styled_node.get("hit_rect").expect("styled hit_rect");
+    assert!(
+        styled_hit_rect == styled_rect,
+        "styled TextInput hit_rect {styled_hit_rect} != rect {styled_rect}"
+    );
+    let s_style = styled_node.get("style").expect("styled style");
+    assert_eq!(
+        s_style.get("padding_x").and_then(JsonValue::as_u64),
+        Some(12)
+    );
+    assert_eq!(
+        s_style.get("padding_y").and_then(JsonValue::as_u64),
+        Some(9)
+    );
+    assert_eq!(
+        s_style.get("bg").and_then(JsonValue::as_str),
+        Some("#112233ff")
+    );
+    assert_eq!(s_style.get("radius").and_then(JsonValue::as_u64), Some(4));
+    assert_eq!(s_style.get("size").and_then(JsonValue::as_u64), Some(14));
+    assert_eq!(
+        s_style.get("weight").and_then(JsonValue::as_str),
+        Some("bold")
+    );
+    assert_eq!(
+        s_style.get("color").and_then(JsonValue::as_str),
+        Some("#aabbccff")
+    );
+    let s_border = s_style.get("border").expect("styled border");
+    assert_eq!(s_border.get("width").and_then(JsonValue::as_u64), Some(2));
+    assert_eq!(
+        s_border.get("color").and_then(JsonValue::as_str),
+        Some("#445566ff")
+    );
+    let s_paint = styled_node.get("paint").expect("styled paint");
+    assert_eq!(
+        s_paint.get("background").and_then(JsonValue::as_str),
+        Some("#112233ff")
+    );
+    assert!(matches!(
+        s_paint.get("hover_background"),
+        Some(JsonValue::Null)
+    ));
+
+    // Explicit literal overrides clear default tokens; unwritten `padding_y` keeps its default token.
+    for prop in ["padding_x", "bg", "border", "radius", "size", "color"] {
+        let e = explain("view[0].2", prop);
+        assert_eq!(
+            e.get("source")
+                .and_then(|s| s.get("kind"))
+                .and_then(JsonValue::as_str),
+            Some("modifier"),
+            "styled TextInput `{prop}` must have modifier source: {e}"
+        );
+        assert!(
+            matches!(e.get("token"), Some(JsonValue::Null)),
+            "styled TextInput literal `{prop}` must have null token: {e}"
+        );
+    }
+    let styled_pad_y = explain("view[0].2", "padding_y");
+    assert!(matches!(styled_pad_y.get("source"), Some(JsonValue::Null)));
+    assert_eq!(
+        styled_pad_y.get("token").and_then(JsonValue::as_str),
+        Some("button_padding")
+    );
+}
+
+#[test]
+fn cli_snapshot_supports_scroll_view_and_text_input_clipped_hit_rects() {
+    let dir = TempDir::new();
+    let src = concat!(
+        "component App {\n",
+        "    state draft: string = \"buy milk\"\n",
+        "    view {\n",
+        "        ScrollView(width: 220, height: 100, padding: 0, gap: 0).bg(#1e293b).radius(40).border(2, #334155) {\n",
+        "            Button(\"Corner\").width(10).height(10).padding_x(0).padding_y(0).shrink(0)\n",
+        "            TextInput(draft, placeholder: \"Add item\").height(50).shrink(0)\n",
+        "            Button(\"Partly\").width(140).height(60).shrink(0)\n",
+        "            Button(\"Below\").width(140).height(40).shrink(0)\n",
+        "        }\n",
+        "    }\n",
+        "}\n",
+    );
+    let entry = dir.path.join("app.wf");
+    fs::write(&entry, src).unwrap();
+    let entry_arg = entry.to_str().expect("temp path is UTF-8");
+
+    // 1. Preorder index reports ScrollView and TextInput tags, and TextInput's value as `text`.
+    let index_doc = run_weft_json(&["snapshot", entry_arg, "--viewport", "400x300"]);
+    let nodes = index_doc
+        .get("nodes")
+        .and_then(JsonValue::as_array)
+        .expect("nodes array");
+    let summary: Vec<(&str, &str, Option<&str>)> = nodes
+        .iter()
+        .map(|n| {
+            (
+                n.get("path").and_then(JsonValue::as_str).unwrap(),
+                n.get("tag").and_then(JsonValue::as_str).unwrap(),
+                n.get("text").and_then(JsonValue::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("view[0]", "ScrollView", None),
+            ("view[0].0", "Button", Some("Corner")),
+            ("view[0].1", "TextInput", Some("buy milk")),
+            ("view[0].2", "Button", Some("Partly")),
+            ("view[0].3", "Button", Some("Below")),
+        ]
+    );
+
+    // 2. ScrollView node reports its tag, Column-like style, null text, and null hit_rect.
+    let sv_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--viewport",
+        "400x300",
+        "--node",
+        "view[0]",
+        "--explain",
+        "bg",
+    ]);
+    let sv_node = sv_doc.get("node").expect("sv node");
+    assert_eq!(
+        sv_node.get("tag").and_then(JsonValue::as_str),
+        Some("ScrollView")
+    );
+    assert!(matches!(sv_node.get("text"), Some(JsonValue::Null)));
+    assert!(matches!(sv_node.get("hit_rect"), Some(JsonValue::Null)));
+    let sv_rect = sv_node.get("rect").expect("sv rect");
+    let sv_y = sv_rect.get("y").and_then(JsonValue::as_u64).unwrap();
+    let sv_h = sv_rect.get("height").and_then(JsonValue::as_u64).unwrap();
+    assert_eq!(sv_h, 100);
+    let sv_style = sv_node.get("style").expect("sv style");
+    assert_eq!(
+        sv_style.get("bg").and_then(JsonValue::as_str),
+        Some("#1e293bff")
+    );
+    assert_eq!(sv_style.get("radius").and_then(JsonValue::as_u64), Some(40));
+    assert!(matches!(sv_style.get("size"), Some(JsonValue::Null)));
+    assert!(matches!(sv_style.get("weight"), Some(JsonValue::Null)));
+    assert!(matches!(sv_style.get("color"), Some(JsonValue::Null)));
+    assert!(matches!(sv_style.get("hover_bg"), Some(JsonValue::Null)));
+    let sv_paint = sv_node.get("paint").expect("sv paint");
+    assert_eq!(
+        sv_paint.get("background").and_then(JsonValue::as_str),
+        Some("#1e293bff")
+    );
+    assert!(matches!(
+        sv_paint.get("hover_background"),
+        Some(JsonValue::Null)
+    ));
+    let bg_expl = sv_doc.get("explanation").expect("explanation");
+    assert_eq!(
+        bg_expl
+            .get("source")
+            .and_then(|s| s.get("kind"))
+            .and_then(JsonValue::as_str),
+        Some("modifier")
+    );
+
+    // 3. Button wholly inside the rounded corner keeps a non-null plain-rectangle hit_rect.
+    let corner_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--viewport",
+        "400x300",
+        "--node",
+        "view[0].0",
+    ]);
+    let corner_node = corner_doc.get("node").expect("corner node");
+    let corner_rect = corner_node.get("rect").expect("corner rect");
+    let corner_hit = corner_node.get("hit_rect").expect("corner hit_rect");
+    assert!(
+        corner_hit == corner_rect,
+        "rounded-corner button hit_rect must stay non-null plain rect: {corner_hit} != {corner_rect}"
+    );
+
+    // 4. TextInput reports its value as `text` and unclipped hit_rect when inside the viewport.
+    let input_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--viewport",
+        "400x300",
+        "--node",
+        "view[0].1",
+    ]);
+    let input_node = input_doc.get("node").expect("input node");
+    assert_eq!(
+        input_node.get("tag").and_then(JsonValue::as_str),
+        Some("TextInput")
+    );
+    assert_eq!(
+        input_node.get("text").and_then(JsonValue::as_str),
+        Some("buy milk")
+    );
+    assert!(input_node.get("hit_rect") == input_node.get("rect"));
+
+    // 5. Partly clipped button reports its hit_rect intersected with the viewport.
+    let partly_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--viewport",
+        "400x300",
+        "--node",
+        "view[0].2",
+    ]);
+    let partly_node = partly_doc.get("node").expect("partly node");
+    let partly_rect = partly_node.get("rect").expect("partly rect");
+    let partly_hit = partly_node.get("hit_rect").expect("partly hit_rect");
+    assert_eq!(
+        partly_rect.get("y").and_then(JsonValue::as_u64),
+        Some(sv_y + 60)
+    );
+    assert_eq!(
+        partly_rect.get("height").and_then(JsonValue::as_u64),
+        Some(60)
+    );
+    assert_eq!(
+        partly_hit.get("x").and_then(JsonValue::as_u64),
+        partly_rect.get("x").and_then(JsonValue::as_u64)
+    );
+    assert_eq!(
+        partly_hit.get("y").and_then(JsonValue::as_u64),
+        partly_rect.get("y").and_then(JsonValue::as_u64)
+    );
+    assert_eq!(
+        partly_hit.get("width").and_then(JsonValue::as_u64),
+        partly_rect.get("width").and_then(JsonValue::as_u64)
+    );
+    assert_eq!(
+        partly_hit.get("height").and_then(JsonValue::as_u64),
+        Some(40)
+    );
+
+    // 6. Button wholly below the viewport reports hit_rect: null.
+    let below_doc = run_weft_json(&[
+        "snapshot",
+        entry_arg,
+        "--viewport",
+        "400x300",
+        "--node",
+        "view[0].3",
+    ]);
+    let below_node = below_doc.get("node").expect("below node");
+    assert!(
+        matches!(below_node.get("hit_rect"), Some(JsonValue::Null)),
+        "button below viewport must have null hit_rect: {below_node}"
+    );
+}

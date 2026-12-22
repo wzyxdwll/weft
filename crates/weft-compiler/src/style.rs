@@ -712,12 +712,14 @@ pub(crate) fn element_style(
                 entry.span,
             ));
         }
-        if matches!(kind, Some(BuiltinElement::Column | BuiltinElement::Row))
-            && (patch.size.is_some() || patch.weight.is_some() || patch.color.is_some())
+        if matches!(
+            kind,
+            Some(BuiltinElement::Column | BuiltinElement::Row | BuiltinElement::ScrollView)
+        ) && (patch.size.is_some() || patch.weight.is_some() || patch.color.is_some())
         {
             diagnostics.push(Diagnostic::coded(
                 "style.target",
-                "text styling requires Text or Button",
+                "text styling requires Text, Button, or TextInput",
                 entry.span,
             ));
         }

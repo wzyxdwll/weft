@@ -1,0 +1,4 @@
+paint fill_rounded_rect rect=(72.00,42.00,176.00,36.00) radius=6.00 color=#1e293bff
+paint stroke_rounded_rect rect=(72.50,42.50,175.00,35.00) radius=5.50 stroke_width=1.00 color=#475569ff
+paint draw_text_line rect=(80.00,50.00,160.00,20.00) offset_x=0.00 size=16.00 weight=regular color=#f8fafcff text="Buy milk"
+hit index=0 rect=(72.00,42.00,176.00,36.00) has_action=false

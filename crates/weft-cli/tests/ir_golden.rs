@@ -7,6 +7,8 @@ const CONTROL_FLOW_IR_GOLDEN: &str = include_str!("testdata/control_flow_ir.gold
 const CONTEXT_IR_GOLDEN: &str = include_str!("testdata/context_ir.golden");
 const LIFECYCLE_IR_GOLDEN: &str = include_str!("testdata/lifecycle_ir.golden");
 const THEMES_IR_GOLDEN: &str = include_str!("testdata/themes_ir.golden");
+const TEXT_INPUT_IR_GOLDEN: &str = include_str!("testdata/text_input_ir.golden");
+const SCROLL_VIEW_IR_GOLDEN: &str = include_str!("testdata/scroll_view_ir.golden");
 
 fn counter_entry_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/app.wf")
@@ -819,4 +821,149 @@ fn cli_ir_output_for_themes_matches_golden() {
     assert_eq!(&app_src[223..249], "provide fallback = current");
     assert_eq!(&app_src[252..267], "theme = current");
     assert_eq!(&app_src[570..582], "theme = skin");
+}
+
+#[test]
+fn cli_ir_output_for_text_input_matches_golden() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("weft_ir_text_input_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let _guard = TempDirGuard(dir.clone());
+    let entry = dir.join("app.wf");
+    let app_src = concat!(
+        "style field_box {\n",
+        "  bg: #1e293b\n",
+        "  color: #f8fafc\n",
+        "  size: 15\n",
+        "  radius: 6\n",
+        "  border: (1, #334155)\n",
+        "  padding_x: 10\n",
+        "  padding_y: 6\n",
+        "  bold: true\n",
+        "}\n",
+        "component App {\n",
+        "  state draft: string = \"\"\n",
+        "  state slot_draft: string = \"\"\n",
+        "  state submitted: int = 0\n",
+        "  view {\n",
+        "    Column {\n",
+        "      TextInput(draft, placeholder: \"Add task\", on_change: |next| { draft = next }, on_submit: { submitted = submitted + 1 })\n",
+        "      TextInput(bind: draft)\n",
+        "      TextInput(draft).use(field_box).grow(1)\n",
+        "      Forwarder(value: draft, on_edit: |v| { draft = v })\n",
+        "      Frame {\n",
+        "        TextInput(bind: slot_draft)\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+        "component Forwarder {\n",
+        "  prop value: string = \"\"\n",
+        "  prop on_edit: action(string)\n",
+        "  view {\n",
+        "    TextInput(value, on_change: on_edit)\n",
+        "  }\n",
+        "}\n",
+        "component Frame {\n",
+        "  view {\n",
+        "    Column {\n",
+        "      slot\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+    );
+    std::fs::write(&entry, app_src).expect("write app.wf");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .arg("ir")
+        .arg(&entry)
+        .output()
+        .expect("spawn weft binary");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "weft ir failed with stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let actual = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let expected = TEXT_INPUT_IR_GOLDEN.replace("\r\n", "\n");
+    if actual != expected {
+        panic!(
+            "text_input IR golden mismatch\n--- expected ---\n{expected}--- actual ---\n{actual}"
+        );
+    }
+    assert_eq!(&app_src[281..286], "draft");
+    assert_eq!(&app_src[301..311], "\"Add task\"");
+    assert_eq!(&app_src[407..418], "bind: draft");
+    assert_eq!(&app_src[413..418], "draft");
+    assert_eq!(&app_src[556..572], "bind: slot_draft");
+    assert_eq!(&app_src[562..572], "slot_draft");
+    assert_eq!(&app_src[714..721], "on_edit");
+}
+
+#[test]
+fn cli_ir_output_for_scroll_view_matches_golden() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("weft_ir_scroll_view_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let _guard = TempDirGuard(dir.clone());
+    let entry = dir.join("app.wf");
+    let app_src = concat!(
+        "style list_panel {\n",
+        "  bg: #0f172a\n",
+        "  radius: 10\n",
+        "  border: (1, #334155)\n",
+        "  grow: 1\n",
+        "}\n",
+        "component App {\n",
+        "  state draft: string = \"\"\n",
+        "  state pad: int = 8\n",
+        "  view {\n",
+        "    ScrollView(gap: 6, padding: pad, align: stretch, width: 320, height: 180).use(list_panel) {\n",
+        "      TextInput(bind: draft, placeholder: \"Add item\")\n",
+        "      Forwarder(value: draft, on_edit: |v| { draft = v })\n",
+        "      ScrollView(gap: 4) {\n",
+        "        Button(\"Item 1\")\n",
+        "        Button(\"Item 2\")\n",
+        "      }\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+        "component Forwarder {\n",
+        "  prop value: string = \"\"\n",
+        "  prop on_edit: action(string)\n",
+        "  view {\n",
+        "    TextInput(value, on_change: on_edit)\n",
+        "  }\n",
+        "}\n",
+    );
+    std::fs::write(&entry, app_src).expect("write app.wf");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .arg("ir")
+        .arg(&entry)
+        .output()
+        .expect("spawn weft binary");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "weft ir failed with stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let actual = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let expected = SCROLL_VIEW_IR_GOLDEN.replace("\r\n", "\n");
+    if actual != expected {
+        panic!(
+            "scroll_view IR golden mismatch\n--- expected ---\n{expected}--- actual ---\n{actual}"
+        );
+    }
+    assert_eq!(&app_src[177..189], "padding: pad");
+    assert_eq!(&app_src[266..277], "bind: draft");
+    assert_eq!(&app_src[292..302], "\"Add item\"");
+    assert_eq!(&app_src[384..385], "4");
+    assert_eq!(&app_src[579..586], "on_edit");
 }

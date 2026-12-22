@@ -1,22 +1,56 @@
 use std::fs;
-use std::io::Write;
+use std::io;
+use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use weft_engine::{
-    drive_window_redraw, FrameCoordinator, RedrawHost, ReloadUpdate, RenderStepOutcome, Revision,
+    drive_window_redraw, FakeTextQuery, FrameCoordinator, RedrawHost, ReloadUpdate,
+    RenderStepOutcome, Revision, TextQuery,
 };
 use weft_layout::Size;
 use weft_render::{Color, DisplayList, FontWeight, FrameStatus, PaintCommand};
 
-use crate::dev::{into_reload_update, DevError, ProjectWatch, WatchResult};
-use crate::tests::UniqueTempDir;
+use crate::dev::{into_reload_update, ProjectWatch, WatchResult};
+use crate::test_support::UniqueTempDir;
+use crate::LoadError;
 
-const COUNTER: &str = include_str!("../../../../examples/counter/app.wf");
-const STYLES: &str = include_str!("../../../../examples/counter/styles.wf");
+const COUNTER: &str = include_str!("../../../examples/counter/app.wf");
+const STYLES: &str = include_str!("../../../examples/counter/styles.wf");
 
 struct RecordingHost {
     status: FrameStatus,
     presented: DisplayList,
+}
+
+impl TextQuery for RecordingHost {
+    fn line_width(&mut self, text: &str, font_size: f32, weight: FontWeight) -> f32 {
+        FakeTextQuery.line_width(text, font_size, weight)
+    }
+
+    fn line_caret_x(&mut self, text: &str, font_size: f32, weight: FontWeight, byte: usize) -> f32 {
+        FakeTextQuery.line_caret_x(text, font_size, weight, byte)
+    }
+
+    fn line_boundary_at(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        x: f32,
+    ) -> Option<usize> {
+        FakeTextQuery.line_boundary_at(text, font_size, weight, x)
+    }
+
+    fn line_spans(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        range: Range<usize>,
+    ) -> Vec<(f32, f32)> {
+        FakeTextQuery.line_spans(text, font_size, weight, range)
+    }
 }
 
 impl RedrawHost for RecordingHost {
@@ -61,8 +95,8 @@ fn click(coordinator: &mut FrameCoordinator, button: usize) {
         f64::from(rect.y + rect.height / 2.0),
         1.0,
     );
-    coordinator.on_mouse_pressed_at_scale(1.0);
     let mut errors = Vec::new();
+    coordinator.on_mouse_pressed_at_scale(1.0, &mut FakeTextQuery, &mut errors);
     assert!(coordinator.on_mouse_released_at_scale(1.0, &mut errors));
     assert!(errors.is_empty());
 }
@@ -72,8 +106,13 @@ fn assert_count(frame: &DisplayList, value: i64) {
         format!("Count: {value}"),
         format!("Doubled: {}  |  Step: 1", value * 2),
     ] {
-        assert!(frame.commands().iter().any(|command|
-            matches!(command, PaintCommand::DrawText { text, .. } if **text == expected)), "{expected}");
+        assert!(
+            frame.commands().iter().any(|command| matches!(
+                command,
+                PaintCommand::DrawText { text, .. } if **text == expected
+            )),
+            "{expected}"
+        );
     }
 }
 
@@ -116,15 +155,52 @@ fn replays_counter_across_import_edit_invalid_save_and_repair() {
 fn dev_error_delivered_during_layout_reports_once_and_keeps_committed_component() {
     struct SaveErrorDuringLayout {
         pending_result: Option<WatchResult>,
+        reload_diagnostics: Vec<u8>,
         submissions: usize,
         last_presented: DisplayList,
     }
 
+    impl TextQuery for SaveErrorDuringLayout {
+        fn line_width(&mut self, text: &str, font_size: f32, weight: FontWeight) -> f32 {
+            FakeTextQuery.line_width(text, font_size, weight)
+        }
+
+        fn line_caret_x(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            weight: FontWeight,
+            byte: usize,
+        ) -> f32 {
+            FakeTextQuery.line_caret_x(text, font_size, weight, byte)
+        }
+
+        fn line_boundary_at(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            weight: FontWeight,
+            x: f32,
+        ) -> Option<usize> {
+            FakeTextQuery.line_boundary_at(text, font_size, weight, x)
+        }
+
+        fn line_spans(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            weight: FontWeight,
+            range: Range<usize>,
+        ) -> Vec<(f32, f32)> {
+            FakeTextQuery.line_spans(text, font_size, weight, range)
+        }
+    }
+
     impl RedrawHost for SaveErrorDuringLayout {
-        fn take_reload(&mut self, diagnostics: &mut impl Write) -> Option<ReloadUpdate> {
+        fn take_reload(&mut self) -> Option<ReloadUpdate> {
             self.pending_result
                 .take()
-                .map(|result| into_reload_update(result, diagnostics))
+                .map(|result| into_reload_update(result, &mut self.reload_diagnostics))
         }
 
         fn poll_device_health(&mut self) -> Result<bool, String> {
@@ -167,7 +243,11 @@ fn dev_error_delivered_during_layout_reports_once_and_keeps_committed_component(
     assert!(coordinator.has_pending_reload());
 
     let mut host = SaveErrorDuringLayout {
-        pending_result: Some(Err(DevError::Message("invalid latest save".into()))),
+        pending_result: Some(Err(LoadError::Unreadable {
+            path: PathBuf::from("entry.wf"),
+            error: io::Error::other("invalid latest save"),
+        })),
+        reload_diagnostics: Vec::new(),
         submissions: 0,
         last_presented: DisplayList::default(),
     };
@@ -175,7 +255,11 @@ fn dev_error_delivered_during_layout_reports_once_and_keeps_committed_component(
     let (outcome, _) =
         drive_window_redraw(&mut coordinator, 1.0, 560, 380, &mut host, &mut diagnostics);
 
-    assert_eq!(diagnostics, b"error: invalid latest save\n");
+    assert!(diagnostics.is_empty());
+    assert_eq!(
+        host.reload_diagnostics,
+        b"error: failed to read `entry.wf`: invalid latest save\n"
+    );
     assert_eq!(host.submissions, 0);
     assert_eq!(outcome, RenderStepOutcome::Continue { needs_redraw: true });
     assert_eq!(coordinator.component_name(), "Committed");
@@ -183,7 +267,11 @@ fn dev_error_delivered_during_layout_reports_once_and_keeps_committed_component(
 
     let (next_outcome, _) =
         drive_window_redraw(&mut coordinator, 1.0, 560, 380, &mut host, &mut diagnostics);
-    assert_eq!(diagnostics, b"error: invalid latest save\n");
+    assert!(diagnostics.is_empty());
+    assert_eq!(
+        host.reload_diagnostics,
+        b"error: failed to read `entry.wf`: invalid latest save\n"
+    );
     assert_eq!(host.submissions, 1);
     assert_eq!(
         next_outcome,

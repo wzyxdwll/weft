@@ -14,9 +14,9 @@ use weft_layout::{Rect, Size};
 use weft_render::{run_with_suppressed_panic_hook, FontWeight, TextEngine};
 use weft_syntax::Rgba8;
 
-use super::{INITIAL_WINDOW_LOGICAL_HEIGHT, INITIAL_WINDOW_LOGICAL_WIDTH};
 use crate::args::SnapshotOptions;
 use crate::json::{path_text, span_json, Quoted, SCHEMA_VERSION};
+use weft_host::DEFAULT_INNER_SIZE;
 
 fn text_json(node: PreparedNode<'_>) -> String {
     node.label_text()
@@ -58,6 +58,7 @@ fn opt_token_json(token: Option<ThemeToken>) -> String {
 fn explanation_token_json(node: PreparedNode<'_>, property: StyleProperty) -> String {
     let style = node.unresolved_style();
     let is_button = node.button_index().is_some();
+    let is_text_input = node.is_text_input();
     let is_label = node.label_text().is_some();
     let length_token = |len: Option<NodeLength>, default: Option<ThemeToken>| match len {
         Some(NodeLength::Token(token)) => opt_token_json(Some(token)),
@@ -77,15 +78,24 @@ fn explanation_token_json(node: PreparedNode<'_>, property: StyleProperty) -> St
     match property.name() {
         "padding_x" => length_token(
             style.padding_x(),
-            is_button.then_some(ThemeToken::ButtonPadding),
+            (is_button || is_text_input).then_some(ThemeToken::ButtonPadding),
         ),
         "padding_y" => length_token(
             style.padding_y(),
-            is_button.then_some(ThemeToken::ButtonPadding),
+            (is_button || is_text_input).then_some(ThemeToken::ButtonPadding),
         ),
         "width" => length_token(style.width(), None),
         "height" => length_token(style.height(), None),
-        "bg" => color_token(style.bg(), is_button.then_some(ThemeToken::ButtonBg)),
+        "bg" => color_token(
+            style.bg(),
+            if is_button {
+                Some(ThemeToken::ButtonBg)
+            } else if is_text_input {
+                Some(ThemeToken::Surface)
+            } else {
+                None
+            },
+        ),
         "hover_bg" => match style.hover_bg() {
             Some(StyleColor::Token(token)) => opt_token_json(Some(token)),
             Some(StyleColor::Literal(_)) => "null".into(),
@@ -98,7 +108,7 @@ fn explanation_token_json(node: PreparedNode<'_>, property: StyleProperty) -> St
         },
         "radius" => number_token(
             style.radius(),
-            is_button.then_some(ThemeToken::ButtonRadius),
+            (is_button || is_text_input).then_some(ThemeToken::ButtonRadius),
         ),
         "border" => match style.border() {
             Some(border) => {
@@ -120,6 +130,7 @@ fn explanation_token_json(node: PreparedNode<'_>, property: StyleProperty) -> St
                     )
                 }
             }
+            None if is_text_input => r#"{"width":null,"color":"border"}"#.into(),
             None => "null".into(),
         },
         "size" => length_token(style.size(), is_label.then_some(ThemeToken::FontSize)),
@@ -247,8 +258,8 @@ pub(crate) fn capture(
 ) -> Result<String, Failure> {
     let comp_name = program.component(component_id).name().to_owned();
     let viewport = options.viewport.unwrap_or(Size {
-        width: INITIAL_WINDOW_LOGICAL_WIDTH as f32,
-        height: INITIAL_WINDOW_LOGICAL_HEIGHT as f32,
+        width: DEFAULT_INNER_SIZE.0 as f32,
+        height: DEFAULT_INNER_SIZE.1 as f32,
     });
     let mut live = LiveComponent::new(Arc::clone(&program), component_id)?;
     let frame = run_with_suppressed_panic_hook("unable to build snapshot", || {
@@ -296,8 +307,10 @@ pub(crate) fn capture(
                 r#","rect":{},"content_rect":{},"hit_rect":{},"style":{}"#,
                 rect_json(rect),
                 rect_json(content_rect),
-                node.button_index()
-                    .map_or_else(|| "null".into(), |_| rect_json(rect)),
+                match node.hit_rect()? {
+                    Some(hit_rect) => rect_json(hit_rect),
+                    None => "null".into(),
+                },
                 style_json(node)
             )
             .expect("writing to a String");

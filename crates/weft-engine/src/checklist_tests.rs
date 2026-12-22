@@ -3,6 +3,7 @@
 //! showing completed items, reactive context propagation across component levels, light/dark theme
 //! switching, `option<Task>` selection, and width-aware title wrapping.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,6 +13,7 @@ use weft_render::{Color, DisplayList, FontWeight, FrameStatus, PaintCommand};
 
 use crate::baseline_tests::fake_measure;
 use crate::coordinator::{drive_window_redraw, FrameCoordinator, RedrawHost, RenderStepOutcome};
+use crate::input::{FakeTextQuery, TextQuery};
 use crate::live::LiveComponent;
 
 const CHECKLIST_APP: &str = include_str!("../../../examples/checklist/app.wf");
@@ -32,6 +34,36 @@ impl CaptureHost {
             list: DisplayList::default(),
             background: Color::from_rgba8([0, 0, 0, 0]),
         }
+    }
+}
+
+impl TextQuery for CaptureHost {
+    fn line_width(&mut self, text: &str, font_size: f32, weight: FontWeight) -> f32 {
+        FakeTextQuery.line_width(text, font_size, weight)
+    }
+
+    fn line_caret_x(&mut self, text: &str, font_size: f32, weight: FontWeight, byte: usize) -> f32 {
+        FakeTextQuery.line_caret_x(text, font_size, weight, byte)
+    }
+
+    fn line_boundary_at(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        x: f32,
+    ) -> Option<usize> {
+        FakeTextQuery.line_boundary_at(text, font_size, weight, x)
+    }
+
+    fn line_spans(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        range: Range<usize>,
+    ) -> Vec<(f32, f32)> {
+        FakeTextQuery.line_spans(text, font_size, weight, range)
     }
 }
 
@@ -527,7 +559,10 @@ fn checklist_long_title_wraps_taller_at_narrow_viewport() {
             PaintCommand::FillRoundedRect { rect, .. }
             | PaintCommand::StrokeRoundedRect { rect, .. }
             | PaintCommand::FillRoundedBorder { rect, .. }
-            | PaintCommand::DrawText { rect, .. } => *rect,
+            | PaintCommand::DrawText { rect, .. }
+            | PaintCommand::DrawTextLine { rect, .. }
+            | PaintCommand::PushClip { rect, .. } => *rect,
+            PaintCommand::PopClip => continue,
         };
         assert!(
             rect.x >= panel_rect.x

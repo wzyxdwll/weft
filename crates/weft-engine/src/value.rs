@@ -525,6 +525,17 @@ impl StringMemoryBudget {
         val: Value,
         old_slot_ref: Option<&ExclusiveSlotRef>,
     ) -> Result<Value, EvalError> {
+        self.try_commit_retained_value(val, old_slot_ref)
+            .map_err(|(_, err)| err)
+    }
+
+    /// Like [`Self::commit_retained_value`], returning the untouched candidate value alongside
+    /// the error when a budget check fails so quota-reclaim callers can retry without cloning.
+    pub(crate) fn try_commit_retained_value(
+        &self,
+        val: Value,
+        old_slot_ref: Option<&ExclusiveSlotRef>,
+    ) -> Result<Value, (Value, EvalError)> {
         match val {
             Value::String(s) => {
                 if s.tracker.is_some() || s.as_str().is_empty() {
@@ -535,18 +546,28 @@ impl StringMemoryBudget {
                 });
                 let generation_credit =
                     old_slot_ref.map_or(0, ExclusiveSlotRef::exclusive_reclaimable_bytes);
-                self.check_retained_len(s.as_str().len(), instance_credit, generation_credit)?;
+                if let Err(err) =
+                    self.check_retained_len(s.as_str().len(), instance_credit, generation_credit)
+                {
+                    return Err((Value::String(s), err));
+                }
                 Ok(Value::String(self.retain_string(s)))
             }
             Value::List(_) | Value::Record(_) | Value::Some(_) => {
                 let mut needed = Retention::default();
-                self.measure(&val, &mut needed)?;
+                if let Err(err) = self.measure(&val, &mut needed) {
+                    return Err((val, err));
+                }
                 match self.retained().checked_add(needed.bytes) {
                     Some(total) if total <= self.max_total_bytes => {}
-                    _ => return Err(self.retained_quota_error()),
+                    _ => return Err((val, self.retained_quota_error())),
                 }
-                self.generation.check_string_bytes(needed.bytes, 0)?;
-                self.generation.check_cells(needed.cells)?;
+                if let Err(err) = self.generation.check_string_bytes(needed.bytes, 0) {
+                    return Err((val, err));
+                }
+                if let Err(err) = self.generation.check_cells(needed.cells) {
+                    return Err((val, err));
+                }
                 Ok(self.retain(val))
             }
             Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Theme(_) | Value::None => {

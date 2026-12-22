@@ -65,7 +65,7 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 六项均已实现，并在 Windows x64 上通过本地验证矩阵。引擎抽离后，原生 `run` 与 `dev` 冒烟测试已在 Windows x64（AMD Radeon 显卡，Vulkan 后端）上通过。合并结果 `451a41a` 已通过上述四项 CI。[M2.5 CI](https://github.com/wzyxdwll/weft/actions/runs/47053541219)
 
 ### M3a — 组件组合、控制流与宿主契约 ✅
-- [x] **宿主 API 与类型系统 RFC**：[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) 定义宿主契约与类型系统扩展；M3a 实现了 `props`、回调、`list`、`record` 与根组件 prop 默认值，`option<T>` 值已在 M3b 实现，宿主事件规划于 M3c
+- [x] **宿主 API 与类型系统 RFC**：[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) 定义宿主契约与类型系统扩展；M3a 实现了 `props`、回调、`list`、`record` 与根组件 prop 默认值，`option<T>` 值已在 M3b 实现，宿主事件已在 M3c 实现
 - [x] **实例身份**：跨组件树、控制流、更新与热重载的稳定实例身份（[RFC 0007](docs/rfcs/0007-components-and-control-flow.md)）
 - [x] **响应式运行时 RFC**：响应式所有权作用域、带世代校验的槽位回收与按需相等性截断（[RFC 0005](docs/rfcs/0005-reactive-scopes.md)）
 - [x] **组件组合与插槽**：子 `component` 调用、响应式 `prop` 传递、回调绑定，以及默认、具名与转发**插槽（`slot`）**（[RFC 0007](docs/rfcs/0007-components-and-control-flow.md)）
@@ -83,11 +83,13 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 四项均已实现，并在 Windows x64 上通过本地验证矩阵。计数器与清单示例的原生 `run` 与 `dev` 冒烟测试（包括清单的主题切换和把窗口缩窄到 360 逻辑像素）已在 Windows x64（NVIDIA GeForce RTX 3080 Laptop GPU，Vulkan 后端）上通过。合并结果 `eb11e91` 已通过上述四项 CI。[M3b CI](https://github.com/wzyxdwll/weft/actions/runs/48006178086)
 
 ### M3c — 交互、输入、滚动与宿主桥接
-- [ ] **宿主事件**：已绑定根组件 `action` prop 的宿主事件投递（[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md)）
-- [ ] **焦点与键盘激活**：交互控件的焦点管理与键盘激活
-- [ ] **基础输入与滚动原语**：基础单行 `TextInput`（键盘输入、光标、退格及 IME preedit/commit；完整原生中文 IME 留在 M5）与基础 `ScrollView`（绘制与命中测试裁剪 + 滚轮滚动），支撑真实交互应用
-- [ ] **嵌入 API 与宿主异步数据桥接**：带宿主事件的公开嵌入 API，以及线程安全的 Host ↔ UI 通道，支持流式推送、`Loading / Ready / Error` 状态与取消
-- [ ] **验收标准**：做出带亮暗主题切换、可键盘新增条目、可滚动列表和异步持久化的 Todo 桌面应用
+- [x] **宿主事件**：已绑定根组件 `action` prop 的宿主事件投递（[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md)、[RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md)）
+- [x] **焦点与键盘激活**：交互控件的焦点管理、带焦点环的线性 Tab / Shift+Tab 导航、Escape 清除焦点以及 Enter/Space 键盘激活（[RFC 0011](docs/rfcs/0011-focus-keyboard-textinput-scrollview.md)）
+- [x] **基础输入与滚动原语**：受控单行 `TextInput` 及 `bind:` 语法糖（键盘输入、光标、Backspace/Delete 及行内 IME preedit/commit；富文本编辑与覆盖预编辑区间的候选框定位留在 M5）与垂直 `ScrollView`（绘制与圆角命中测试裁剪、滚轮滚动及 Tab 滚入视口）（[RFC 0011](docs/rfcs/0011-focus-keyboard-textinput-scrollview.md)）
+- [x] **嵌入 API 与宿主异步数据桥接**：实验性公开 `weft-host` 嵌入 API（`Program`、`App`、`AppHandle`、`Context`），提供宿主事件与线程安全写入/补丁队列；异步任务状态与取消通过普通根 `prop` 和事件表达（[RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md)）
+- [x] **验收标准**：带亮暗主题切换、可键盘新增条目、滚动长列表、切换完成状态并异步持久化的 Todo 桌面应用（`examples/todo/` 与宿主 `crates/weft-host/examples/todo.rs`）
+
+五项均已实现，并在 Windows x64 上通过本地验证矩阵。原生冒烟测试已在 Windows x64（NVIDIA GeForce RTX 3080 Laptop GPU，Vulkan 后端）上通过：计数器与清单示例的 `run` 与 `dev`，以及 Todo 示例的文本输入、编辑键、微软拼音组字、键盘导航、滚轮滚动、主题切换、重启后的持久化与 `--watch` 重载。M3c 的 CI 尚待运行；合并结果通过 CI 后再将本里程碑标为完成。
 
 ---
 
@@ -103,8 +105,8 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 
 ### M5 — 完整事件系统、原生中文 IME 与桌面系统集成
 - [ ] **事件传播**：捕获/冒泡、`stop_propagation` 与**指针捕获（Pointer Capture）**
-- [ ] **富文本输入与原生 IME**：焦点树、Tab 导航、全局/局部快捷键、双击/三击选词选行、多行文本编辑（光标/选区/撤销重做/剪贴板）与 **Windows / macOS 原生中文 IME 候选框跟随**
-- [ ] **滚轮与拖拽**：触控板平滑滚动与捏合缩放、应用内 Drag & Drop 与 **OS 外部文件拖入**
+- [ ] **富文本输入与原生 IME**：焦点树（作用域与自定义顺序）、全局/局部快捷键、选区（含双击/三击选词选行）、剪贴板、撤销/重做、多行文本编辑、字素簇（grapheme cluster）光标移动与完整双向文本编辑，以及 **Windows / macOS 原生中文 IME 候选框覆盖预编辑区间定位**
+- [ ] **滚轮与拖拽**：触控板平滑滚动、按手势链式滚动、滚动条、键盘滚动、捏合缩放、应用内 Drag & Drop 与 **OS 外部文件拖入**
 - [ ] **原生系统能力**：无边框自定义标题栏（CSD 兼容 Windows 贴靠）、多窗口共享状态、系统托盘、原生菜单栏、原生文件对话框与系统通知
 - [ ] **验收标准**：带自定义标题栏、快捷键、中文输入法搜索框、文件拖入与多窗口联动的桌面工具原型
 
