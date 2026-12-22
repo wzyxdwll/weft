@@ -82,14 +82,14 @@ All six items are implemented and pass the local validation matrix on Windows x6
 
 All four items are implemented and pass the local validation matrix on Windows x64. The native `run` and `dev` smoke tests of the counter and the checklist, including the checklist's theme switch and a window narrowed to 360 logical pixels, passed on Windows x64 with an NVIDIA GeForce RTX 3080 Laptop GPU on Vulkan. The same four CI jobs passed on the merged result at `eb11e91`. [M3b CI](https://github.com/wzyxdwll/weft/actions/runs/48006178086)
 
-### M3c — Interaction, Input, Scroll & Host Bridge
+### M3c — Interaction, Input, Scroll & Host Bridge ✅
 - [x] **Host Events**: Host event delivery for bound root `action` props ([RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md), [RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md))
 - [x] **Focus & Keyboard Activation**: Focus handling, linear Tab / Shift+Tab traversal with a focus ring, Escape blur, and Enter/Space keyboard activation for interactive controls ([RFC 0011](docs/rfcs/0011-focus-keyboard-textinput-scrollview.md))
 - [x] **Essential Input & Scroll Primitives**: Controlled single-line `TextInput` with `bind:` sugar (keyboard entry, caret, Backspace/Delete, and inline IME preedit/commit; full rich editing and preedit-span candidate positioning stay in M5) and vertical `ScrollView` (paint and rounded hit-test clipping, wheel scrolling, and scrolling into view on Tab) ([RFC 0011](docs/rfcs/0011-focus-keyboard-textinput-scrollview.md))
 - [x] **Embedding API & Host Async Data Bridge**: Experimental public `weft-host` embedding API (`Program`, `App`, `AppHandle`, `Context`) with host events and a thread-safe write/patch queue; async task states and cancellation are expressed through ordinary root props and events ([RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md))
 - [x] **Definition of Done**: A light/dark-themed Todo desktop app (`examples/todo/` hosted by `crates/weft-host/examples/todo.rs`) that types new items, scrolls long lists, toggles completion, and persists asynchronously
 
-All five items are implemented and pass the local validation matrix on Windows x64. The native smoke tests passed on Windows x64 with an NVIDIA GeForce RTX 3080 Laptop GPU on Vulkan: `run` and `dev` of the counter and the checklist, and the Todo example's typing, editing keys, Microsoft Pinyin composition, keyboard navigation, wheel scrolling, theme switch, persistence across a restart and `--watch` reloads. CI for M3c is pending; the milestone is marked complete when CI passes on the merged result.
+All five items are implemented and pass the local validation matrix on Windows x64. The native smoke tests passed on Windows x64 with an NVIDIA GeForce RTX 3080 Laptop GPU on Vulkan: `run` and `dev` of the counter and the checklist, and the Todo example's typing, editing keys, Microsoft Pinyin composition, keyboard navigation, wheel scrolling, theme switch, persistence across a restart and `--watch` reloads. The same four CI jobs passed on the merged result at `ba91e47`. [M3c CI](https://github.com/wzyxdwll/weft/actions/runs/50969292009)
 
 ---
 

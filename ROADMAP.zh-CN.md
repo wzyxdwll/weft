@@ -82,14 +82,14 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 
 四项均已实现，并在 Windows x64 上通过本地验证矩阵。计数器与清单示例的原生 `run` 与 `dev` 冒烟测试（包括清单的主题切换和把窗口缩窄到 360 逻辑像素）已在 Windows x64（NVIDIA GeForce RTX 3080 Laptop GPU，Vulkan 后端）上通过。合并结果 `eb11e91` 已通过上述四项 CI。[M3b CI](https://github.com/wzyxdwll/weft/actions/runs/48006178086)
 
-### M3c — 交互、输入、滚动与宿主桥接
+### M3c — 交互、输入、滚动与宿主桥接 ✅
 - [x] **宿主事件**：已绑定根组件 `action` prop 的宿主事件投递（[RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md)、[RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md)）
 - [x] **焦点与键盘激活**：交互控件的焦点管理、带焦点环的线性 Tab / Shift+Tab 导航、Escape 清除焦点以及 Enter/Space 键盘激活（[RFC 0011](docs/rfcs/0011-focus-keyboard-textinput-scrollview.md)）
 - [x] **基础输入与滚动原语**：受控单行 `TextInput` 及 `bind:` 语法糖（键盘输入、光标、Backspace/Delete 及行内 IME preedit/commit；富文本编辑与覆盖预编辑区间的候选框定位留在 M5）与垂直 `ScrollView`（绘制与圆角命中测试裁剪、滚轮滚动及 Tab 滚入视口）（[RFC 0011](docs/rfcs/0011-focus-keyboard-textinput-scrollview.md)）
 - [x] **嵌入 API 与宿主异步数据桥接**：实验性公开 `weft-host` 嵌入 API（`Program`、`App`、`AppHandle`、`Context`），提供宿主事件与线程安全写入/补丁队列；异步任务状态与取消通过普通根 `prop` 和事件表达（[RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md)）
 - [x] **验收标准**：带亮暗主题切换、可键盘新增条目、滚动长列表、切换完成状态并异步持久化的 Todo 桌面应用（`examples/todo/` 与宿主 `crates/weft-host/examples/todo.rs`）
 
-五项均已实现，并在 Windows x64 上通过本地验证矩阵。原生冒烟测试已在 Windows x64（NVIDIA GeForce RTX 3080 Laptop GPU，Vulkan 后端）上通过：计数器与清单示例的 `run` 与 `dev`，以及 Todo 示例的文本输入、编辑键、微软拼音组字、键盘导航、滚轮滚动、主题切换、重启后的持久化与 `--watch` 重载。M3c 的 CI 尚待运行；合并结果通过 CI 后再将本里程碑标为完成。
+五项均已实现，并在 Windows x64 上通过本地验证矩阵。原生冒烟测试已在 Windows x64（NVIDIA GeForce RTX 3080 Laptop GPU，Vulkan 后端）上通过：计数器与清单示例的 `run` 与 `dev`，以及 Todo 示例的文本输入、编辑键、微软拼音组字、键盘导航、滚轮滚动、主题切换、重启后的持久化与 `--watch` 重载。合并结果 `ba91e47` 已通过上述四项 CI。[M3c CI](https://github.com/wzyxdwll/weft/actions/runs/50969292009)
 
 ---
 
