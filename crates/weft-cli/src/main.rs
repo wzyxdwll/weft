@@ -1,12 +1,10 @@
-mod app;
 mod args;
-mod dev;
 mod json;
+mod snapshot;
 
 use args::Command;
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 #[cfg(test)]
@@ -16,11 +14,10 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use weft_compiler::program::ComponentId;
-use weft_compiler::{
-    analyze_entry, analyze_entry_with_style_sources, ExecutableProgram, FileResolver,
-};
-use weft_syntax::{parse, Span};
+use weft_compiler::{analyze_entry, analyze_entry_with_style_sources, FileResolver};
+use weft_syntax::parse;
+#[cfg(test)]
+use weft_syntax::Span;
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = env::args_os().collect();
@@ -53,17 +50,57 @@ fn write_line_safe(writer: &mut impl Write, text: &str) -> io::Result<()> {
 }
 
 fn run_cli(args: &[OsString], stdout: &mut impl Write, stderr: &mut impl Write) -> ExitCode {
-    run_cli_with_runner(args, stdout, stderr, app::run_component)
+    run_cli_with_runner(args, stdout, stderr, run_program_with_host)
+}
+
+fn run_program_with_host(program: weft_host::Program) -> Result<(), weft_host::Error> {
+    let mut app = weft_host::App::new(program);
+    app.exit_on_escape(true);
+    app.run()
+}
+
+fn report_run_load_error(stderr: &mut impl Write, error: &weft_host::Error) {
+    match error {
+        weft_host::Error::Load(weft_host::LoadError::Diagnostics(diags)) => {
+            let _ = diags.write_text(stderr);
+        }
+        weft_host::Error::Load(load_err) => {
+            let _ = write_line_safe(stderr, &format!("error: {load_err}"));
+        }
+        other => {
+            let _ = write_line_safe(stderr, &format!("error: {other}"));
+        }
+    }
+}
+
+fn report_dev_load_error(stderr: &mut impl Write, error: &weft_host::Error) {
+    match error {
+        weft_host::Error::Load(weft_host::LoadError::Diagnostics(diags)) => {
+            let _ = diags.write_text(stderr);
+        }
+        weft_host::Error::Load(load_err) => {
+            let _ = write_line_safe(
+                stderr,
+                &format!("error: {}", sanitize_single_line(&load_err.to_string())),
+            );
+        }
+        other => {
+            let _ = write_line_safe(
+                stderr,
+                &format!("error: {}", sanitize_single_line(&other.to_string())),
+            );
+        }
+    }
 }
 
 fn run_cli_with_runner<F>(
     args: &[OsString],
     stdout: &mut impl Write,
     stderr: &mut impl Write,
-    run_component: F,
+    run_program: F,
 ) -> ExitCode
 where
-    F: FnOnce(Arc<ExecutableProgram>, ComponentId) -> Result<(), String>,
+    F: FnOnce(weft_host::Program) -> Result<(), weft_host::Error>,
 {
     let invocation = match args::parse(args) {
         Ok(options) => options,
@@ -75,17 +112,38 @@ where
     };
     let command = invocation.command;
     let path = invocation.path;
-    if command == Command::Dev {
-        let (watch, revision) = dev::ProjectWatch::load(path);
-        let result = revision
-            .and_then(|program| app::run_dev(program, watch).map_err(dev::DevError::Message));
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
+    if command == Command::Run {
+        let program = match weft_host::Program::load(path) {
+            Ok(program) => program,
             Err(error) => {
-                error.report(stderr);
-                ExitCode::FAILURE
+                report_run_load_error(stderr, &error);
+                return ExitCode::FAILURE;
             }
         };
+        if let Err(err) = run_program(program) {
+            let single_line = sanitize_single_line(&format!("runtime error: {err}"));
+            let _ = write_line_safe(stderr, &single_line);
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+    if command == Command::Dev {
+        let program = match weft_host::Program::load(path) {
+            Ok(program) => program,
+            Err(error) => {
+                report_dev_load_error(stderr, &error);
+                return ExitCode::FAILURE;
+            }
+        };
+        let mut app = weft_host::App::new(program);
+        app.watch_sources();
+        app.exit_on_escape(true);
+        if let Err(err) = app.run() {
+            let single_line = sanitize_single_line(&format!("error: {err}"));
+            let _ = write_line_safe(stderr, &single_line);
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
     }
     let read_error = |stdout: &mut _, stderr: &mut _, err: io::Error| {
         if invocation.json {
@@ -143,7 +201,7 @@ where
         );
     }
     match command {
-        Command::Dev => unreachable!("dev uses a tracked resolver at startup"),
+        Command::Dev => unreachable!("dev uses weft_host::Program::load at startup"),
         Command::Ast => ExitCode::SUCCESS,
         Command::Ir => {
             let Some(program) = analysis.program.as_ref() else {
@@ -181,54 +239,33 @@ where
         Command::Snapshot => {
             let result = match analysis.program {
                 Some(program) => match program.runnable_component() {
-                    Some(component) => app::snapshot::capture(
+                    Some(component) => snapshot::capture(
                         Arc::new(program),
                         component,
                         files.entry(),
                         &invocation.snapshot,
                         style_sources.as_ref(),
                     ),
-                    None => Err(app::snapshot::Failure(
+                    None => Err(snapshot::Failure(
                         "snapshot.component",
                         "no component in entry module".into(),
                     )),
                 },
-                None => Err(app::snapshot::Failure(
+                None => Err(snapshot::Failure(
                     "snapshot.frame",
                     format!("validated program missing for `{}`", path.display()),
                 )),
             };
             match result {
                 Ok(report) => json_status(write_line_safe(stdout, &report), stderr, true),
-                Err(app::snapshot::Failure(code, message)) => json_status(
+                Err(snapshot::Failure(code, message)) => json_status(
                     json::error(stdout, code, files.entry(), &message),
                     stderr,
                     false,
                 ),
             }
         }
-        Command::Run => {
-            let Some(program) = analysis.program else {
-                let _ = write_line_safe(
-                    stderr,
-                    &format!("error: validated program missing for `{}`", path.display()),
-                );
-                return ExitCode::FAILURE;
-            };
-            let Some(component) = program.runnable_component() else {
-                let _ = write_line_safe(
-                    stderr,
-                    &format!("error: no component found in `{}`", path.display()),
-                );
-                return ExitCode::FAILURE;
-            };
-            if let Err(err) = run_component(Arc::new(program), component) {
-                let single_line = sanitize_single_line(&format!("runtime error: {err}"));
-                let _ = write_line_safe(stderr, &single_line);
-                return ExitCode::FAILURE;
-            }
-            ExitCode::SUCCESS
-        }
+        Command::Run => unreachable!("run uses weft_host::Program::load at startup"),
     }
 }
 
@@ -246,84 +283,6 @@ fn json_status(output: io::Result<()>, stderr: &mut impl Write, success: bool) -
     }
 }
 
-struct LineIndex {
-    line_starts: Vec<usize>,
-}
-
-impl LineIndex {
-    fn new(src: &str) -> Self {
-        let mut line_starts = vec![0];
-        let bytes = src.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\r' => {
-                    if bytes.get(i + 1) == Some(&b'\n') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    line_starts.push(i);
-                }
-                b'\n' => {
-                    i += 1;
-                    line_starts.push(i);
-                }
-                _ => i += 1,
-            }
-        }
-        Self { line_starts }
-    }
-
-    fn line_col(&self, src: &str, offset: usize) -> Option<(usize, usize)> {
-        if offset > src.len() {
-            return None;
-        }
-        let mut safe_offset = offset;
-        while safe_offset > 0 && !src.is_char_boundary(safe_offset) {
-            safe_offset -= 1;
-        }
-        let line_idx = self
-            .line_starts
-            .partition_point(|&start| start <= safe_offset)
-            .saturating_sub(1);
-        let line_start = self.line_starts[line_idx];
-        let col = src[line_start..safe_offset].chars().count() + 1;
-        Some((line_idx + 1, col))
-    }
-}
-
-/// Resolve a root-relative diagnostic module path to a user-openable path derived from
-/// the entry argument as typed (never exposing the canonical root).
-fn display_diagnostic_path<'a>(
-    typed_entry: &'a Path,
-    entry_id: &Path,
-    file: &Path,
-) -> Cow<'a, Path> {
-    if file == entry_id {
-        return Cow::Borrowed(typed_entry);
-    }
-    match typed_entry.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => Cow::Owned(parent.join(file)),
-        _ => Cow::Owned(file.to_path_buf()),
-    }
-}
-
-fn format_text_diagnostic(
-    path: &Path,
-    code: &str,
-    span: Option<Span>,
-    message: &str,
-    source: Option<(&str, &LineIndex)>,
-) -> String {
-    if let (Some(span), Some((src, index))) = (span, source) {
-        if let Some((line, col)) = index.line_col(src, span.start) {
-            return format!("{}:{line}:{col}: error[{code}]: {message}", path.display());
-        }
-    }
-    format!("{}: error[{code}]: {message}", path.display())
-}
-
 fn report_diagnostics(
     diagnostics: &[weft_syntax::Diagnostic],
     sources: &BTreeMap<Arc<Path>, Arc<str>>,
@@ -331,25 +290,7 @@ fn report_diagnostics(
     entry_id: &Path,
     stderr: &mut impl Write,
 ) -> ExitCode {
-    let mut line_indices: HashMap<&Path, LineIndex> = HashMap::new();
-    for diag in diagnostics {
-        let file = diag.file.as_deref().unwrap_or(entry_id);
-        let source = sources.get(file).map(|src| {
-            let index = line_indices
-                .entry(file)
-                .or_insert_with(|| LineIndex::new(src));
-            (src.as_ref(), &*index)
-        });
-        let display_path = display_diagnostic_path(typed_entry, entry_id, file);
-        let line = format_text_diagnostic(
-            &display_path,
-            diag.code,
-            Some(diag.span),
-            &diag.message,
-            source,
-        );
-        let _ = write_line_safe(stderr, &line);
-    }
+    let _ = weft_host::write_diagnostics(diagnostics, sources, typed_entry, entry_id, stderr);
     if diagnostics.is_empty() {
         ExitCode::SUCCESS
     } else {
@@ -545,7 +486,7 @@ mod tests {
             let mut args = vec!["weft".into(), "snapshot".into(), entry.as_os_str().into()];
             args.extend(options.iter().map(OsString::from));
             let (mut out, mut err) = (Vec::new(), Vec::new());
-            let code = run_cli_with_runner(&args, &mut out, &mut err, |_, _| {
+            let code = run_cli_with_runner(&args, &mut out, &mut err, |_| {
                 panic!("snapshot started a window")
             });
             assert_eq!(code, ExitCode::FAILURE);
@@ -669,10 +610,11 @@ mod tests {
                 &["weft".into(), cmd.into(), entry.as_os_str().into()],
                 &mut out,
                 &mut err,
-                |program, comp_id| {
+                |program| {
                     assert!(allow_run, "invalid imports must prevent native startup");
+                    let (exec, comp_id) = program.executable_program();
                     assert_eq!(
-                        program.component(comp_id).nodes()[0]
+                        exec.component(comp_id).nodes()[0]
                             .as_element()
                             .unwrap()
                             .style()
@@ -875,47 +817,52 @@ mod tests {
             ];
             let mut stdout = io::stdout().lock();
             let mut stderr = io::stderr().lock();
-            let code = run_cli_with_runner(&args, &mut stdout, &mut stderr, |_decl, _comp| {
-                match mode.as_str() {
-                    "window_panic" => app::run_guarded_startup_sequence(
-                        || Ok(()),
-                        || -> Result<(), String> { panic!("X server missing XKB extension") },
-                        |_| Ok(()),
-                    )
-                    .map(|_| ()),
-                    "gpu_panic" => {
-                        let partial_dropped =
-                            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                        struct DropCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-                        impl Drop for DropCount {
-                            fn drop(&mut self) {
-                                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            }
+            let code = run_cli_with_runner(&args, &mut stdout, &mut stderr, |_program| match mode
+                .as_str()
+            {
+                "window_panic" => weft_host::run_guarded_startup_sequence(
+                    || Ok(()),
+                    || -> Result<(), String> { panic!("X server missing XKB extension") },
+                    |_| Ok(()),
+                )
+                .map(|_| ())
+                .map_err(weft_host::Error::Fatal),
+                "gpu_panic" => {
+                    let partial_dropped =
+                        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    struct DropCount(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for DropCount {
+                        fn drop(&mut self) {
+                            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         }
-                        let flag = std::sync::Arc::clone(&partial_dropped);
-                        let res = app::run_guarded_startup_sequence(
-                            || Ok(()),
-                            move || Ok::<_, String>(DropCount(flag)),
-                            |_partial_win| -> Result<(), String> {
-                                panic!("EGL 1.5 unavailable on surfaceless display")
-                            },
-                        )
-                        .map(|_| ());
-                        assert_eq!(
+                    }
+                    let flag = std::sync::Arc::clone(&partial_dropped);
+                    let res = weft_host::run_guarded_startup_sequence(
+                        || Ok(()),
+                        move || Ok::<_, String>(DropCount(flag)),
+                        |_partial_win| -> Result<(), String> {
+                            panic!("EGL 1.5 unavailable on surfaceless display")
+                        },
+                    )
+                    .map(|_| ())
+                    .map_err(weft_host::Error::Fatal);
+                    assert_eq!(
                             partial_dropped.load(std::sync::atomic::Ordering::SeqCst),
                             1,
                             "partially constructed window resource must be dropped exactly once on GPU failure"
                         );
-                        res
-                    }
-                    "normal_err" => app::run_guarded_startup_sequence(
-                        || Ok(()),
-                        || Ok(()),
-                        |_| Err::<(), String>("no compatible GPU adapter found".to_string()),
-                    )
-                    .map(|_| ()),
-                    other => Err(format!("unknown test mode {other}")),
+                    res
                 }
+                "normal_err" => weft_host::run_guarded_startup_sequence(
+                    || Ok(()),
+                    || Ok(()),
+                    |_| Err::<(), String>("no compatible GPU adapter found".to_string()),
+                )
+                .map(|_| ())
+                .map_err(weft_host::Error::Fatal),
+                other => Err(weft_host::Error::Fatal(format!(
+                    "unknown test mode {other}"
+                ))),
             });
             drop(dir);
             exit_cli_subprocess(code);
@@ -967,7 +914,7 @@ mod tests {
 
     fn run_cli_subprocess_child<F>(runner: F) -> !
     where
-        F: FnOnce(Arc<ExecutableProgram>, ComponentId) -> Result<(), String>,
+        F: FnOnce(weft_host::Program) -> Result<(), weft_host::Error>,
     {
         let dir = UniqueTempDir::new_in(&env::temp_dir());
         let wf_path = dir.path.join("app.wf");
@@ -1005,29 +952,31 @@ mod tests {
     #[test]
     fn subprocess_multiline_startup_error_and_panic_use_one_stderr_line() {
         if let Ok(mode) = env::var("WEFT_TEST_MULTILINE_MODE") {
-            run_cli_subprocess_child(|_decl, _comp| {
+            run_cli_subprocess_child(|_program| {
                 match mode.as_str() {
-                "multiline_err" => app::run_guarded_startup_sequence(
-                    || Ok(()),
-                    || Ok(()),
-                    |_| {
-                        Err::<(), String>(
-                            "wgpu validation failed:\r\n  line 2: unsupported format\n  line 3: adapter detail"
-                                .to_string(),
-                        )
-                    },
-                )
-                .map(|_| ()),
-                "multiline_panic" => app::run_guarded_startup_sequence(
-                    || Ok(()),
-                    || -> Result<(), String> {
-                        panic!("wayland connect failed\r\nsecond panic line\nthird panic line")
-                    },
-                    |_| Ok(()),
-                )
-                .map(|_| ()),
-                other => Err(format!("unknown mode {other}")),
-            }
+                    "multiline_err" => weft_host::run_guarded_startup_sequence(
+                        || Ok(()),
+                        || Ok(()),
+                        |_| {
+                            Err::<(), String>(
+                                "wgpu validation failed:\r\n  line 2: unsupported format\n  line 3: adapter detail"
+                                    .to_string(),
+                            )
+                        },
+                    )
+                    .map(|_| ())
+                    .map_err(weft_host::Error::Fatal),
+                    "multiline_panic" => weft_host::run_guarded_startup_sequence(
+                        || Ok(()),
+                        || -> Result<(), String> {
+                            panic!("wayland connect failed\r\nsecond panic line\nthird panic line")
+                        },
+                        |_| Ok(()),
+                    )
+                    .map(|_| ())
+                    .map_err(weft_host::Error::Fatal),
+                    other => Err(weft_host::Error::Fatal(format!("unknown mode {other}"))),
+                }
             });
         }
 
@@ -1056,10 +1005,10 @@ mod tests {
     #[test]
     fn subprocess_font_startup_panic_maps_to_exit_1() {
         if env::var_os("WEFT_TEST_FONT_PANIC_CHILD").is_some() {
-            run_cli_subprocess_child(|_decl, _comp| {
+            run_cli_subprocess_child(|_program| {
                 let win_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let wc = std::sync::Arc::clone(&win_called);
-                let res = app::run_guarded_startup_sequence(
+                let res = weft_host::run_guarded_startup_sequence(
                     || -> Result<(), String> {
                         panic!("DirectWrite system font collection unavailable")
                     },
@@ -1069,7 +1018,8 @@ mod tests {
                     },
                     |_| Ok(()),
                 )
-                .map(|_| ());
+                .map(|_| ())
+                .map_err(weft_host::Error::Fatal);
                 assert!(
                     !win_called.load(std::sync::atomic::Ordering::SeqCst),
                     "window creation must not run after text-engine startup failure"
@@ -1097,7 +1047,7 @@ mod tests {
     fn subprocess_startup_cleanup_keeps_primary_error_with_nested_panicking_payloads() {
         const CHILD: &str = "WEFT_TEST_NESTED_STARTUP_CLEANUP";
         if env::var_os(CHILD).is_some() {
-            run_cli_subprocess_child(|_, _| {
+            run_cli_subprocess_child(|_| {
                 struct TextResource<'a>(&'a std::cell::Cell<usize>);
                 impl Drop for TextResource<'_> {
                     fn drop(&mut self) {
@@ -1114,12 +1064,13 @@ mod tests {
                     }
                 }
                 let drops = std::cell::Cell::new(0);
-                let result = app::run_guarded_startup_sequence(
+                let result = weft_host::run_guarded_startup_sequence(
                     || Ok(TextResource(&drops)),
                     || Ok(CleanupPanic(2)),
                     |_| Err::<(), _>("primary GPU startup failure".to_string()),
                 )
-                .map(|_| ());
+                .map(|_| ())
+                .map_err(weft_host::Error::Fatal);
                 assert_eq!(drops.get(), 1);
                 result
             });
@@ -1140,10 +1091,10 @@ mod tests {
     fn subprocess_primary_startup_error_survives_event_loop_teardown_error() {
         const CHILD: &str = "WEFT_TEST_EVENT_LOOP_TEARDOWN";
         if let Ok(mode) = env::var(CHILD) {
-            run_cli_subprocess_child(|_, _| {
+            run_cli_subprocess_child(|_| {
                 let mut exit = weft_engine::AppExit::default();
                 if mode == "both" {
-                    let startup = app::run_guarded_startup_sequence(
+                    let startup = weft_host::run_guarded_startup_sequence(
                         || Ok(()),
                         || Ok(()),
                         |_| Err::<(), _>("adapter failed".to_string()),
@@ -1152,6 +1103,7 @@ mod tests {
                     exit.record("later application error".into());
                 }
                 exit.finish(Err("X11 sync failed"))
+                    .map_err(weft_host::Error::Fatal)
             });
         }
         for (mode, expected) in [
@@ -1180,7 +1132,7 @@ mod tests {
     #[test]
     fn subprocess_gpu_failure_keeps_primary_error_when_window_drop_panics() {
         if env::var_os("WEFT_TEST_WINDOW_DROP_PANIC_CHILD").is_some() {
-            run_cli_subprocess_child(|_decl, _comp| {
+            run_cli_subprocess_child(|_program| {
                 let text_drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let win_drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 struct TextRes(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -1198,12 +1150,13 @@ mod tests {
                 }
                 let td = std::sync::Arc::clone(&text_drops);
                 let wd = std::sync::Arc::clone(&win_drops);
-                let res = app::run_guarded_startup_sequence(
+                let res = weft_host::run_guarded_startup_sequence(
                     move || Ok::<_, String>(TextRes(td)),
                     move || Ok::<_, String>(PanickingWindow(wd)),
                     |_win| Err::<(), String>("primary GPU adapter init failure".to_string()),
                 )
-                .map(|_| ());
+                .map(|_| ())
+                .map_err(weft_host::Error::Fatal);
                 assert_eq!(
                     win_drops.load(std::sync::atomic::Ordering::SeqCst),
                     1,
@@ -1230,45 +1183,6 @@ mod tests {
             &output.stderr,
             "runtime error: failed to initialize GPU renderer: primary GPU adapter init failure\n",
             "gpu_fail_window_drop_panic",
-        );
-    }
-
-    #[test]
-    fn display_diagnostic_path_uses_typed_entry_and_parent_join() {
-        let entry_id = Path::new("app.wf");
-        let import_rel = Path::new("lib").join("styles.wf");
-
-        // Relative entry `proj/app.wf` prints as typed for entry, and parent.join(rel) for imports.
-        let rel_entry = Path::new("proj/app.wf");
-        assert_eq!(
-            display_diagnostic_path(rel_entry, entry_id, entry_id).as_ref(),
-            rel_entry
-        );
-        assert_eq!(
-            display_diagnostic_path(rel_entry, entry_id, &import_rel).as_ref(),
-            Path::new("proj").join(&import_rel)
-        );
-
-        // Bare entry file name has empty parent, so imports stay root-relative.
-        let bare_entry = Path::new("app.wf");
-        assert_eq!(
-            display_diagnostic_path(bare_entry, entry_id, entry_id).as_ref(),
-            bare_entry
-        );
-        assert_eq!(
-            display_diagnostic_path(bare_entry, entry_id, &import_rel).as_ref(),
-            import_rel
-        );
-
-        // Dot-prefixed relative entry preserves `./` prefix for entry and joins `.` for imports.
-        let dot_entry = Path::new(".").join("app.wf");
-        assert_eq!(
-            display_diagnostic_path(&dot_entry, entry_id, entry_id).as_ref(),
-            dot_entry
-        );
-        assert_eq!(
-            display_diagnostic_path(&dot_entry, entry_id, &import_rel).as_ref(),
-            Path::new(".").join(&import_rel)
         );
     }
 
@@ -1305,7 +1219,7 @@ mod tests {
                 &["weft".into(), cmd.into(), entry.as_os_str().into()],
                 &mut out,
                 &mut err,
-                |_, _| panic!("invalid project must not start runner"),
+                |_| panic!("invalid project must not start runner"),
             );
             assert_eq!(status, ExitCode::FAILURE, "cmd={cmd}");
             let err_text = String::from_utf8(err).unwrap();
@@ -1373,69 +1287,5 @@ mod tests {
             "expected prefix `{expected_ast_prefix}`, got `{ast_err_text}`"
         );
         assert!(!ast_err_text.contains(r"\\?\"), "{ast_err_text}");
-    }
-
-    #[test]
-    fn text_diagnostics_compute_positions_from_analyzed_revision_and_handle_spanless() {
-        let dir = UniqueTempDir::new_in(&env::temp_dir());
-        let lib_dir = dir.path.join("lib");
-        fs::create_dir(&lib_dir).unwrap();
-        let entry = dir.path.join("app.wf");
-        let styles = lib_dir.join("styles.wf");
-
-        let app_src =
-            "import \"lib/styles.wf\" { card }\r\ncomponent App { view { Column.use(card) } }\r\n";
-        let valid_styles = "pub style card { bg: #123 }\r\n";
-        let broken_styles = "// 注释\r\npub style card { bg: #123 }\r\ncomponent Bad { view { Text(\"中😀 {missing}\") } }\r\n";
-        fs::write(&entry, app_src).unwrap();
-        fs::write(&styles, valid_styles).unwrap();
-
-        let (mut watch, initial) = dev::ProjectWatch::load(&entry);
-        assert!(initial.is_ok());
-
-        // Break the imported file so `watch.poll()` returns a reload diagnostic revision.
-        fs::write(&styles, broken_styles).unwrap();
-        let err = watch
-            .poll()
-            .expect("expected reload revision")
-            .expect_err("expected reload diagnostics");
-
-        // Mutate and remove files on disk BEFORE reporting to prove printing never re-reads disk.
-        fs::write(&styles, "pub style card { bg: #fff }\n").unwrap();
-        fs::remove_file(&styles).unwrap();
-        fs::remove_file(&entry).unwrap();
-
-        let mut rendered = Vec::new();
-        err.report(&mut rendered);
-        let rendered_text = String::from_utf8(rendered).unwrap();
-        assert_eq!(rendered_text.lines().count(), 1, "{rendered_text}");
-        let expected_prefix = format!(
-            "{}:3:34: error[name.undefined]: ",
-            dir.path.join("lib").join("styles.wf").display()
-        );
-        assert!(
-            rendered_text.starts_with(&expected_prefix),
-            "expected prefix `{expected_prefix}`, got `{rendered_text}`"
-        );
-        assert!(!rendered_text.contains(r"\\?\"), "{rendered_text}");
-
-        // Without a span (or without source text), print `<path>: error[<code>]: <message>`.
-        let spanless = format_text_diagnostic(
-            Path::new("styles.wf"),
-            "io.entry",
-            None,
-            "entry unreadable",
-            None,
-        );
-        assert_eq!(spanless, "styles.wf: error[io.entry]: entry unreadable");
-
-        let no_source = format_text_diagnostic(
-            Path::new("styles.wf"),
-            "name.undefined",
-            Some(Span::new(0, 4)),
-            "undefined",
-            None,
-        );
-        assert_eq!(no_source, "styles.wf: error[name.undefined]: undefined");
     }
 }

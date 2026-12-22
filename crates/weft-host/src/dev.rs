@@ -5,51 +5,27 @@ mod tests;
 
 use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use weft_compiler::{analyze_entry, FileResolver, SourceResolver};
-use weft_engine::{ReloadUpdate, Revision};
-use weft_syntax::Diagnostic;
+#[cfg(test)]
+use weft_engine::ReloadUpdate;
+use weft_engine::Revision;
 
-#[derive(Debug)]
-pub(crate) enum DevError {
-    Diagnostics {
-        typed_entry: PathBuf,
-        entry_id: PathBuf,
-        diagnostics: Vec<Diagnostic>,
-        sources: BTreeMap<Arc<Path>, Arc<str>>,
-    },
-    Message(String),
-}
+use crate::diagnostics::Diagnostics;
+use crate::LoadError;
+#[cfg(test)]
+use crate::{write_default_error, Error};
 
-impl DevError {
-    pub(crate) fn report(self, out: &mut impl Write) {
-        match self {
-            Self::Diagnostics {
-                typed_entry,
-                entry_id,
-                diagnostics,
-                sources,
-            } => {
-                let _ =
-                    crate::report_diagnostics(&diagnostics, &sources, &typed_entry, &entry_id, out);
-            }
-            Self::Message(message) => {
-                let _ = crate::write_line_safe(
-                    out,
-                    &format!("error: {}", crate::sanitize_single_line(&message)),
-                );
-            }
-        }
-    }
-}
+pub(crate) type WatchResult = Result<Revision, LoadError>;
 
-pub(crate) type WatchResult = Result<Revision, DevError>;
-
+#[cfg(test)]
 pub(crate) fn into_reload_update(
     result: WatchResult,
     diagnostics: &mut impl Write,
@@ -57,7 +33,7 @@ pub(crate) fn into_reload_update(
     match result {
         Ok(revision) => ReloadUpdate::Ready(revision),
         Err(error) => {
-            error.report(diagnostics);
+            write_default_error(&Error::Watch(error), diagnostics);
             ReloadUpdate::Invalidated
         }
     }
@@ -221,8 +197,10 @@ impl ProjectWatch {
             .as_ref()
             .map(FileResolver::entry_path)
             .map_err(|e| IoFailure(e.kind(), e.to_string()));
-        let error =
-            |e: io::Error| DevError::Message(format!("failed to read `{}`: {e}", path.display()));
+        let unreadable = |error: io::Error| LoadError::Unreadable {
+            path: path.to_owned(),
+            error,
+        };
         let (inputs, revision) = match files {
             Ok(files) => {
                 let resolver = RecordingResolver {
@@ -230,29 +208,29 @@ impl ProjectWatch {
                     inputs: RefCell::default(),
                 };
                 let revision = analyze_entry(&resolver, files.entry())
-                    .map_err(error)
+                    .map_err(unreadable)
                     .and_then(|result| {
                         if !result.diagnostics.is_empty() {
-                            return Err(DevError::Diagnostics {
-                                typed_entry: path.to_owned(),
-                                entry_id: files.entry().to_owned(),
-                                diagnostics: result.diagnostics,
-                                sources: result.sources,
-                            });
+                            return Err(LoadError::Diagnostics(Diagnostics::new(
+                                path.to_owned(),
+                                files.entry_path(),
+                                files.entry().to_owned(),
+                                result.diagnostics,
+                                result.sources,
+                            )));
                         }
-                        let program = result.program.ok_or_else(|| {
-                            DevError::Message(format!(
-                                "validated program missing for `{}`",
-                                path.display()
-                            ))
+                        let program = result.program.ok_or_else(|| LoadError::MissingProgram {
+                            path: path.to_owned(),
                         })?;
                         Revision::new(files.entry_path(), Arc::new(program)).ok_or_else(|| {
-                            DevError::Message(format!("no component found in `{}`", path.display()))
+                            LoadError::NoComponent {
+                                path: path.to_owned(),
+                            }
                         })
                     });
                 (resolver.inputs.into_inner(), revision)
             }
-            Err(e) => (Inputs::default(), Err(error(e))),
+            Err(e) => (Inputs::default(), Err(unreadable(e))),
         };
         (
             Self {

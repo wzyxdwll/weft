@@ -475,6 +475,8 @@ fn compile_graph(
     let mut next_component_id = 0usize;
     let mut lowered_by_module: Vec<Option<Result<Vec<Component>, LoweringError>>> =
         (0..loaded.len()).map(|_| None).collect();
+    let mut visible_themes_by_module: Vec<BTreeMap<Arc<str>, ThemeId>> =
+        (0..loaded.len()).map(|_| BTreeMap::new()).collect();
     let mut style_sources = StyleSources::default();
     let mut origins =
         property.map(|_| vec![BTreeMap::<Arc<str>, StyleSource>::new(); loaded.len()]);
@@ -665,6 +667,7 @@ fn compile_graph(
         diagnostics.append(&mut m.parsed.diagnostics);
         if emit_program {
             lowered_by_module[i] = Some(compiled.lowered);
+            visible_themes_by_module[i] = compiled.visible_themes;
         }
         if i == selected {
             diagnostics.extend(module.diagnostics.iter().cloned());
@@ -689,6 +692,7 @@ fn compile_graph(
             selected,
             &loaded,
             lowered_by_module,
+            visible_themes_by_module,
             next_component_id,
             types,
             lowered_contexts,
@@ -722,6 +726,7 @@ fn finalize_graph_program(
     entry_module: usize,
     loaded: &[Loaded],
     lowered_by_module: Vec<Option<Result<Vec<Component>, LoweringError>>>,
+    visible_themes_by_module: Vec<BTreeMap<Arc<str>, ThemeId>>,
     provisional_count: usize,
     types: TypeTable,
     contexts: Vec<Context>,
@@ -822,12 +827,18 @@ fn finalize_graph_program(
         final_components.push(comp);
     }
 
+    let file_visible_themes: BTreeMap<Arc<Path>, BTreeMap<Arc<str>, ThemeId>> = loaded
+        .iter()
+        .zip(visible_themes_by_module)
+        .map(|(m, visible)| (Arc::clone(&m.file), visible))
+        .collect();
     let entry_file = Arc::clone(&loaded[entry_module].file);
     Some(
         ExecutableProgram::new(Some(entry_file), final_components)
             .with_types(types)
             .with_contexts(contexts)
-            .with_themes(themes),
+            .with_themes(themes)
+            .with_file_visible_themes(file_visible_themes),
     )
 }
 

@@ -2,15 +2,15 @@
 
 **English** | [简体中文](language.zh-CN.md)
 
-This document describes the `.wf` language implemented today: M0–M3b, including the M3a expression operators of [RFC 0004](rfcs/0004-expression-operators.md), the type syntax, records, lists, callbacks and M3b `option<T>` values of [RFC 0006](rfcs/0006-data-types-and-host-contract.md), the M3a component invocation, reactive props, callbacks, slots, control flow, contexts and lifecycle hooks of [RFC 0007](rfcs/0007-components-and-control-flow.md), the M3b theme tokens and reactive theme members of [RFC 0008](rfcs/0008-theme-tokens.md), and the M3b flex sizing and width-aware text measurement of [RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md). Planned features are listed in [Not Yet Implemented](#13-not-yet-implemented) and in the [roadmap](../ROADMAP.md). Every `.wf` example in this reference is verified against the compiler by `crates/weft-compiler/tests/language_reference.rs`.
+This document describes the `.wf` language implemented today: M0–M3c, including the M3a expression operators of [RFC 0004](rfcs/0004-expression-operators.md), the type syntax, records, lists, callbacks, M3b `option<T>` values and M3c host events of [RFC 0006](rfcs/0006-data-types-and-host-contract.md), the M3a component invocation, reactive props, callbacks, slots, control flow, contexts and lifecycle hooks of [RFC 0007](rfcs/0007-components-and-control-flow.md), the M3b theme tokens and reactive theme members of [RFC 0008](rfcs/0008-theme-tokens.md), the M3b flex sizing and width-aware text measurement of [RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md), the M3c experimental `weft-host` embedding API and host bridge of [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md), and the M3c focus, keyboard activation, `TextInput` and `ScrollView` features of [RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md). Planned features are listed in [Not Yet Implemented](#13-not-yet-implemented) and in the [roadmap](../ROADMAP.md). Every `.wf` example in this reference is verified against the compiler by `crates/weft-compiler/tests/language_reference.rs`.
 
 ## 1. Status and Scope
 
-The implemented `.wf` language (M0–M3b) supports file-level style, theme, record, context and `pub component` declarations, cross-file style, theme, record, context and component imports, component declarations with `prop`, `state`, `derived` and `inject` fields plus `provide` members, reactive `theme = expr` members and `on_mount`/`on_unmount` lifecycle hooks, component invocation with named `prop` arguments, reactive prop passing, callback bindings and default/named/forwarded slots, `if`/`else` (including `if some(x) = expr` pattern branches) and keyed `for` control flow, reactive contexts, and lifecycle hooks (components, slots, control flow, contexts and lifecycle hooks per [RFC 0007](rfcs/0007-components-and-control-flow.md)), a type syntax with list, `option<T>`, `theme`, record and callback (`action`) types, record, list and option values with their operations, action blocks with typed parameter lists, callback invocation statements and callback forwarding (types, records, lists, options and callbacks per [RFC 0006](rfcs/0006-data-types-and-host-contract.md)), arithmetic, comparison, logical and unary expressions (operators per [RFC 0004](rfcs/0004-expression-operators.md)), string templates, four built-in view elements (`Column`, `Row`, `Text`, `Button`), leading style modifiers with six flex sizing properties (`grow`, `shrink`, `min_width`, `max_width`, `min_height`, `max_height`) and single-pass width-aware text measurement ([RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)), and theme token references (`theme.TOKEN`) with active-theme visual defaults ([RFC 0008](rfcs/0008-theme-tokens.md)). The compiler validates the entire reachable module graph and lowers an error-free graph into an executable program.
+The implemented `.wf` language (M0–M3c) supports file-level style, theme, record, context and `pub component` declarations, cross-file style, theme, record, context and component imports, component declarations with `prop`, `state`, `derived` and `inject` fields plus `provide` members, reactive `theme = expr` members and `on_mount`/`on_unmount` lifecycle hooks, component invocation with named `prop` arguments, reactive prop passing, callback bindings and default/named/forwarded slots, `if`/`else` (including `if some(x) = expr` pattern branches) and keyed `for` control flow, reactive contexts, and lifecycle hooks (components, slots, control flow, contexts and lifecycle hooks per [RFC 0007](rfcs/0007-components-and-control-flow.md)), a type syntax with list, `option<T>`, `theme`, record and callback (`action`) types, record, list and option values with their operations, action blocks with typed parameter lists, callback invocation statements and callback forwarding (types, records, lists, options, callbacks and host events per [RFC 0006](rfcs/0006-data-types-and-host-contract.md) and [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)), arithmetic, comparison, logical and unary expressions (operators per [RFC 0004](rfcs/0004-expression-operators.md)), string templates, six built-in view elements (`Column`, `Row`, `Text`, `Button`, `TextInput`, `ScrollView`), leading style modifiers with six flex sizing properties (`grow`, `shrink`, `min_width`, `max_width`, `min_height`, `max_height`) and single-pass width-aware text measurement ([RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)), theme token references (`theme.TOKEN`) with active-theme visual defaults ([RFC 0008](rfcs/0008-theme-tokens.md)), and focus, keyboard activation, controlled single-line `TextInput` (with `bind:` sugar and inline IME preedit/commit) and vertical `ScrollView` (with clipping, wheel scrolling and scrolling into view) ([RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)). The compiler validates the entire reachable module graph and lowers an error-free graph into an executable program.
 
 Every `weft` code block in this document is a complete, import-free `.wf` file checked by `weft_compiler::analyze_source`. Each block is preceded by a marker comment stating either `ok` or the sorted diagnostic codes produced by the compiler.
 
-Planned work for M3c, including host events, focus and keyboard activation, `TextInput`, `ScrollView` and the asynchronous host bridge, is summarized in section 13 and tracked in the [roadmap](../ROADMAP.md).
+Planned work deferred beyond M3c—including rich text selection, clipboard, undo/redo, multi-line editing, grapheme-cluster and full bidirectional editing, preedit-span IME candidate positioning, smooth scrolling and scrollbars, focus trees and keybindings, accessibility, and two-way component prop binding—is summarized in section 13 and tracked in the [roadmap](../ROADMAP.md).
 
 The following example is a valid counter component combining fields, derived state, layout elements, modifiers and click actions (`weft check` reports no diagnostics):
 
@@ -199,7 +199,7 @@ Each `import` declaration names a relative path and a nonempty brace-enclosed li
 
 Path rules, portability restrictions and visibility details are specified in [Module resolution](rfcs/0002-wf-style-and-modules.md#module-resolution).
 
-For a complete two-file project that imports styles across files, see [examples/counter/](../examples/counter/), and for a three-file project importing styles, themes, a record, a context and components, see [examples/checklist/](../examples/checklist/).
+For a complete two-file project that imports styles across files, see [examples/counter/](../examples/counter/); for a three-file project importing styles, themes, a record, a context and components, see [examples/checklist/](../examples/checklist/); and for a two-file Todo app hosted via the experimental `weft-host` embedding crate, see [examples/todo/](../examples/todo/).
 
 ### Entry Component and Namespaces
 
@@ -207,7 +207,7 @@ For a complete two-file project that imports styles across files, see [examples/
 
 `weft check` accepts files without components, such as style-only modules. Running a componentless file with `weft run` prints ``error: no component found in `PATH` `` and exits 1; `weft snapshot` reports `snapshot.component`.
 
-In one file, components, contexts, records, styles and themes share a single namespace, imported names included. A name declared or imported twice produces `name.duplicate`, except that two styles keep producing `style.duplicate` (section 9). A record cannot take the name of a built-in type (`int`, `float`, `string`, `bool`, `theme`, `list`, `option` or `action`), and a component cannot take the name of a built-in element (`Column`, `Row`, `Text`, `Button`) or `slot`; each produces `name.duplicate` at its name. Field names belong to a separate namespace in each component, so a field may share the name of its component, a context, a record, a style, a theme or `slot`.
+In one file, components, contexts, records, styles and themes share a single namespace, imported names included. A name declared or imported twice produces `name.duplicate`, except that two styles keep producing `style.duplicate` (section 9). A record cannot take the name of a built-in type (`int`, `float`, `string`, `bool`, `theme`, `list`, `option` or `action`), and a component cannot take the name of a built-in element (`Column`, `Row`, `Text`, `Button`, `TextInput`, `ScrollView`) or `slot`; each produces `name.duplicate` at its name. Field names belong to a separate namespace in each component, so a field may share the name of its component, a context, a record, a style, a theme or `slot`.
 
 The following example gives a record, a style and a component the same name. The style and the component each produce `name.duplicate`:
 
@@ -242,9 +242,9 @@ Type annotations follow these rules:
 
 - **Names.** Any name other than `int`, `float`, `string`, `bool`, `theme`, `list`, `option` and `action` must be a record declared in the file or imported into it. An unknown type name, a `list` or `option` without exactly one `<...>` argument, and a `<...>` argument on any other type produce `type.unknown`.
 - **Nesting.** Lists, options and records may contain one another up to 32 levels deep: `int` has depth 0, `list<int>` and `option<int>` have depth 1, `list<option<int>>` has depth 2, and a record is one level deeper than its deepest field. The first annotation, record declaration or expression whose type would be deeper produces `type.depth`. A type inferred from an initializer (including chains such as `state a = some(0)`, `state b = some(a)`) counts too. An expression reported this way has no type afterwards, so nothing else is reported for it.
-- **Action types.** An `action` type declares a callback `prop`, such as `prop on_select: action(int)`. Anywhere else it produces `action.context`: as the type of a `state` or `derived` field, as a `context` type, as a record field type, as a list element or option inner type, and as a parameter type of another `action` type. A callback `prop` takes no initializer (`action.context`). Callback `prop`s can be invoked as statements inside action blocks, supplied by a caller with an action block or a forwarded callback `prop` of the identical `action` type (sections 8 and 10), or forwarded to `on_click` when parameterless. Reading a callback as a value or calling it in expression position produces `action.context`.
+- **Action types.** An `action` type declares a callback `prop`, such as `prop on_select: action(int)`. Anywhere else it produces `action.context`: as the type of a `state` or `derived` field, as a `context` type, as a record field type, as a list element or option inner type, and as a parameter type of another `action` type. A callback `prop` takes no initializer (`action.context`). Callback `prop`s can be invoked as statements inside action blocks, supplied by a caller with an action block or a forwarded callback `prop` of the identical `action` type (sections 8 and 10), forwarded to `on_click` or `on_submit` when parameterless, or forwarded to `on_change` when `action(string)`. Reading a callback as a value or calling it in expression position produces `action.context`.
 - **Inference.** A type annotation may be omitted on a field that has an initializer, in which case the type is inferred. A `prop` or `state` with neither an annotation nor an initializer produces `field.initializer`. A `derived` field requires an initializer, otherwise `field.initializer`. An `inject` field takes its type from the context it names and writes neither a type annotation nor an initializer.
-- **Defaults.** An annotated `prop` or `state` without an initializer receives the default value of its type. A `state` whose type has no default, such as `theme` or a record with a required field, needs an initializer (`field.initializer`). A `prop` of such a type passes `weft check` on its declaration, and every component invocation must pass it (`prop.missing`). Nothing supplies the props of the entry component, so `weft run`, `weft dev` and `weft snapshot` fail before the first frame with an error that names the prop, such as ``root component `App` requires prop `todo` ``.
+- **Defaults.** An annotated `prop` or `state` without an initializer receives the default value of its type. A `state` whose type has no default, such as `theme` or a record with a required field, needs an initializer (`field.initializer`). A `prop` of such a type passes `weft check` on its declaration, and every component invocation must pass it (`prop.missing`). The CLI commands (`weft run`, `weft dev` and `weft snapshot`) supply no root props, so an entry component with such a prop fails before the first frame with an error that names the prop, such as ``root component `App` requires prop `todo` ``; a Rust host embedding the program through the experimental `weft-host` crate can supply initial root props with `App::set_prop` ([RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)).
 - **Conversion.** The only implicit type conversion is `int` to `float`. It applies wherever a value is checked against an expected type: the initializer of an annotated field, a record field or context default, a `provide` expression, an action assignment, a component `prop` argument, a callback invocation argument, a record construction or `with` argument, a list method argument, the argument of a `some(...)` that has an expected type, the argument of `unwrap_or`, and each element of a list literal whose element type is `float`. Every other mismatch produces `type.mismatch` (for example, `state x: int = 1.5`). A list or option value never converts as a whole (see [Lists](#lists) and [Options](#options)).
 
 The following example demonstrates default values, type inference and `int`-to-`float` conversion (`weft check` succeeds):
@@ -832,21 +832,26 @@ component TwoRoots {
 | `Row` | none | `gap`, `padding`, `align`, `width`, `height` | yes |
 | `Text` | exactly 1 (the label) | `size`, `weight` | no |
 | `Button` | exactly 1 (the label) | `on_click` | no |
+| `TextInput` | exactly 1 (the value), or none with `bind` | `bind`, `on_change`, `on_submit`, `placeholder` | no |
+| `ScrollView` | none | `gap`, `padding`, `align`, `width`, `height` | yes |
 
 Argument checking follows these rules:
 
-- The wrong number of positional arguments produces `element.arity`.
-- Children on `Text` or `Button` produce `element.children`.
+- The wrong number of positional arguments produces `element.arity`, including a `TextInput` with neither a positional value nor `bind`, or with more than one positional argument.
+- Children on `Text`, `Button` or `TextInput` produce `element.children`.
 - A repeated named argument produces `argument.duplicate`.
 - On a known element, a named argument that the element does not accept produces `argument.unsupported`, including names unused by any element.
-- `argument.unknown` is emitted only on an unknown element, for an argument name that no element uses. The argument names recognized across built-in elements are `align`, `weight`, `gap`, `padding`, `width`, `height`, `size` and `on_click`.
+- `argument.unknown` is emitted only on an unknown element, for an argument name that no element uses. The argument names recognized across built-in elements are `align`, `weight`, `gap`, `padding`, `width`, `height`, `size`, `on_click`, `bind`, `on_change`, `on_submit` and `placeholder`.
 - Positional and named arguments may appear in any order.
 - Labels on `Text` and `Button` take a value of a displayable type: `int`, `float`, `string` or `bool`. Non-string values use the display format in section 6. A list, record, option, theme or callback label produces `type.mismatch`.
+- On `TextInput`, both the positional value and `placeholder` must be `string` expressions; any other type produces `type.mismatch`. Both are evaluated in every frame, like labels.
 - Numeric arguments (`gap`, `padding`, `width`, `height`, `size`) accept any `int` or `float` expression, including expressions reading fields. Non-numeric values produce `type.mismatch`. Constant-folded values, including prefix `-`, are validated against the style value ranges (section 9) at check time with `style.value`, including folded-zero division (section 6). For example, `width: -4` folds to a negative number and reports `style.value`, while `gap: -(2 - 4)` is valid. Expressions that read fields are validated when a frame is built.
 - Enum arguments take bare names: `align` accepts `start`, `center`, `end` or `stretch`; `weight` accepts `regular`, `medium` or `bold`. Strings or any other value produce `argument.enum`.
-- `on_click` takes an action block with no parameters or a forwarded parameterless callback `prop` (section 10).
+- `on_click` on `Button` and `on_submit` on `TextInput` take an action block with no parameters or a forwarded parameterless callback `prop` (section 10).
+- `on_change` on `TextInput` takes an action block with one parameter (receiving the proposed `string`) or a forwarded callback `prop` of type `action(string)`. A block with another parameter count or a forwarded callback of another signature produces `type.mismatch`; any other value produces `action.context`.
+- `ScrollView` takes the same named arguments as `Column`, with the same types, checks and defaults.
 
-The following example uses all four elements with layout, reactive dimension, enum and action arguments (`weft check` succeeds):
+The following example uses `Column`, `Row`, `Text` and `Button` with layout, reactive dimension, enum and action arguments (`weft check` succeeds):
 
 <!-- check: ok -->
 ```weft
@@ -888,6 +893,61 @@ The following example adds a child block to `Button`, producing `element.childre
 ```weft
 component LeafChildren {
     view { Button("Hi") { Text("inner") } }
+}
+```
+
+### `TextInput` and `bind:`
+
+`TextInput` is a controlled single-line input: `TextInput(value, on_change: |text| { ... }, on_submit: { ... })` displays `value`, proposes every edit to `on_change` as the whole new text, and runs `on_submit` on Enter.
+
+`TextInput(bind: name)` is compiler sugar for `TextInput(name, on_change: |text| { name = text })`, binding the input to a `string` `state` field of the component that wrote the element (the author component—in slot content, the component that wrote the slot content):
+
+- **Target rules.** The argument to `bind` must be a bare name:
+  - an unknown name produces `name.undefined`;
+  - a name resolving to anything other than a `state` field—including a `prop`, `derived` or `inject` field, a loop variable, a pattern binding, a callback parameter or a visible theme—produces `bind.target`;
+  - any other expression (such as `draft.title` or `"text"`) also produces `bind.target`;
+  - a `state` field whose type is not `string` produces `type.mismatch`.
+- **Conflicts.** Combining `bind` with a positional value or with `on_change` produces `bind.conflict` at the `bind` argument. `on_submit` and `placeholder` combine freely with `bind`.
+- **Lowering.** The compiler lowers `bind: name` to a value expression reading the field (carrying the name's span) and a synthesized action with one parameter `text: string` and one statement assigning that parameter to the field (the action, parameter and statement carry the span of the whole `bind` argument). Lowering refers to both the field and the parameter by their resolved ids rather than by name, so `bind: text` binds a field named `text` without colliding with the synthesized parameter (which is exempt from action parameter name rules) and slot content assigns the author's field. `weft ir` prints the lowered form.
+
+The following example uses a `TextInput` with `bind:`, `placeholder` and `on_submit` inside a `ScrollView` (`weft check` succeeds):
+
+<!-- check: ok -->
+```weft
+component TodoInput {
+    state draft: string = ""
+    state items: list<string> = []
+    view {
+        ScrollView(gap: 8, padding: 12) {
+            TextInput(
+                bind: draft,
+                placeholder: "Add a task...",
+                on_submit: {
+                    items = items.append(draft)
+                    draft = ""
+                },
+            )
+            for item in items {
+                Text(item)
+            }
+        }
+    }
+}
+```
+
+The following example binds a `prop` (`bind.target`) and combines `bind` with a positional value (`bind.conflict`):
+
+<!-- check: bind.conflict bind.target -->
+```weft
+component BadBind {
+    prop title: string = "Read-only"
+    state draft: string = ""
+    view {
+        Column {
+            TextInput(bind: title)
+            TextInput(draft, bind: draft)
+        }
+    }
 }
 ```
 
@@ -1038,9 +1098,27 @@ Every live instance carries a program-independent identity used both to preserve
 
 ### Frames and Input
 
-- **Staged preparation.** Preparing a frame reconciles the instance tree and updates loop bindings provisionally; only a successful frame submission commits the new instances, loop bindings and hit map together. An unsubmitted or failed frame (for example, a duplicate key) disposes provisional instances and leaves surviving instances, their loop bindings and the hit map unchanged, while writes made by earlier actions stay committed.
-- **Loop actions.** A button's `on_click` action written in a loop body reads the loop values displayed by the submitted frame and current state when it runs.
-- **Presses.** A press records the button occurrence it hit (generation, owning instance handle, lexical button node and enclosing loop keys) and runs its action on release only if release hits that same occurrence in the frame current at release. In a keyed loop, reordering the list between press and release therefore never runs another item's action (and removing and recreating an instance with the same identity before release yields a new handle, so release runs no action); in an unkeyed loop, indexes are keys, so release runs the action of the item now at the pressed index.
+- **Staged preparation and reload.** Preparing a frame reconciles the instance tree and updates loop bindings provisionally, and also stages focus loss (when the focused occurrence disappears), edit-text refreshes (and any resulting composition cancellation), horizontal text-offset adjustments, scroll-offset clamping and scrolling into view. Only a successful frame submission (`FrameStatus::Rendered`) commits these changes together with the new hit map and scroll views. An unsubmitted or failed frame (for example, a duplicate key) disposes provisional instances and leaves surviving instances, loop bindings, hit map, focus, edit state and scroll offsets unchanged (a pending scroll-into-view request waits for the next submitted frame), while writes made by earlier actions stay committed. Committing a hot reload clears focus, edit state, all scroll offsets and any pending scroll-into-view request; a rejected reload keeps them.
+- **Focus and order.** Every rendered `Button` and `TextInput` occurrence of the submitted frame can take focus, including occurrences clipped out of sight by a `ScrollView`; at most one occurrence has focus. Focus records its occurrence identity (generation, owning instance handle, lexical element site and enclosing loop keys), so focus follows a keyed item that moves and clears on a submitted frame where the occurrence is gone. Two buttons in the branches of one `if`/`else`, such as the `[x]` and `[ ]` toggles of the Todo example, are different occurrences: when activating one by key switches the branch, focus is cleared, and the next Tab starts from the first occurrence. The language has no conditional expression that would pick either label within one button. Focus order is paint order (the preorder of the rendered element tree, matching the snapshot index). Tab and Shift+Tab move focus to the next or previous occurrence with wrap-around (from nothing focused, Tab focuses the first and Shift+Tab focuses the last; without focusable occurrences, both do nothing). The focused occurrence paints a 2 logical px `StrokeRoundedRect` focus ring in the `accent` color of its active theme, outset by 3 logical px on every side of its border box with radius `element_radius + 3` (or `0` when `element_radius` is `0`), clipped by enclosing scroll views. Losing or regaining window focus does not change Weft focus.
+- **Keys.** The host forwards key presses with logical key, text, modifier state and repeat flag (key releases and synthetic window-focus presses are ignored). Keys are not suspended during a pending DPI change.
+  - **Tab / Shift+Tab:** move focus (acts on repeat).
+  - **Enter:** activates a focused `Button` (`on_click`) or submits a focused `TextInput` (`on_submit`); does nothing on repeat or when the action is absent.
+  - **Space:** activates a focused `Button` (no repeat), or inserts the key's text in a focused `TextInput` (acts on repeat).
+  - **Escape:** clears focus when something is focused (consumed; repeated presses are ignored and still consumed). A first Escape with nothing focused is not consumed; when `exit_on_escape` is enabled (`weft run` and `weft dev` enable it), an unconsumed Escape closes the window.
+  - **Left, Right, Home, End:** move the caret in a focused `TextInput` (acts on repeat).
+  - **Backspace, Delete:** delete the adjacent Unicode scalar value in a focused `TextInput` (acts on repeat).
+  - **Any other key with text:** inserts text into a focused `TextInput` (acts on repeat), unless Super is held or Ctrl is held without Alt (blocking shortcuts such as Ctrl+A/Cmd+A while keeping AltGr, Windows Ctrl+Alt and macOS Option).
+  - **IME-processed keys:** a key reported as processed by the IME (`NamedKey::Process`) and every key while an IME preedit is shown (including Escape) are consumed and do nothing.
+  - **Other keys** (such as Up, Down, Page Up and Page Down) do nothing. Activation runs the focused occurrence's action as an outer action with the submitted frame's loop bindings, action limits, error reporting and host event delivery.
+- **Editing and refresh.** A focused `TextInput` keeps an edit state: edit text, a caret position between Unicode scalar values (`0..=len`, without grapheme-cluster segmentation), an optional IME composition and a horizontal text offset. Its **current value** evaluates its value expression in the author instance with the submitted frame's loop and pattern bindings (if that fails, an action error is reported and the last submitted frame's value is used). A **refresh** compares a value against the edit text: when they differ, the edit text becomes that value, the caret moves to its end, and any open composition is canceled. Focus initializes edit text from the current value (caret at end); edits, presses and composition start refresh from the current value first; submitted frames refresh from the frame's evaluated value. Insert removes Unicode `Cc` control characters first (inserting nothing is no edit); Backspace at 0 and Delete at end are no edit. Each edit computes the proposed UTF-8 length before copying (ignoring proposals over 1 MiB), calls `on_change` once as an outer action with the proposed text, and updates the edit text and caret until the next refresh confirms or overrides it (without `on_change`, edits are ignored while the caret still moves). Mandatory line breaks (U+000A–U+000D, U+0085, U+2028, U+2029) render as spaces on the single displayed line while callbacks and snapshots preserve the source text. Each prepared frame adjusts the horizontal text offset to keep the caret (or the end of the preedit during a cursorless composition) within `[0, max(0, w - 2)]` and clamps it to `[0, max(0, e + 2 - w)]`, where `w` is content width and `e` is visual line width.
+- **IME.** The host allows platform IME (`set_ime_allowed`) exactly while a `TextInput` has focus. A preedit event with text refreshes the edit text on start and opens or updates a composition; the preedit renders inline at the caret with a 1 logical px underline at the bottom of the line box in `color` and is not part of the edit text. A validated byte cursor range places the caret at cursor start (invalid or absent cursors draw no caret). An empty preedit clears the preedit while keeping composition open so a following commit inserts; a key press while the preedit is empty ends composition and acts normally. `Commit` refreshes first, inserts its text as an edit and ends composition (commits outside a composition also insert). A focus change, a press on the focused input, a refresh replacing the edit text (including before a commit) or a committed reload cancels an open composition, asks the host to end platform composition (disallowing IME and re-allowing it while an input stays focused), and starts a drain that discards commits until either a non-empty preedit arrives or `Disabled` follows an `Enabled` received during the drain. `Enabled` and `Disabled` end composition. While platform IME is enabled, the host sends the submitted frame's IME cursor area—a 2 px × line-box-height anchor rectangle (content-box left edge for placeholder, end of preedit for cursorless composition, drawn caret otherwise), offset by text/scroll offsets and clipped as plain rectangles to the input's content box and enclosing scroll viewports—on `Enabled` and after any submitted frame whose area or committed scale factor changed.
+- **Loop actions.** Element actions (`on_click`, `on_change`, `on_submit`) written in a loop body read the loop values displayed by the submitted frame and current state when they run.
+- **Presses and pointer cursor.** While clicks are not suspended for a pending DPI change, a left press hits only targets inside the pointer's hit rect and inside the rounded viewport of every enclosing `ScrollView`:
+  - on a `TextInput`, it focuses the input (or cancels an open composition and refreshes when already focused) and places the caret at the nearest scalar boundary via the host's text query (skipped when empty or over 512 KiB, or when the query returns no answer);
+  - on a `Button`, it leaves focus unchanged and records the button occurrence (generation, owning instance handle, lexical button node and enclosing loop keys), running `on_click` on release only if release hits that same occurrence in the frame current at release (so reordering a keyed loop between press and release never runs another item's action, while in an unkeyed loop indexes are keys);
+  - on no target, it clears focus.
+  The pointer cursor is the text cursor over a `TextInput`, the pointer cursor over a `Button`, and the default cursor elsewhere.
+- **Wheel and scrolling into view.** A mouse-wheel event goes to the topmost `ScrollView` containing the pointer (last in paint order, testing rounded viewports of all enclosing scroll views). If that view cannot move in the wheel's direction, the event walks outward to enclosing scroll views; the first view that can move takes the whole delta (clamped to the last submitted frame's range) and any remainder is dropped. A `LineDelta` of `y` scrolls `48 × y` logical pixels and a `PixelDelta` of `y` scrolls `y / scale_factor` logical pixels; positive `y` moves content down (lowers the offset). Horizontal deltas, zero or non-finite `y`, pointer outside the window and pending DPI changes do nothing. After a scroll redraws, hover is recomputed from the pointer position. Moving focus with Tab or Shift+Tab queues a scroll-into-view request for that occurrence (a later Tab replaces it; a handled left press cancels it whatever it hits, and so does an Escape that clears focus, while a press during a pending DPI change, a repeated Escape and an Escape consumed by a shown preedit leave it; the next submitted frame consumes it and applies it only if the occurrence is present and still focused). On that frame, enclosing scroll views adjust from innermost outward by the least amount that brings the occurrence's border box grown vertically by 4 logical pixels (leaving room for the focus ring) inside the viewport (aligning boxes taller than the viewport to the top). Presses never scroll.
 
 ### Context
 
@@ -1334,6 +1412,12 @@ Every element is a flex item of its parent `Column` or `Row`, and every view roo
   - Otherwise, its content width is `min(natural, max(min_content, offered))` (or `min_content` / `natural` when an ancestor measures its own min-content or max-content size), further clamped by the label's own `min_width` and `max_width` converted to its content box (so a label's `max_width` also caps its content-derived base size in a `Row`, unless its `min_width` or its horizontal padding is larger).
   - Content height is the text wrapped at that content width (the natural height whenever content width is at or above natural width). A `height` sets preferred height, while the automatic minimum in a `Column` still uses the wrapped content height unless `min_height` is set.
 - **Line breaks and painting.** The system text engine uses Parley's default line breaking, which does not split words; a word wider than its box overflows and clips to the rounded content rectangle. Painting receives each label's final unrounded content width (`DrawText::wrap_width`) so pixel rounding of the layout box cannot add, remove or move line breaks.
+- **`TextInput` layout.** A `TextInput` lays out as a fixed-content leaf whatever its text: `10 × size` logical pixels wide and `ceil(1.25 × size)` logical pixels high, plus padding. Its automatic minimum size follows RFC 0009 (min-content along the parent's main axis, capped by `width`/`height` and `max_width`/`max_height`, never below padding), so in a `Row` it does not shrink below its content width unless `width`, `max_width` or `min_width(0)` allows it. Its single displayed line is vertically centered in the content box, shifted by the horizontal text offset and clipped to the content box (`DrawTextLine`).
+- **`ScrollView` layout, viewport and offsets.** A `ScrollView` lays out its children vertically like a `Column`, with two differences: children start at the top (`justify-content: flex-start`) so overflow stays at the bottom, and it is a Taffy scroll container (`overflow: hidden` on both axes), giving it an automatic minimum size of `0` on both axes so it shrinks inside a bounded parent.
+  - Because a content-sized parent grows with its content as in CSS, any `Column` between the window and a `ScrollView` needs `min_height(0)` or a bounded height so the scroll view receives a finite height and scrolls instead of expanding.
+  - The **viewport** is the scroll view's border box with its corner radius. Borders take no layout space and paint under scrolled content, and padding scrolls with the children.
+  - The maximum vertical offset (**range**) is `Layout::scroll_height()` of the rounded Taffy layout (including bottom padding). Painting a frame checks every range: a range that is not finite, or is negative, fails that frame (`weft snapshot` does not paint and reports no range).
+  - Each `ScrollView` occurrence retains its vertical offset in `[0, range]` by occurrence identity (clamped every frame; forgotten when the occurrence disappears; new occurrences start at `0`). Painting pushes `PushClip` with the rounded viewport, shifts children up by the offset rounded to whole logical pixels (nested offsets add up), and pops `PopClip`. Hit testing clips against the rounded viewports of all enclosing scroll views.
 
 The following example uses flex bounds, `grow` and `shrink` inside a bounded `Column` and `Row` so the label fills remaining space and wraps when narrow while the button keeps its size (`weft check` succeeds):
 
@@ -1358,20 +1442,20 @@ Visual defaults come from the element's active theme (the built-in theme when no
 | Token | Kind | Built-in value | Default for |
 | --- | --- | --- | --- |
 | `window_bg` | color | `#181818` | window background (from the root instance's active theme) |
-| `text` | color | `#ffffff` | label color of `Text` and `Button` |
+| `text` | color | `#ffffff` | label color of `Text` and `Button`; text, caret and preedit underline color of `TextInput` |
 | `button_bg` | color | `#505050` | `Button` idle background (see precedence below) |
 | `button_hover_bg` | color | `#606060` | `Button` hovered background (see precedence below) |
 | `button_pressed_bg` | color | `#404040` | `Button` hovered-and-pressed background (see precedence below) |
-| `surface` | color | `#242424` | none (for styles) |
-| `muted` | color | `#a3a3a3` | none (for styles) |
-| `accent` | color | `#3b82f6` | none (for styles) |
+| `surface` | color | `#242424` | `TextInput` background |
+| `muted` | color | `#a3a3a3` | `TextInput` placeholder color (not styleable in M3c) |
+| `accent` | color | `#3b82f6` | focus ring stroke color (2 logical px, 3 px outset) |
 | `on_accent` | color | `#ffffff` | none (for styles) |
-| `border` | color | `#3a3a3a` | none (for styles) |
+| `border` | color | `#3a3a3a` | `TextInput` default border color (width `1`) |
 | `danger` | color | `#ef4444` | none (for styles) |
-| `gap` | number | `10` | `gap` of a `Column` or `Row` without `gap` |
-| `button_padding` | number | `8` | `padding_x` / `padding_y` of a `Button` unset on that axis |
-| `font_size` | number | `16` | font size of a `Text` or `Button` without `size` |
-| `button_radius` | number | `0` | corner `radius` of a `Button` without `radius` |
+| `gap` | number | `10` | `gap` of a `Column`, `Row` or `ScrollView` without `gap` |
+| `button_padding` | number | `8` | `padding_x` / `padding_y` of a `Button` or `TextInput` unset on that axis |
+| `font_size` | number | `16` | font size of a `Text`, `Button` or `TextInput` without `size` |
+| `button_radius` | number | `0` | corner `radius` of a `Button` or `TextInput` without `radius` |
 
 A `Button`'s effective background is chosen in this precedence order:
 
@@ -1381,10 +1465,11 @@ A `Button`'s effective background is chosen in this precedence order:
 
 The remaining defaults are fixed and are not theme tokens:
 
-- Main axis: children are centered along the main axis; view roots are stacked vertically and centered in the window.
+- Main axis: `Column` and `Row` center children along the main axis; `ScrollView` starts children at the top (`flex-start`); view roots are stacked vertically and centered in the window.
 - `align`: `start`.
-- Font weight: `regular`; label text alignment: centered.
-- Padding and radius of non-buttons: `0` logical pixels.
+- Font weight: `regular` (on `TextInput`, `regular` unless `bold` is set); label text alignment: centered on `Text` and `Button`, start-aligned single line on `TextInput`.
+- `TextInput` default border width: `1` logical pixel (with the active theme's `border` color).
+- Padding and radius of `Column`, `Row`, `Text` and `ScrollView`: `0` logical pixels.
 - Flex factors: `grow` is `0`, `shrink` is `1`, and `min_width`, `max_width`, `min_height` and `max_height` are unset.
 
 Snapshot node paths such as `view[0].3.2` index the rendered built-in element tree (components, `if`, `for` and slots add no path step). The `weft snapshot` index lists the rendered tree and top-level `window` background and theme; `--node` reports each node's active `theme`, resolved style values and defaults; and `--explain` resolves through components, control flow and slots to the winning writer and supplying `token` (if any).
@@ -1407,9 +1492,9 @@ Style entries and modifier arguments accept literals, theme token references (`t
 | `bg` | color (literal or color token) | all |
 | `border` | `(width, color)` (literals or matching tokens) | all |
 | `hover_bg` | color (literal or color token) | `Button` |
-| `size` | number (literal or number token) | `Text`, `Button` |
-| `color` | color (literal or color token) | `Text`, `Button` |
-| `bold` | boolean; the modifier `.bold()` takes no argument | `Text`, `Button` |
+| `size` | number (literal or number token) | `Text`, `Button`, `TextInput` |
+| `color` | color (literal or color token) | `Text`, `Button`, `TextInput` |
+| `bold` | boolean; the modifier `.bold()` takes no argument | `Text`, `Button`, `TextInput` |
 | `use` | style name | as for the properties it applies |
 
 ### Ranges, Precedence and Diagnostics
@@ -1553,17 +1638,17 @@ component ModifierArgument {
 
 ## 10. Actions
 
-Button click handlers, component callback `prop` arguments and lifecycle hooks (`on_mount`, `on_unmount`) execute action blocks (`{ statement, ... }` or `|params| { statement, ... }`). Button `on_click` and callback `prop` arguments also accept a forwarded callback `prop` (`on_click: on_confirm`, `on_pick: my_pick`). Commas between statements are optional, and an empty block `{}` is allowed.
+Button click handlers (`on_click`), `TextInput` handlers (`on_change`, `on_submit`), component callback `prop` arguments and lifecycle hooks (`on_mount`, `on_unmount`) execute action blocks (`{ statement, ... }` or `|params| { statement, ... }`). `on_click`, `on_change`, `on_submit` and callback `prop` arguments also accept a forwarded callback `prop` (`on_click: on_confirm`, `on_change: on_edit`, `on_submit: on_send`, `on_pick: my_pick`). Commas between statements are optional, and an empty block `{}` is allowed.
 
 ### Parameter Lists
 
 An action block may start with a parameter list before `{`: `|a, b|`, `|a,|`, `|a|`, `||` or `| |`. Omitting the list, writing `||` and writing `| |` all declare zero parameters.
 
-- The parameter count must match the expected callback signature (`on_click`, `on_mount` and `on_unmount` expect zero parameters; a component callback `prop` expects the parameter list of its `action(...)` type); a different count produces `type.mismatch` at the parameter list (or at the block when no parameter list is written), and the parameters are bound with unknown type so their uses do not cascade.
-- When the count matches, each parameter receives the corresponding type from the callback `prop`'s `action(...)` type and can be read in expressions, passed as callback or method arguments, and interpolated in string templates when its type is displayable.
+- The parameter count must match the expected callback signature (`on_click`, `on_submit`, `on_mount` and `on_unmount` expect zero parameters; `on_change` expects one `string` parameter; a component callback `prop` expects the parameter list of its `action(...)` type); a different count produces `type.mismatch` at the parameter list (or at the block when no parameter list is written), and the parameters are bound with unknown type so their uses do not cascade.
+- When the count matches, each parameter receives its expected type (`string` for `on_change`, or the corresponding type from the callback `prop`'s `action(...)` type) and can be read in expressions, passed as callback or method arguments, and interpolated in string templates when its type is displayable.
 - Parameters are read-only local names. Assigning to a parameter produces `action.immutable`.
 - A parameter that repeats a component field name, an enclosing loop or pattern name, or an earlier parameter produces `name.duplicate` at the parameter.
-- Using an action block, with or without parameters, anywhere other than `on_click`, a component callback `prop` argument or a lifecycle hook produces `action.context`.
+- Using an action block, with or without parameters, anywhere other than `on_click`, `on_change`, `on_submit`, a component callback `prop` argument or a lifecycle hook produces `action.context`.
 
 ### Assignments and Call Statements
 
@@ -1574,7 +1659,8 @@ Each statement inside an action block is either an assignment (`target = express
 
 ### Forwarding
 
-- On `Button`, `on_click: name` forwards a callback `prop` directly when `name` is a callback `prop` with no parameters (`action` or `action()`). Forwarding a callback `prop` that takes parameters produces `type.mismatch`. Supplying any other non-block value to `on_click` produces `action.context`.
+- On `Button`, `on_click: name`—and on `TextInput`, `on_submit: name`—forwards a callback `prop` directly when `name` is a callback `prop` with no parameters (`action` or `action()`). Forwarding a callback `prop` that takes parameters produces `type.mismatch`. Supplying any other non-block value produces `action.context`.
+- On `TextInput`, `on_change: name` forwards a callback `prop` directly when `name` is a callback `prop` of type `action(string)`. Forwarding a callback `prop` with another signature produces `type.mismatch`. Supplying any other non-block value produces `action.context`.
 - On a component invocation, `prop_name: name` forwards a callback `prop` of the caller directly when its `action` type is identical to the callee prop's type. A callback with a different `action` type, or any other non-block value passed to a callback `prop`, produces `type.mismatch`.
 
 ### Execution, Order and Failure
@@ -1583,9 +1669,9 @@ Statements run in source order inside a single reactive batch. Each assignment t
 
 Each callback invocation runs three steps in order inside the outer action's reactive batch:
 
-1. Check the per-action limits (which apply independently to each outer click action and to each lifecycle hook): invocation depth must not exceed 64, and total invocations in one outer action or hook must not exceed 65,536 (no-op invocations count too). Exceeding either limit is an evaluation error that stops the action or hook before arguments are evaluated.
+1. Check the per-action limits (which apply independently to each outer click/keyboard activation, `on_change`/`on_submit` action and lifecycle hook): invocation depth must not exceed 64, and total invocations in one outer action or hook must not exceed 65,536 (no-op invocations count too). Exceeding either limit is an evaluation error that stops the action or hook before arguments are evaluated.
 2. Evaluate the arguments from left to right in the invoking block's context (including its own parameters).
-3. Resolve the callee in the invoking instance and run the bound callback block in its authoring component instance, binding its parameters to the evaluated arguments. Assignments write the author instance's `state` fields and nested invocations resolve in the author instance; forwarded callbacks keep their original author instance. A callback block written in a loop or pattern body reads the current loop and pattern bindings of the component instance created by the call that received it (preserved when forwarded). An omitted callback prop or an unbound root callback does nothing (host event binding for root callbacks is planned for M3c), though its arguments are still evaluated, so a failing argument (such as division by zero) stops the outer action.
+3. Resolve the callee in the invoking instance and run the bound callback block in its authoring component instance, binding its parameters to the evaluated arguments. Assignments write the author instance's `state` fields and nested invocations resolve in the author instance; forwarded callbacks keep their original author instance. A callback block written in a loop or pattern body reads the current loop and pattern bindings of the component instance created by the call that received it (preserved when forwarded). A Rust host embedding the program through the experimental `weft-host` crate binds root callback `prop`s with `App::on_event` ([RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)); invoking a bound root callback (including when forwarded to a child or to `on_click`, `on_change` or `on_submit`) queues a host event under the root prop's name, delivered on the UI thread after the outer action or submission hooks finish. An omitted callback prop or an unbound root callback does nothing, though its arguments are still evaluated, so a failing argument (such as division by zero) stops the outer action.
 
 If any statement fails at any depth during evaluation, the whole outer action stops while earlier assignments at every level remain committed. The running window prints `action error: ...` to stderr and stays interactive.
 
@@ -1734,13 +1820,13 @@ Each command places different requirements on the analyzed graph:
 | `style.value` | A style value, theme token value, numeric token reference (out of range in the built-in theme or any reachable theme), or folded numeric argument out of range, or an arithmetic error while folding a numeric argument, such as a zero divisor, even when the numerator reads a field |
 | `theme.token` | An unknown theme token name in a theme declaration entry or a `theme.TOKEN` reference |
 | `theme.context` | A `theme` type (annotated or inferred, such as `[dark]` or `some(dark)`) anywhere other than the whole type of a `prop`, `state`, `derived` field or a `context` |
-| `name.duplicate` | A name used twice among the components, contexts, records, styles and themes of one file, imported names included (two styles produce `style.duplicate`); a record named like a built-in type (`int`, `float`, `string`, `bool`, `theme`, `list`, `option`, `action`); a component named after a built-in element (`Column`, `Row`, `Text`, `Button`) or `slot`; a duplicate field in one component (including `inject`) or record; a duplicate token in one theme; a second `theme = expr` member in one component; two `provide` members for the same context in one component; a second `on_mount` or `on_unmount` lifecycle hook in one component; a loop or pattern variable repeating the other variable of the same `for`, a field (including `inject`) or an enclosing loop or pattern variable; or an action parameter repeating a field (including `inject`), an enclosing loop or pattern variable, or an earlier parameter |
-| `name.undefined` | An undefined name in an expression (including reading a loop's own `index` in its `key` clause, a name in a record or context default, or reading an `inject` field in a `prop` or `state` initializer; in each case a visible theme of that name is named instead), template placeholder (including a theme declaration name when no local field, parameter, loop or pattern name matches), assignment target, call statement, or a `provide` / `inject` naming anything other than a visible context |
+| `name.duplicate` | A name used twice among the components, contexts, records, styles and themes of one file, imported names included (two styles produce `style.duplicate`); a record named like a built-in type (`int`, `float`, `string`, `bool`, `theme`, `list`, `option`, `action`); a component named after a built-in element (`Column`, `Row`, `Text`, `Button`, `TextInput`, `ScrollView`) or `slot`; a duplicate field in one component (including `inject`) or record; a duplicate token in one theme; a second `theme = expr` member in one component; two `provide` members for the same context in one component; a second `on_mount` or `on_unmount` lifecycle hook in one component; a loop or pattern variable repeating the other variable of the same `for`, a field (including `inject`) or an enclosing loop or pattern variable; or an action parameter repeating a field (including `inject`), an enclosing loop or pattern variable, or an earlier parameter |
+| `name.undefined` | An undefined name in an expression (including reading a loop's own `index` in its `key` clause, a name in a record or context default, or reading an `inject` field in a `prop` or `state` initializer; in each case a visible theme of that name is named instead), template placeholder (including a theme declaration name when no local field, parameter, loop or pattern name matches), `TextInput` `bind:` target, assignment target, call statement, or a `provide` / `inject` naming anything other than a visible context |
 | `type.unknown` | A type annotation that names no type: an unknown name, a `list` or `option` without exactly one type argument, or a type argument on any other type |
 | `type.depth` | A type that nests lists, options and records more than 32 levels deep, in an annotation, a record declaration or an inferred expression type |
 | `type.recursive` | A record that contains itself through its field types (including lists and options), or whose field defaults construct it again (one diagnostic per record in the cycle) |
 | `type.inference` | An empty list literal `[]` or `none` in a position without an expected type (including `if some(x) = none`) |
-| `type.mismatch` | An operand, initializer, context default, `provide` expression, `theme = expr` member expression, argument, list element, assignment, `if` condition (must be `bool`), `if some(x) = expr` operand (must be an option), `for` list (must be `list`) or `for` key (must be `int` or `string`) of the wrong type, including a list, record, option, theme or callback used as a label or placeholder, an action block whose parameter count differs from its expected callback type (including a lifecycle hook that declares parameters), a forwarded callback prop whose signature does not match, or a non-callback value passed to a callback prop |
+| `type.mismatch` | An operand, initializer, context default, `provide` expression, `theme = expr` member expression, argument, list element, assignment, `if` condition (must be `bool`), `if some(x) = expr` operand (must be an option), `for` list (must be `list`) or `for` key (must be `int` or `string`) of the wrong type, including a list, record, option, theme or callback used as a label or placeholder, a non-`string` `TextInput` value, `placeholder` or `bind` target `state` field, an action block whose parameter count differs from its expected callback type (including `on_change`, `on_submit` and lifecycle hooks), a forwarded callback prop whose signature does not match, or a non-callback value passed to a callback prop |
 | `field.initializer` | A `prop` or `state` with neither type nor initializer, a `state` or `context` without a default expression whose type has no default (such as `theme` or a record with a required field), or a `derived` without an initializer |
 | `prop.missing` | A component invocation omitting a `prop` that has neither an initializer nor a type default (once per missing prop) |
 | `record.field` | A missing required field or an unknown field in a record construction or `with`, or a `.name` that is not a field of the value |
@@ -1751,9 +1837,9 @@ Each command places different requirements on the analyzed graph:
 | `number.division_by_zero` | Division by the literal `0` or `0.0`, optionally negated, in a numeric expression |
 | `view.missing` | A component without a `view` block |
 | `view.empty` | A present, well-formed combined `view` with no root element |
-| `element.unknown` | A node name that is neither a built-in element (`Column`, `Row`, `Text`, `Button`) nor a visible component |
-| `element.arity` | The wrong number of positional arguments on an element, a positional argument on a component invocation or in a record construction or `with`, or a named argument in `some(...)`, a list or option method call, or a callback invocation |
-| `element.children` | Children on `Text` or `Button`, or default content on a component invocation whose callee has no default `slot` outlet |
+| `element.unknown` | A node name that is neither a built-in element (`Column`, `Row`, `Text`, `Button`, `TextInput`, `ScrollView`) nor a visible component |
+| `element.arity` | The wrong number of positional arguments on an element (including `TextInput` with neither a value nor `bind`, or more than one positional argument), a positional argument on a component invocation or in a record construction or `with`, or a named argument in `some(...)`, a list or option method call, or a callback invocation |
+| `element.children` | Children on `Text`, `Button` or `TextInput`, or default content on a component invocation whose callee has no default `slot` outlet |
 | `slot.unknown` | A `slot(name) { ... }` provider for a name the called component has no outlet for |
 | `slot.duplicate` | Two outlets for the same slot name (default included) in one component, or two providers for the same slot name in one call |
 | `slot.context` | A `slot(name) { ... }` provider anywhere other than directly inside a component invocation's child block (including inside an `if` or `for` within a child block), or a `slot` / `slot(name)` outlet inside a `for` body |
@@ -1761,7 +1847,9 @@ Each command places different requirements on the analyzed graph:
 | `argument.unsupported` | A named argument that a known element does not accept, or a name that is not a `prop` of the called component (including `state` and `derived` fields) |
 | `argument.unknown` | An argument name that no element uses, on an unknown element |
 | `argument.enum` | An `align` or `weight` value that is not an allowed name |
-| `action.context` | An action block (with or without parameters) outside `on_click`, callback `prop` arguments and lifecycle hooks (`on_mount`, `on_unmount`), an `on_click` value that is neither an action block nor a forwarded callback `prop`, an `action` type that is not the whole type of a `prop` (including on a `context` or inside `option<T>`), an initializer on a callback `prop`, or a callback used as a value or called in expression position |
+| `bind.target` | A `TextInput` `bind:` argument that is not a bare `state` field name (including a `prop`, `derived` or `inject` field, a loop variable, a pattern binding, a callback parameter, a visible theme or a non-name expression) |
+| `bind.conflict` | A `TextInput` `bind:` argument combined with a positional value or with `on_change` |
+| `action.context` | An action block (with or without parameters) outside `on_click`, `on_change`, `on_submit`, callback `prop` arguments and lifecycle hooks (`on_mount`, `on_unmount`), an `on_click`, `on_change` or `on_submit` value that is neither an action block nor a forwarded callback `prop`, an `action` type that is not the whole type of a `prop` (including on a `context` or inside `option<T>`), an initializer on a callback `prop`, or a callback used as a value or called in expression position |
 | `action.immutable` | An assignment to a `prop` (including a callback `prop`), a `derived` field, an `inject` field, an action block parameter, a loop variable or a pattern binding |
 | `internal.lowering` | An internal compiler error that should not occur; report it |
 | `io.entry` | JSON output only: the entry file cannot be read, is over 1 MiB, or is not UTF-8 |
@@ -1772,10 +1860,10 @@ Each command places different requirements on the analyzed graph:
 ### Messages from `run` and `dev`
 
 - **Fatal errors in `weft run`** print one line `runtime error: ...` and exit 1. They cover window, GPU and text-engine startup failures, field initializers, record field defaults and context defaults that fail before a window opens (for example `runtime error: integer division by zero` or ``runtime error: default of context `theme` failed: integer division by zero``), a root `prop` that has neither an initializer nor a default (``runtime error: root component `App` requires prop `todo` ``), a failing first frame (`initial frame evaluation failed: ...`), and presentation errors at any time (`render error: ...`).
-- **Later frames.** After a frame has been submitted, a failed frame preparation (a duplicate key included) prints `frame evaluation error: ...` to stderr while keeping the last submitted frame and its committed hit map interactive. While a DPI change has not yet been committed by a rendered frame, clicks are suspended.
-- **Actions and hooks.** A failed click action or lifecycle hook prints `action error: ...` while keeping earlier assignments in the block; when a hook fails, the remaining hooks of the submission still run.
+- **Later frames.** After a frame has been submitted, a failed frame preparation (a duplicate key or invalid text query included) prints `frame evaluation error: ...` to stderr while keeping the last submitted frame and its committed hit map interactive. While a DPI change has not yet been committed by a rendered frame, clicks and mouse-wheel events are suspended (keys are not).
+- **Actions, hooks and host writes.** A failed click, keyboard activation, `on_change`, `on_submit` action or lifecycle hook prints `action error: ...` while keeping earlier assignments in the block; when a hook fails, the remaining hooks of the submission still run. In `weft-host` without an `on_error` handler, a host write or patch that fails when applied prints `host write failed: <prop>: <reason>`.
 - **`weft dev`.** At startup, source errors print file diagnostics and exit 1, while fatal startup or first-frame errors print `error: ...` and exit 1. After startup, a save with source errors prints text diagnostics; an entry I/O failure prints ``error: failed to read `PATH`: ...``; a dependency I/O failure produces a `module.import` diagnostic; and a candidate that fails state migration or its first frame prints `reload failed: ...`. Rejected reloads keep the active generation.
-- **Escaping.** `runtime error:` lines and `weft dev`'s `error:` lines escape CR and LF only. The engine's `frame evaluation error:`, `action error:` and `reload failed:` lines are printed unescaped.
+- **Escaping.** `runtime error:` lines and `weft dev`'s `error:` lines escape CR and LF only. The engine's `frame evaluation error:`, `action error:` and `reload failed:` lines are printed unescaped (`host write failed:` escapes CR and LF in the prop name while printing the rest unescaped).
 
 ## 12. Limits
 
@@ -1801,18 +1889,24 @@ Each command places different requirements on the analyzed graph:
 | Instances | Component instance nesting depth (root at depth 1) | 256 |
 | Actions | Callback invocation depth | 64 |
 | Actions | Callback invocations per outer action or hook | 65,536 |
+| Input | `TextInput` edit proposal | 1 MiB of UTF-8 (computed before copying, excluding `Cc` control characters; over-limit edits are ignored) |
+| Input | IME preedit text | 64 KiB of UTF-8 (longer preedits count as empty text while keeping composition active) |
+| Input | Edit text queried by a pointer press for caret placement | 512 KiB of UTF-8 (press skips the host query when exceeded and keeps the refreshed caret) |
 | Frame | Loop iterations per frame preparation, including iterations that render nothing | 100,000 |
-| Frame | Rendered built-in elements per frame | 20,000 |
+| Frame | Rendered built-in elements per frame (also bounds focus, edit state and scroll offsets) | 20,000 |
 | Frame | Rendered built-in element nesting depth (root elements at depth 1) | 256 |
-| Frame | Label text per frame | 512 KiB |
-| Frame | Measured label size | finite, `0..=1,000,000` logical pixels per axis |
+| Frame | Label and `TextInput` displayed text per frame | 512 KiB (each `Text` and `Button` label after evaluation and before measurement; each `TextInput` for its normalized value, or its placeholder when the value is empty, when the frame is built, replaced by its composed line when a focused input shows a preedit) |
+| Frame | Measured label size and `TextInput` text-query geometry | finite, `0..=1,000,000` logical pixels per axis/metric; preedit spans must satisfy `end >= start` (invalid answers fail the frame) |
 | Frame | Distinct positive wrap widths measured per label occurrence per preparation | 16 (plus 2 pre-measures at natural and zero width = at most 18 host calls) |
 
-Retained string, list, record and `some` allocations—including values held by `for` keys, component loop/pattern bindings and the loop/pattern bindings held by the hit map—are charged once, when an instance first retains them or the generation stores them as record or context defaults, shared across later retentions at no extra cost, and released when no retained value refers to them any more. String bytes count toward that instance's budget and the generation's total; list elements, record fields and `some` cells count only toward the generation's total. `none` and `theme` values are not allocations and count toward no budget. During frame preparation, newly staged retentions are charged alongside the last submitted frame (with shared allocations charged once); an abandoned preparation releases the charges that only its staged state held, and a submission releases charges held only by the replaced frame. Memos are not staged: a surviving memo that computed from a staged binding keeps its value and charge until it recomputes or its instance is disposed. Record and context defaults are stored once per generation and count only toward the generation's totals. Dropping the generation releases its references to them, and each charge is released when the last retained reference to the allocation is dropped. Full budgets, enforcement locations and threat-model assumptions are listed in [Resource Budgets](threat-model.md#5-resource-budgets).
+Retained string, list, record and `some` allocations—including values held by `for` keys, component loop/pattern bindings, the loop/pattern bindings held by the hit map and focus order (for `TextInput` value, `on_change` and `on_submit`), and occurrence identities with their loop keys held by focus, edit state, focus order and every `ScrollView` occurrence (even without focusable descendants)—are charged once, when an instance first retains them or the generation stores them as record or context defaults, shared across later retentions and across maps and staged/submitted frames at no extra cost, and released when no retained value refers to them any more. String bytes count toward that instance's budget and the generation's total; list elements, record fields and `some` cells count only toward the generation's total. `none` and `theme` values are not allocations and count toward no budget. During frame preparation, newly staged retentions are charged alongside the last submitted frame (with shared allocations charged once); an abandoned preparation releases the charges that only its staged state held, and a submission releases charges held only by the replaced frame. Memos are not staged: a surviving memo that computed from a staged binding keeps its value and charge until it recomputes or its instance is disposed. Record and context defaults are stored once per generation and count only toward the generation's totals. Dropping the generation releases its references to them, and each charge is released when the last retained reference to the allocation is dropped. Full budgets (including `weft-host` write-queue and host-event bounds), enforcement locations and threat-model assumptions are listed in [Resource Budgets](threat-model.md#5-resource-budgets).
 
 ## 13. Not Yet Implemented
 
-- **Planned in M3c**: host events for bound root `action` props, focus and keyboard activation, `TextInput`, `ScrollView`, the public embedding API, and the asynchronous host data bridge.
+- **Planned (M5 or later)**:
+  - **Rich text editing and IME**: text selection (including double/triple-click), clipboard, undo/redo, moving by word or grapheme cluster, complete bidirectional editing, multi-line text input, a blinking caret, focus styles, and native IME candidate window positioning over the preedit span.
+  - **Scrolling**: smooth scrolling, scroll chaining per gesture, scrollbars, and horizontal or keyboard scrolling.
+  - **Focus, input and composition**: focus tree with scopes or custom order, global/local keybindings, accessibility (`accesskit`), and two-way binding of component props.
 - **Not scheduled**: block comments, exponent and leading-dot float literals, a string `+` operator, and an escape for literal `{name}`.
 - **Known gaps** (current behavior, not intended features):
   - repeated `view` blocks inside a component are accepted and their root elements are concatenated;

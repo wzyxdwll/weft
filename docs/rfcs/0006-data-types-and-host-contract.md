@@ -1,6 +1,6 @@
 # RFC 0006: Records, lists, callbacks and the host contract
 
-- **Status**: Implemented for M3a (records, lists, callbacks, root-prop defaults) and M3b (option values); host events are planned for M3c
+- **Status**: Implemented for M3a (records, lists, callbacks, root-prop defaults), M3b (option values) and M3c (host events, through [RFC 0010](0010-embedding-api-and-host-bridge.md))
 - **Author(s)**: Weft contributors
 - **Created**: 2026-12-03
 - **Target Milestone**: M3a (records, lists, callbacks); M3b (option values); M3c (host bridge)

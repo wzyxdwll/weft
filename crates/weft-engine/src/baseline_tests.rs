@@ -138,7 +138,7 @@ fn escape_text(s: &str) -> String {
 
 /// Hand-written deterministic frame serializer: one line per paint command and per hit target.
 /// Matches `PaintCommand` exhaustively so adding a new variant fails to compile here.
-fn serialize_frame(list: &DisplayList, hit_buttons: &[HitButton]) -> String {
+pub(super) fn serialize_frame(list: &DisplayList, hit_buttons: &[HitButton]) -> String {
     let mut out = String::new();
     for cmd in list.commands() {
         match cmd {
@@ -205,6 +205,36 @@ fn serialize_frame(list: &DisplayList, hit_buttons: &[HitButton]) -> String {
                     escape_text(text),
                 );
             }
+            PaintCommand::DrawTextLine {
+                rect,
+                offset_x,
+                text,
+                font_size,
+                weight,
+                color,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "paint draw_text_line rect={} offset_x={:.2} size={:.2} weight={} color={} text={}",
+                    format_rect(*rect),
+                    clean_zero(*offset_x),
+                    clean_zero(*font_size),
+                    format_weight(*weight),
+                    format_color(*color),
+                    escape_text(text),
+                );
+            }
+            PaintCommand::PushClip { rect, radius } => {
+                let _ = writeln!(
+                    out,
+                    "paint push_clip rect={} radius={:.2}",
+                    format_rect(*rect),
+                    clean_zero(*radius),
+                );
+            }
+            PaintCommand::PopClip => {
+                let _ = writeln!(out, "paint pop_clip");
+            }
         }
     }
     for button in hit_buttons {
@@ -219,7 +249,7 @@ fn serialize_frame(list: &DisplayList, hit_buttons: &[HitButton]) -> String {
     out
 }
 
-fn assert_golden(name: &str, actual: &str, expected: &str) {
+pub(super) fn assert_golden(name: &str, actual: &str, expected: &str) {
     let expected_norm = expected.replace("\r\n", "\n");
     if actual != expected_norm {
         panic!(
@@ -288,7 +318,10 @@ fn counter_frame_goldens_match_baseline() {
         PaintCommand::FillRoundedRect { .. }
         | PaintCommand::StrokeRoundedRect { .. }
         | PaintCommand::FillRoundedBorder { .. }
-        | PaintCommand::DrawText { .. } => None,
+        | PaintCommand::DrawText { .. }
+        | PaintCommand::DrawTextLine { .. }
+        | PaintCommand::PushClip { .. }
+        | PaintCommand::PopClip => None,
     });
     if hit1_fill.as_deref() != Some("#38bdf8ff") {
         panic!(
@@ -499,7 +532,10 @@ fn outcome(src: &str, fields: &[&str], click_button: Option<usize>) -> Outcome {
             PaintCommand::DrawText { text, .. } => Some(text.as_ref().to_owned()),
             PaintCommand::FillRoundedRect { .. }
             | PaintCommand::StrokeRoundedRect { .. }
-            | PaintCommand::FillRoundedBorder { .. } => None,
+            | PaintCommand::FillRoundedBorder { .. }
+            | PaintCommand::DrawTextLine { .. }
+            | PaintCommand::PushClip { .. }
+            | PaintCommand::PopClip => None,
         })
         .collect();
 
@@ -991,7 +1027,10 @@ fn action_failure_commits_preceding_write_returns_error_and_allows_later_clicks(
         PaintCommand::DrawText { text, .. } => text.as_ref() == "a=3,b=25",
         PaintCommand::FillRoundedRect { .. }
         | PaintCommand::StrokeRoundedRect { .. }
-        | PaintCommand::FillRoundedBorder { .. } => false,
+        | PaintCommand::FillRoundedBorder { .. }
+        | PaintCommand::DrawTextLine { .. }
+        | PaintCommand::PushClip { .. }
+        | PaintCommand::PopClip => false,
     });
     assert!(
         has_summary,

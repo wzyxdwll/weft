@@ -1,0 +1,19 @@
+program file=app.wf runnable=c0
+component c0 App @81..458
+  field f0 state draft: string @99..123 = "":string@121..123
+  field f1 state pad: int @126..144 = 8:int@143..144
+  derived_order []
+  action a0 |p0 text: string @266..277| @266..277 [f0 = p0:string@266..277 @266..277]
+  action a1 |p0 v: string @344..345| @343..360 [f0 = p0:string@357..358 @349..358]
+  node n0 view[0] ScrollView @158..452 align=stretch gap=6:int@174..175 style={padding_x=b0, padding_y=b0, width=320, height=180, bg=#0f172aff, radius=10, border=(1, #334155ff), grow=1} bindings=[b0(arg#1 padding @177..189 = f1:int@186..189)]
+    node n1 view[0].0 TextInput @256..303 value=f0:string@272..277 placeholder="Add item":string@292..302 on_change=a0 style={}
+    node n2 call c1 Forwarder site=0 @310..361 args=[f0(value)=f0:string@327..332 @320..332, f1(on_edit)=a1 @334..360]
+    node n3 view[0].2 ScrollView @368..446 gap=4:int@384..385 style={}
+      node n4 view[0].2.0 Button @397..413 label="Item 1":string@404..412 style={}
+      node n5 view[0].2.1 Button @422..438 label="Item 2":string@429..437 style={}
+component c1 Forwarder @459..593
+  field f0 prop value: string @483..506 = "":string@504..506
+  field f1 prop on_edit: action(string) @509..537 = default
+  derived_order []
+  action a0 |p0 text: string @579..586| @579..586 [call f1(p0:string@579..586) @579..586]
+  node n0 view[0] TextInput @551..587 value=f0:string@561..566 on_change=a0 style={}

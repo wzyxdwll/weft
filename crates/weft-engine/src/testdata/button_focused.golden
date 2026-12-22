@@ -1,0 +1,4 @@
+paint fill_rounded_rect rect=(136.00,42.00,48.00,36.00) radius=6.00 color=#334155ff
+paint draw_text rect=(144.00,50.00,32.00,20.00) size=16.00 weight=regular align=center color=#f8fafcff text="Save"
+paint stroke_rounded_rect rect=(133.00,39.00,54.00,42.00) radius=9.00 stroke_width=2.00 color=#38bdf8ff
+hit index=0 rect=(136.00,42.00,48.00,36.00) has_action=true

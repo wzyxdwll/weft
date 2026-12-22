@@ -6,6 +6,7 @@
 //! downstream hosts never interpret AST nodes.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::{self, Display};
 use std::path::Path;
 use std::sync::Arc;
@@ -463,7 +464,7 @@ impl LoopVar {
     }
 }
 
-/// Validated cross-axis alignment value for container elements (`Column`, `Row`).
+/// Validated cross-axis alignment value for container elements (`Column`, `Row`, `ScrollView`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Align {
     Start,
@@ -988,7 +989,7 @@ impl Action {
     }
 }
 
-/// Lowered built-in UI element node (`Column`, `Row`, `Text`, or `Button`).
+/// Lowered built-in UI element node (`Column`, `Row`, `Text`, `Button`, `TextInput`, or `ScrollView`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElementViewNode {
     element: BuiltinElement,
@@ -997,7 +998,11 @@ pub struct ElementViewNode {
     align: Option<Align>,
     gap: Option<TypedExpr>,
     label: Option<TypedExpr>,
+    value: Option<TypedExpr>,
+    placeholder: Option<TypedExpr>,
     on_click: Option<ActionId>,
+    on_change: Option<ActionId>,
+    on_submit: Option<ActionId>,
     children: Vec<NodeId>,
     bindings: Vec<BindingId>,
 }
@@ -1011,7 +1016,11 @@ impl ElementViewNode {
         align: Option<Align>,
         gap: Option<TypedExpr>,
         label: Option<TypedExpr>,
+        value: Option<TypedExpr>,
+        placeholder: Option<TypedExpr>,
         on_click: Option<ActionId>,
+        on_change: Option<ActionId>,
+        on_submit: Option<ActionId>,
         children: Vec<NodeId>,
         bindings: Vec<BindingId>,
     ) -> Self {
@@ -1022,7 +1031,11 @@ impl ElementViewNode {
             align,
             gap,
             label,
+            value,
+            placeholder,
             on_click,
+            on_change,
+            on_submit,
             children,
             bindings,
         }
@@ -1053,8 +1066,24 @@ impl ElementViewNode {
         self.label.as_ref()
     }
 
+    pub const fn value(&self) -> Option<&TypedExpr> {
+        self.value.as_ref()
+    }
+
+    pub const fn placeholder(&self) -> Option<&TypedExpr> {
+        self.placeholder.as_ref()
+    }
+
     pub const fn on_click(&self) -> Option<ActionId> {
         self.on_click
+    }
+
+    pub const fn on_change(&self) -> Option<ActionId> {
+        self.on_change
+    }
+
+    pub const fn on_submit(&self) -> Option<ActionId> {
+        self.on_submit
     }
 
     pub fn children(&self) -> &[NodeId] {
@@ -1715,6 +1744,8 @@ pub struct ExecutableProgram {
     contexts: Vec<Context>,
     themes: Vec<Theme>,
     types: TypeTable,
+    source_visible_themes: BTreeMap<Arc<str>, ThemeId>,
+    file_visible_themes: BTreeMap<Arc<Path>, BTreeMap<Arc<str>, ThemeId>>,
 }
 
 impl ExecutableProgram {
@@ -1725,6 +1756,8 @@ impl ExecutableProgram {
             contexts: Vec::new(),
             themes: Vec::new(),
             types: TypeTable::default(),
+            source_visible_themes: BTreeMap::new(),
+            file_visible_themes: BTreeMap::new(),
         }
     }
 
@@ -1740,6 +1773,22 @@ impl ExecutableProgram {
 
     pub(crate) fn with_themes(mut self, themes: Vec<Theme>) -> Self {
         self.themes = themes;
+        self
+    }
+
+    pub(crate) fn with_source_visible_themes(
+        mut self,
+        themes: BTreeMap<Arc<str>, ThemeId>,
+    ) -> Self {
+        self.source_visible_themes = themes;
+        self
+    }
+
+    pub(crate) fn with_file_visible_themes(
+        mut self,
+        themes: BTreeMap<Arc<Path>, BTreeMap<Arc<str>, ThemeId>>,
+    ) -> Self {
+        self.file_visible_themes = themes;
         self
     }
 
@@ -1763,6 +1812,16 @@ impl ExecutableProgram {
     /// Look up a theme by an id issued by this program.
     pub fn theme(&self, id: ThemeId) -> &Theme {
         &self.themes[id.index()]
+    }
+
+    /// Look up a theme visible in `component`'s defining file (declared there or imported into
+    /// it) by the bare name it has in that file.
+    pub fn visible_theme(&self, component: ComponentId, name: &str) -> Option<ThemeId> {
+        let comp = self.components.get(component.index())?;
+        match comp.file() {
+            Some(file) => self.file_visible_themes.get(file)?.get(name).copied(),
+            None => self.source_visible_themes.get(name).copied(),
+        }
     }
 
     /// Compound type table and record declarations of every module of the analyzed graph.
@@ -2223,6 +2282,14 @@ fn write_node_tree(
                 f.write_str(" label=")?;
                 write_typed_expr(f, types, label)?;
             }
+            if let Some(value) = el.value() {
+                f.write_str(" value=")?;
+                write_typed_expr(f, types, value)?;
+            }
+            if let Some(placeholder) = el.placeholder() {
+                f.write_str(" placeholder=")?;
+                write_typed_expr(f, types, placeholder)?;
+            }
             if let Some(align) = el.align() {
                 write!(f, " align={align}")?;
             }
@@ -2232,6 +2299,12 @@ fn write_node_tree(
             }
             if let Some(action_id) = el.on_click() {
                 write!(f, " on_click={action_id}")?;
+            }
+            if let Some(action_id) = el.on_change() {
+                write!(f, " on_change={action_id}")?;
+            }
+            if let Some(action_id) = el.on_submit() {
+                write!(f, " on_submit={action_id}")?;
             }
             f.write_str(" ")?;
             write_node_style(f, el.style())?;

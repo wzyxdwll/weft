@@ -87,6 +87,9 @@ pub struct LayoutStyle {
     pub shrink: f32,
     pub fill_width: bool,
     pub fill_height: bool,
+    /// When true, lays out as a Taffy scroll container (`overflow: hidden` on both axes,
+    /// `justify-content: flex-start`) and reports `scroll_height()` in [`LayoutNodeResult`].
+    pub scroll_container: bool,
 }
 
 impl Default for LayoutStyle {
@@ -109,6 +112,7 @@ impl Default for LayoutStyle {
             shrink: 1.0,
             fill_width: false,
             fill_height: false,
+            scroll_container: false,
         }
     }
 }
@@ -154,6 +158,8 @@ pub struct LayoutNodeResult {
     /// Final unrounded content-box width for a [`LeafContent::Text`] node
     /// (unrounded border-box width minus both horizontal paddings, never below `0.0`).
     pub unrounded_content_width: Option<f32>,
+    /// Rounded Taffy `Layout::scroll_height()` for scroll containers, or `0.0` for other nodes.
+    pub scroll_height: f32,
     pub children: Vec<LayoutNodeResult>,
 }
 
@@ -390,6 +396,17 @@ fn to_taffy_style(s: &LayoutStyle) -> tf::Style {
 
     tf::Style {
         display: tf::Display::Flex,
+        overflow: if s.scroll_container {
+            taffy::Point {
+                x: taffy::Overflow::Hidden,
+                y: taffy::Overflow::Hidden,
+            }
+        } else {
+            taffy::Point {
+                x: taffy::Overflow::Visible,
+                y: taffy::Overflow::Visible,
+            }
+        },
         flex_direction: match s.direction {
             FlexDirection::Row => tf::FlexDirection::Row,
             FlexDirection::Column => tf::FlexDirection::Column,
@@ -402,11 +419,15 @@ fn to_taffy_style(s: &LayoutStyle) -> tf::Style {
             AlignItems::End => tf::AlignItems::FLEX_END,
             AlignItems::Stretch => tf::AlignItems::STRETCH,
         },
-        justify_content: match s.justify_content {
-            JustifyContent::Start => tf::JustifyContent::FLEX_START,
-            JustifyContent::Center => tf::JustifyContent::CENTER,
-            JustifyContent::End => tf::JustifyContent::FLEX_END,
-            JustifyContent::SpaceBetween => tf::JustifyContent::SPACE_BETWEEN,
+        justify_content: if s.scroll_container {
+            tf::JustifyContent::FLEX_START
+        } else {
+            match s.justify_content {
+                JustifyContent::Start => tf::JustifyContent::FLEX_START,
+                JustifyContent::Center => tf::JustifyContent::CENTER,
+                JustifyContent::End => tf::JustifyContent::FLEX_END,
+                JustifyContent::SpaceBetween => tf::JustifyContent::SPACE_BETWEEN,
+            }
         },
         gap: tf::Size {
             width: tf::LengthPercentage::length(s.gap),
@@ -495,7 +516,7 @@ fn extract_results(
 ) -> LayoutNodeResult {
     enum Task<'a> {
         Enter(tf::NodeId, &'a LayoutNodeSpec, f32, f32),
-        Finish(Rect, Option<f32>, usize),
+        Finish(Rect, Option<f32>, f32, usize),
     }
     let mut stack = vec![Task::Enter(root_id, root_spec, 0.0, 0.0)];
     let mut results: Vec<LayoutNodeResult> = Vec::new();
@@ -520,19 +541,30 @@ fn extract_results(
                     }
                     LeafContent::None | LeafContent::Fixed(_) => None,
                 };
+                let scroll_height = if spec.style.scroll_container {
+                    layout.scroll_height()
+                } else {
+                    0.0
+                };
                 let taffy_children = tree.children(node_id).expect("missing taffy children");
                 let count = taffy_children.len().min(spec.children.len());
-                stack.push(Task::Finish(rect, unrounded_content_width, count));
+                stack.push(Task::Finish(
+                    rect,
+                    unrounded_content_width,
+                    scroll_height,
+                    count,
+                ));
                 for (cid, cspec) in taffy_children.into_iter().zip(spec.children.iter()).rev() {
                     stack.push(Task::Enter(cid, cspec, abs_x, abs_y));
                 }
             }
-            Task::Finish(rect, unrounded_content_width, child_count) => {
+            Task::Finish(rect, unrounded_content_width, scroll_height, child_count) => {
                 let split = results.len() - child_count;
                 let children = results.split_off(split);
                 results.push(LayoutNodeResult {
                     rect,
                     unrounded_content_width,
+                    scroll_height,
                     children,
                 });
             }
@@ -1464,5 +1496,231 @@ mod tests {
             let _ = compute_layout(&panic_root, vp, |_, _| panic!("deliberate callback panic"));
         });
         assert!(caught.is_err());
+    }
+
+    #[test]
+    fn scroll_container_starts_content_at_top_and_reports_zero_range_when_content_fits() {
+        let vp = Size {
+            width: 200.0,
+            height: 200.0,
+        };
+        let scroll = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Column,
+                justify_content: JustifyContent::Center,
+                padding_y: Some(10.0),
+                width: Some(120.0),
+                height: Some(160.0),
+                scroll_container: true,
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![box_node(LayoutStyle {
+                width: Some(80.0),
+                height: Some(30.0),
+                ..Default::default()
+            })],
+        };
+        let res = compute_layout(&scroll, vp, |_, _| 0.0).unwrap();
+        assert_eq!(res.rect.height, 160.0);
+        // Children start at the top padding edge rather than being centered vertically.
+        assert_eq!(res.children[0].rect.y, 10.0);
+        assert_eq!(res.scroll_height, 0.0);
+        assert_eq!(res.children[0].scroll_height, 0.0);
+    }
+
+    #[test]
+    fn scroll_container_shrinks_in_bounded_parent_on_both_axes() {
+        // Bounded Column: ScrollView shrinks below its 300px children without explicit min_height(0).
+        let tall_children: Vec<LayoutNodeSpec> = (0..3)
+            .map(|_| {
+                box_node(LayoutStyle {
+                    width: Some(250.0),
+                    height: Some(100.0),
+                    shrink: 0.0,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let bounded_col = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Column,
+                width: Some(120.0),
+                height: Some(150.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![LayoutNodeSpec {
+                style: LayoutStyle {
+                    direction: FlexDirection::Column,
+                    grow: 1.0,
+                    scroll_container: true,
+                    ..Default::default()
+                },
+                leaf: LeafContent::None,
+                children: tall_children.clone(),
+            }],
+        };
+        let col_res = compute_layout(
+            &bounded_col,
+            Size {
+                width: 400.0,
+                height: 400.0,
+            },
+            |_, _| 0.0,
+        )
+        .unwrap();
+        assert_eq!(col_res.scroll_height, 0.0);
+        assert_eq!(col_res.children[0].rect.height, 150.0);
+        assert_eq!(col_res.children[0].scroll_height, 150.0);
+
+        // Bounded Row: automatic minimum width is 0, so the scroll container shrinks horizontally too.
+        let bounded_row = LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Row,
+                width: Some(120.0),
+                height: Some(150.0),
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![LayoutNodeSpec {
+                style: LayoutStyle {
+                    direction: FlexDirection::Column,
+                    grow: 1.0,
+                    scroll_container: true,
+                    ..Default::default()
+                },
+                leaf: LeafContent::None,
+                children: tall_children,
+            }],
+        };
+        let row_res = compute_layout(
+            &bounded_row,
+            Size {
+                width: 400.0,
+                height: 400.0,
+            },
+            |_, _| 0.0,
+        )
+        .unwrap();
+        assert_eq!(row_res.children[0].rect.width, 120.0);
+    }
+
+    #[test]
+    fn content_sized_parent_grows_around_scroll_container() {
+        let make_tree = |parent_min_height: Option<f32>| LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Column,
+                fill_width: true,
+                fill_height: true,
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: vec![LayoutNodeSpec {
+                style: LayoutStyle {
+                    direction: FlexDirection::Column,
+                    min_height: parent_min_height,
+                    ..Default::default()
+                },
+                leaf: LeafContent::None,
+                children: vec![LayoutNodeSpec {
+                    style: LayoutStyle {
+                        direction: FlexDirection::Column,
+                        scroll_container: true,
+                        ..Default::default()
+                    },
+                    leaf: LeafContent::None,
+                    children: vec![
+                        box_node(LayoutStyle {
+                            width: Some(100.0),
+                            height: Some(120.0),
+                            shrink: 0.0,
+                            ..Default::default()
+                        }),
+                        box_node(LayoutStyle {
+                            width: Some(100.0),
+                            height: Some(120.0),
+                            shrink: 0.0,
+                            ..Default::default()
+                        }),
+                    ],
+                }],
+            }],
+        };
+
+        let vp = Size {
+            width: 200.0,
+            height: 150.0,
+        };
+        // Without min_height(0) or bounded height, the content-sized parent grows to 240px.
+        let unbounded = compute_layout(&make_tree(None), vp, |_, _| 0.0).unwrap();
+        assert_eq!(unbounded.children[0].rect.height, 240.0);
+        assert_eq!(unbounded.children[0].children[0].rect.height, 240.0);
+        assert_eq!(unbounded.children[0].children[0].scroll_height, 0.0);
+
+        // Adding min_height(0) lets the parent shrink to the viewport (150px) and overflow scrolls.
+        let bounded = compute_layout(&make_tree(Some(0.0)), vp, |_, _| 0.0).unwrap();
+        assert_eq!(bounded.children[0].rect.height, 150.0);
+        assert_eq!(bounded.children[0].children[0].rect.height, 150.0);
+        assert_eq!(bounded.children[0].children[0].scroll_height, 90.0);
+    }
+
+    #[test]
+    fn scroll_height_includes_bottom_padding_and_handles_exact_fit_and_overflow() {
+        let vp = Size {
+            width: 200.0,
+            height: 200.0,
+        };
+        let make_scroll = |padding_y: f32, child_heights: &[f32]| LayoutNodeSpec {
+            style: LayoutStyle {
+                direction: FlexDirection::Column,
+                width: Some(100.0),
+                height: Some(100.0),
+                padding_y: Some(padding_y),
+                gap: 0.0,
+                scroll_container: true,
+                ..Default::default()
+            },
+            leaf: LeafContent::None,
+            children: child_heights
+                .iter()
+                .map(|&h| {
+                    box_node(LayoutStyle {
+                        width: Some(100.0),
+                        height: Some(h),
+                        shrink: 0.0,
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+        };
+
+        // Top pad 12 + children (60 + 50) + bottom pad 12 = 134 > 100 => scroll_height = 34.
+        let with_pad = compute_layout(&make_scroll(12.0, &[60.0, 50.0]), vp, |_, _| 0.0).unwrap();
+        assert_eq!(with_pad.scroll_height, 34.0);
+        assert_eq!(with_pad.children[0].rect.y, 12.0);
+        assert_eq!(
+            with_pad.children[1].rect.y + with_pad.children[1].rect.height,
+            122.0
+        );
+
+        // Zero padding, exact fit: two 50px children in 100px viewport => scroll_height = 0.
+        let exact = compute_layout(&make_scroll(0.0, &[50.0, 50.0]), vp, |_, _| 0.0).unwrap();
+        assert_eq!(exact.scroll_height, 0.0);
+        assert_eq!(exact.children[0].rect.y, exact.rect.y);
+        assert_eq!(
+            exact.children[1].rect.y + exact.children[1].rect.height - exact.scroll_height,
+            exact.rect.y + exact.rect.height
+        );
+
+        // Zero padding, overflow: three 50px children in 100px viewport => scroll_height = 50.
+        let overflow =
+            compute_layout(&make_scroll(0.0, &[50.0, 50.0, 50.0]), vp, |_, _| 0.0).unwrap();
+        assert_eq!(overflow.scroll_height, 50.0);
+        assert_eq!(overflow.children[0].rect.y, overflow.rect.y);
+        assert_eq!(
+            overflow.children[2].rect.y + overflow.children[2].rect.height - overflow.scroll_height,
+            overflow.rect.y + overflow.rect.height
+        );
     }
 }

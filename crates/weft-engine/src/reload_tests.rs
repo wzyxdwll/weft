@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use weft_render::{Color, DisplayList, FontWeight, FrameStatus, PaintCommand};
 use crate::baseline_tests;
 use crate::coordinator::{drive_window_redraw, FrameCoordinator, RedrawHost, RenderStepOutcome};
 use crate::frame::build_frame;
+use crate::input::{FakeTextQuery, TextQuery};
 use crate::live::LiveComponent;
 use crate::reload::{ReloadUpdate, Revision};
 use crate::value::{SharedStr, Value};
@@ -136,7 +137,7 @@ fn first_reload_at_new_dpi_uses_physical_cursor_and_cancels_the_old_press() {
         submitted
     };
     redraw(&mut host, FrameStatus::NeedsRedraw);
-    host.on_mouse_pressed_at_scale(2.0);
+    host.on_mouse_pressed_at_scale(2.0, &mut FakeTextQuery, &mut Vec::new());
     host.on_mouse_released_at_scale(2.0, &mut Vec::new());
     assert_eq!(value(&mut host, "n"), Value::Int(0));
     let first = redraw(&mut host, FrameStatus::Rendered);
@@ -150,7 +151,7 @@ fn first_reload_at_new_dpi_uses_physical_cursor_and_cancels_the_old_press() {
     assert_eq!(host.pointer.hovered_button, host.button_occurrence(0));
     host.on_mouse_released_at_scale(2.0, &mut Vec::new());
     assert_eq!(value(&mut host, "n"), Value::Int(0));
-    host.on_mouse_pressed_at_scale(2.0);
+    host.on_mouse_pressed_at_scale(2.0, &mut FakeTextQuery, &mut Vec::new());
     host.on_mouse_released_at_scale(2.0, &mut Vec::new());
     assert_eq!(value(&mut host, "n"), Value::Int(10));
 }
@@ -161,6 +162,38 @@ fn revision_published_during_layout_supersedes_candidate_before_submission() {
         save: Option<ReloadUpdate>,
         mailbox: Option<ReloadUpdate>,
         submissions: usize,
+    }
+    impl TextQuery for SaveDuringLayout {
+        fn line_width(&mut self, text: &str, font_size: f32, weight: FontWeight) -> f32 {
+            FakeTextQuery.line_width(text, font_size, weight)
+        }
+        fn line_caret_x(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            weight: FontWeight,
+            byte: usize,
+        ) -> f32 {
+            FakeTextQuery.line_caret_x(text, font_size, weight, byte)
+        }
+        fn line_boundary_at(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            weight: FontWeight,
+            x: f32,
+        ) -> Option<usize> {
+            FakeTextQuery.line_boundary_at(text, font_size, weight, x)
+        }
+        fn line_spans(
+            &mut self,
+            text: &str,
+            font_size: f32,
+            weight: FontWeight,
+            range: Range<usize>,
+        ) -> Vec<(f32, f32)> {
+            FakeTextQuery.line_spans(text, font_size, weight, range)
+        }
     }
     impl RedrawHost for SaveDuringLayout {
         fn poll_device_health(&mut self) -> Result<bool, String> {
@@ -175,7 +208,7 @@ fn revision_published_during_layout_supersedes_candidate_before_submission() {
                 height: 16.0,
             }
         }
-        fn take_reload(&mut self, _: &mut impl Write) -> Option<ReloadUpdate> {
+        fn take_reload(&mut self) -> Option<ReloadUpdate> {
             self.mailbox.take()
         }
         fn present_frame(

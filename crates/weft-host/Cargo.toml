@@ -1,0 +1,25 @@
+[package]
+name = "weft-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+weft-syntax.workspace = true
+weft-compiler.workspace = true
+weft-engine.workspace = true
+weft-layout.workspace = true
+weft-render = { workspace = true, features = ["gpu"] }
+winit.workspace = true
+
+[dev-dependencies]
+weft-engine = { workspace = true, features = ["test-support"] }
+
+[[example]]
+name = "todo"
+test = true

@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::UniqueTempDir;
+use crate::test_support::UniqueTempDir;
 use std::fs;
 
 const ENTRY: &str = r#"import "./theme.wf" { card }
@@ -33,10 +33,7 @@ fn polls_transitive_content_missing_inputs_and_the_current_graph_only() {
     let incoming = dir.path.join("atomic-save.tmp");
     fs::write(&incoming, THEME.replace("token.wf", "added.wf")).unwrap();
     fs::rename(incoming, &theme).unwrap();
-    assert!(matches!(
-        watch.poll(),
-        Some(Err(DevError::Diagnostics { .. }))
-    ));
+    assert!(matches!(watch.poll(), Some(Err(LoadError::Diagnostics(_)))));
     assert!(watch.poll().is_none());
     fs::write(dir.path.join("added.wf"), TOKEN).unwrap();
     assert!(watch.poll().unwrap().is_ok());
@@ -44,7 +41,10 @@ fn polls_transitive_content_missing_inputs_and_the_current_graph_only() {
     assert!(watch.poll().is_none());
 
     fs::remove_file(&entry).unwrap();
-    assert!(matches!(watch.poll(), Some(Err(DevError::Message(_)))));
+    assert!(matches!(
+        watch.poll(),
+        Some(Err(LoadError::Unreadable { .. }))
+    ));
     assert!(watch.poll().is_none());
     fs::write(&entry, ENTRY).unwrap();
     assert!(watch.poll().unwrap().is_ok());
@@ -134,10 +134,11 @@ fn rapid_saves_replace_a_full_mailbox_and_wake_once_until_drained() {
     assert!(watch.poll_and_wake(&slot, &wake));
     assert_eq!(wakes.get(), 1);
     let error = slot.lock().unwrap().take().unwrap().unwrap_err();
-    let DevError::Diagnostics { diagnostics, .. } = error else {
+    let LoadError::Diagnostics(diags) = error else {
         panic!("expected the latest source diagnostic")
     };
-    assert!(diagnostics
+    assert!(diags
+        .diagnostics()
         .iter()
         .any(|d| d.file.as_deref() == Some(Path::new("app.wf"))
             && d.message.contains("MissingElement")));
@@ -160,7 +161,7 @@ fn rapid_saves_replace_a_full_mailbox_and_wake_once_until_drained() {
 #[cfg(any(unix, windows))]
 #[test]
 fn follows_retargeted_canonical_entry_and_import_aliases_even_for_identical_bytes() {
-    use crate::tests::link_dir;
+    use crate::test_support::link_dir;
 
     let dir = UniqueTempDir::new_in(&std::env::temp_dir());
     let first = dir.path.join("first");

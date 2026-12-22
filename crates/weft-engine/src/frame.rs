@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use weft_compiler::program::{
@@ -16,12 +18,16 @@ use weft_layout::{
 use weft_render::{Color, DisplayList, FontWeight, PaintCommand, TextAlign};
 use weft_syntax::Rgba8;
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::input::EmptyTextQuery;
+use crate::input::{scalar_to_byte, TextQuery};
 use crate::live::{InstanceId, LiveComponent, LoopEnv, LoopKey};
 use crate::reload::MigrationContext;
 use crate::value::{Compound, ThemeIdentity, Value};
 
-/// Maximum cumulative UTF-8 text bytes presented across all `Text` and `Button` elements in a
-/// single frame (checked before text measurement / shaping, independent of component storage).
+/// Maximum cumulative UTF-8 text bytes presented across all `Text`, `Button` and `TextInput`
+/// elements in a single frame (checked before text measurement / shaping, independent of
+/// component storage). A `TextInput` is charged for its displayed line (RFC 0011 Limits).
 pub const DEFAULT_MAX_FRAME_TEXT_BYTES: usize = 512 * 1024;
 /// Maximum rendered built-in elements in a single frame (RFC 0007 Limits).
 pub(crate) const MAX_RENDERED_ELEMENTS: usize = 20_000;
@@ -31,20 +37,220 @@ pub(crate) const MAX_RENDERED_ELEMENT_DEPTH: usize = 256;
 /// body renders nothing (RFC 0007 Limits).
 pub(crate) const MAX_LOOP_ITERATIONS_PER_FRAME: usize = 100_000;
 
-/// Identity of one rendered button occurrence across frames (RFC 0007 Frame preparation and input).
+/// Identity of one rendered interactive occurrence across frames (RFC 0007, RFC 0011).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ButtonOccurrence {
+pub(crate) struct OccurrenceId {
     pub(crate) generation: u64,
     pub(crate) owner: InstanceId,
     pub(crate) node: NodeId,
     pub(crate) keys: Box<[LoopKey]>,
 }
 
+/// Alias kept for existing button-occurrence references and tests.
+#[cfg(test)]
+pub(crate) type ButtonOccurrence = OccurrenceId;
+
+/// Focusable element kind in a frame's focus order and hit map (RFC 0011 Focus).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FocusKind {
+    Button,
+    TextInput,
+}
+
+/// Between-frame metadata for one `TextInput` entry in a submitted frame's focus order
+/// (RFC 0011 Focus, Editing).
+#[derive(Debug, Clone)]
+pub(crate) struct FocusTextInput {
+    pub(crate) on_change: Option<ActionId>,
+    pub(crate) on_submit: Option<ActionId>,
+    pub(crate) frame_value: Box<str>,
+    pub(crate) content_rect: Rect,
+    pub(crate) font_size: f32,
+    pub(crate) weight: FontWeight,
+}
+
+/// One entry in a submitted frame's paint-order focus sequence (RFC 0011 Focus).
+#[derive(Debug, Clone)]
+pub(crate) struct FocusEntry {
+    pub(crate) occurrence: OccurrenceId,
+    pub(crate) kind: FocusKind,
+    /// Moved border box of this occurrence in the submitted frame (RFC 0011).
+    #[allow(dead_code)]
+    pub(crate) rect: Rect,
+    pub(crate) action: Option<ActionId>,
+    pub(crate) loop_values: Box<[(LoopVarId, Value)]>,
+    pub(crate) text_input: Option<FocusTextInput>,
+}
+
+/// Active IME preedit text and optional validated cursor byte range within `text` (RFC 0011 IME).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImePreedit {
+    pub(crate) text: String,
+    pub(crate) cursor: Option<Range<usize>>,
+}
+
+/// Open IME composition belonging to a focused `TextInput`'s [`EditState`] (RFC 0011 IME).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompositionState {
+    /// Shown preedit, or `None` when the composition is open with an empty preedit.
+    pub(crate) preedit: Option<ImePreedit>,
+}
+
+/// Focused `TextInput` edit state retained by [`crate::FrameCoordinator`] (RFC 0011 Editing).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EditState {
+    pub(crate) text: String,
+    pub(crate) caret: usize,
+    pub(crate) text_offset: f32,
+    pub(crate) composition: Option<CompositionState>,
+}
+
+impl EditState {
+    pub(crate) fn has_open_composition(&self) -> bool {
+        self.composition.is_some()
+    }
+
+    pub(crate) fn has_shown_preedit(&self) -> bool {
+        self.shown_preedit().is_some()
+    }
+
+    pub(crate) fn shown_preedit(&self) -> Option<&ImePreedit> {
+        self.composition
+            .as_ref()
+            .and_then(|comp| comp.preedit.as_ref())
+    }
+}
+
+/// Map from `ScrollView` occurrence identity to its vertical offset in logical pixels.
+///
+/// `OccurrenceId` compares and hashes `LoopKey::String` purely by its immutable UTF-8 text; the
+/// `AtomicUsize` inside `SharedStr`'s optional retention tracker is never observed by `Hash`/`Eq`.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ScrollOffsetMap(HashMap<OccurrenceId, f32>);
+
+impl ScrollOffsetMap {
+    pub(crate) fn new() -> Self {
+        Self(HashMap::new())
+    }
+
+    pub(crate) fn get(&self, occ: &OccurrenceId) -> Option<f32> {
+        self.0.get(occ).copied()
+    }
+
+    pub(crate) fn insert(&mut self, occ: OccurrenceId, offset: f32) {
+        self.0.insert(occ, offset);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Output of painting a [`PreparedFrame`]: commands, hit targets, the paint-order focus list,
+/// committed scroll views and offsets, and any staged focused-input edit state, composition
+/// cancellation, and IME cursor area.
+pub(crate) struct PaintedFrame {
+    pub(crate) display_list: DisplayList,
+    pub(crate) hit_buttons: Vec<HitButton>,
+    pub(crate) focus_order: Vec<FocusEntry>,
+    pub(crate) focused_order_index: Option<usize>,
+    pub(crate) staged_edit_state: Option<EditState>,
+    pub(crate) staged_cancel_composition: bool,
+    pub(crate) staged_cursor_area: Option<Rect>,
+    pub(crate) scroll_views: Vec<CommittedScrollView>,
+    pub(crate) scroll_offsets: ScrollOffsetMap,
+}
+
+/// Logical-pixel outset of the focus ring on every side of the focused border box (RFC 0011).
+const FOCUS_RING_OUTSET: f32 = 3.0;
+/// Logical-pixel stroke width of the focus ring (RFC 0011).
+const FOCUS_RING_STROKE_WIDTH: f32 = 2.0;
+/// Logical-pixel vertical margin added above and below a focused element when scrolling it into
+/// view, leaving room for the 3 px outset + 2 px stroke focus ring (RFC 0011 ScrollView).
+const FOCUS_RING_REVEAL_MARGIN: f32 = 4.0;
+/// Logical-pixel width of the `TextInput` caret fill (RFC 0011 Painting).
+const CARET_WIDTH: f32 = 2.0;
+/// Logical-pixel height of the IME preedit underline fill (RFC 0011 Painting).
+const PREEDIT_UNDERLINE_HEIGHT: f32 = 1.0;
+
+/// Clamp a corner radius to half the shortest side of `rect`, matching [`DisplayList::paint_box`].
+fn clamp_corner_radius(rect: Rect, radius: f32) -> f32 {
+    if !radius.is_finite() || radius <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return 0.0;
+    }
+    let half = rect.width.min(rect.height) * 0.5;
+    radius.min(half)
+}
+
+/// Rounded viewport of an enclosing `ScrollView` used for painting clips and hit testing (RFC 0011).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ClipViewport {
+    pub(crate) rect: Rect,
+    pub(crate) radius: f32,
+}
+
+impl ClipViewport {
+    fn new(rect: Rect, radius: f32) -> Self {
+        Self {
+            rect,
+            radius: clamp_corner_radius(rect, radius),
+        }
+    }
+
+    /// Half-open hit test inside the rounded viewport rectangle, with corner radius clamped as in painting.
+    pub(crate) fn contains(&self, px: f32, py: f32) -> bool {
+        if !self.rect.contains(px, py) {
+            return false;
+        }
+        let r = clamp_corner_radius(self.rect, self.radius);
+        if r <= 0.0 {
+            return true;
+        }
+        let x0 = f64::from(self.rect.x);
+        let y0 = f64::from(self.rect.y);
+        let x1 = x0 + f64::from(self.rect.width);
+        let y1 = y0 + f64::from(self.rect.height);
+        let r = f64::from(r);
+        let px = f64::from(px);
+        let py = f64::from(py);
+
+        let dx = if px < x0 + r {
+            (x0 + r) - px
+        } else if px > x1 - r {
+            px - (x1 - r)
+        } else {
+            return true;
+        };
+        let dy = if py < y0 + r {
+            (y0 + r) - py
+        } else if py > y1 - r {
+            py - (y1 - r)
+        } else {
+            return true;
+        };
+        dx * dx + dy * dy <= r * r
+    }
+}
+
+/// Committed `ScrollView` occurrence, offset, range, on-screen rounded viewport, and enclosing
+/// scroll-view index for wheel targeting (RFC 0011 ScrollView).
+#[derive(Debug, Clone)]
+pub(crate) struct CommittedScrollView {
+    pub(crate) occurrence: OccurrenceId,
+    pub(crate) offset: f32,
+    pub(crate) range: f32,
+    pub(crate) viewport: ClipViewport,
+    pub(crate) parent: Option<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct HitButton {
     #[cfg(test)]
     pub(crate) index: usize,
+    pub(crate) kind: FocusKind,
     pub(crate) rect: Rect,
+    pub(crate) clips: Option<Arc<[ClipViewport]>>,
     pub(crate) owner: InstanceId,
     pub(crate) node: NodeId,
     pub(crate) keys: Box<[LoopKey]>,
@@ -58,8 +264,19 @@ impl HitButton {
         self.rect
     }
 
-    pub(crate) fn occurrence(&self, generation: u64) -> ButtonOccurrence {
-        ButtonOccurrence {
+    pub(crate) fn contains(&self, x: f32, y: f32) -> bool {
+        if !self.rect.contains(x, y) {
+            return false;
+        }
+        if let Some(clips) = self.clips.as_deref() {
+            clips.iter().all(|clip| clip.contains(x, y))
+        } else {
+            true
+        }
+    }
+
+    pub(crate) fn occurrence(&self, generation: u64) -> OccurrenceId {
+        OccurrenceId {
             generation,
             owner: self.owner,
             node: self.node,
@@ -96,6 +313,53 @@ fn validate_measured_size(element_tag: &str, size: Size) -> Result<Size, String>
     Ok(size)
 }
 
+fn validate_text_metric(kind: &str, value: f32) -> Result<f32, String> {
+    let max = MAX_LAYOUT_DIM as f32;
+    if !value.is_finite() || value < 0.0 || value > max {
+        return Err(format!(
+            "element `TextInput` produced invalid or out-of-range {kind} ({value})"
+        ));
+    }
+    Ok(value)
+}
+
+fn validate_text_span(start: f32, end: f32) -> Result<(f32, f32), String> {
+    let start = validate_text_metric("line_spans", start)?;
+    let end = validate_text_metric("line_spans", end)?;
+    if end < start {
+        return Err(format!(
+            "element `TextInput` produced reversed line_spans interval ({start}..{end})"
+        ));
+    }
+    Ok((start, end))
+}
+
+fn intersect_rects(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if width > 0.0 && height > 0.0 {
+        Some(Rect {
+            x: x0,
+            y: y0,
+            width,
+            height,
+        })
+    } else {
+        None
+    }
+}
+
+fn intersect_with_clips(mut rect: Option<Rect>, clips: &[ClipViewport]) -> Option<Rect> {
+    for clip in clips {
+        rect = rect.and_then(|r| intersect_rects(r, clip.rect));
+    }
+    rect
+}
+
 fn validate_rect(element_tag: &str, rect: Rect) -> Result<Rect, String> {
     let right = rect.x + rect.width;
     let bottom = rect.y + rect.height;
@@ -113,6 +377,32 @@ fn validate_rect(element_tag: &str, rect: Rect) -> Result<Rect, String> {
         ));
     }
     Ok(rect)
+}
+
+fn validate_scroll_range(element_tag: &str, scroll_height: f32) -> Result<f32, String> {
+    if !scroll_height.is_finite() || scroll_height < 0.0 {
+        return Err(format!(
+            "element `{element_tag}` produced non-finite or invalid scroll range ({scroll_height})"
+        ));
+    }
+    Ok(if scroll_height == 0.0 {
+        0.0
+    } else {
+        scroll_height
+    })
+}
+
+fn clamp_scroll_offset(offset: f32, range: f32) -> f32 {
+    let clamped = if offset.is_finite() {
+        offset.clamp(0.0, range)
+    } else {
+        0.0
+    };
+    if clamped == 0.0 {
+        0.0
+    } else {
+        clamped
+    }
 }
 
 /// Maximum distinct positive wrap widths below natural width cached per label occurrence in
@@ -404,8 +694,14 @@ pub(crate) fn resolve_node_style(
     })
 }
 
+pub(crate) struct PreparedScrollView {
+    owner: InstanceId,
+    keys: Box<[LoopKey]>,
+}
+
 pub(crate) struct RenderElement {
     tag: &'static str,
+    scroll_view: Option<PreparedScrollView>,
     component_id: ComponentId,
     node_id: NodeId,
     theme: Option<ThemeIdentity>,
@@ -424,6 +720,15 @@ pub(crate) struct PreparedButton {
     loop_values: Box<[(LoopVarId, Value)]>,
 }
 
+pub(crate) struct PreparedTextInput {
+    index: usize,
+    owner: InstanceId,
+    keys: Box<[LoopKey]>,
+    on_change: Option<ActionId>,
+    on_submit: Option<ActionId>,
+    loop_values: Box<[(LoopVarId, Value)]>,
+}
+
 pub(crate) enum RenderContent {
     Children(Vec<RenderElement>),
     Label {
@@ -432,9 +737,122 @@ pub(crate) enum RenderContent {
         weight: FontWeight,
         button: Option<PreparedButton>,
     },
+    TextInput {
+        value: Arc<str>,
+        displayed: Arc<str>,
+        showing_placeholder: bool,
+        font_size: f32,
+        weight: FontWeight,
+        input: PreparedTextInput,
+    },
+}
+
+fn is_displayed_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{000A}'..='\u{000D}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+fn normalized_line_len(text: &str) -> (usize, bool) {
+    let mut len = 0usize;
+    let mut has_break = false;
+    for ch in text.chars() {
+        if is_displayed_line_break(ch) {
+            len += 1;
+            has_break = true;
+        } else {
+            len += ch.len_utf8();
+        }
+    }
+    (len, has_break)
+}
+
+fn normalize_displayed_line(text: Arc<str>, normalized_len: usize, has_break: bool) -> Arc<str> {
+    if !has_break {
+        return text;
+    }
+    let mut out = String::with_capacity(normalized_len);
+    for ch in text.chars() {
+        if is_displayed_line_break(ch) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    debug_assert_eq!(out.len(), normalized_len);
+    Arc::from(out)
+}
+
+fn push_normalized_line(out: &mut String, src: &str) {
+    for ch in src.chars() {
+        if is_displayed_line_break(ch) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+/// Build the normalized displayed line for a focused `TextInput` with a shown IME preedit,
+/// returning `(displayed_line, preedit_byte_range, preedit_cursor_start_byte)` mapped via
+/// Unicode scalar positions (RFC 0011 Positions).
+fn build_preedit_displayed_line(
+    edit_text: &str,
+    caret_scalar: usize,
+    preedit: &ImePreedit,
+    combined_norm_len: usize,
+) -> (Arc<str>, Range<usize>, Option<usize>) {
+    let caret_byte = scalar_to_byte(edit_text, caret_scalar);
+    let mut out = String::with_capacity(combined_norm_len);
+    push_normalized_line(&mut out, &edit_text[..caret_byte]);
+    let preedit_start = out.len();
+    let cursor_start = match preedit.cursor.as_ref() {
+        Some(range)
+            if range.start <= range.end
+                && range.end <= preedit.text.len()
+                && preedit.text.is_char_boundary(range.start)
+                && preedit.text.is_char_boundary(range.end) =>
+        {
+            push_normalized_line(&mut out, &preedit.text[..range.start]);
+            let start_byte = out.len();
+            push_normalized_line(&mut out, &preedit.text[range.start..]);
+            Some(start_byte)
+        }
+        _ => {
+            push_normalized_line(&mut out, &preedit.text);
+            None
+        }
+    };
+    let preedit_end = out.len();
+    push_normalized_line(&mut out, &edit_text[caret_byte..]);
+    debug_assert_eq!(out.len(), combined_norm_len);
+    (Arc::from(out), preedit_start..preedit_end, cursor_start)
+}
+
+/// Normalize mandatory line breaks in `text` to ASCII spaces without allocating when none occur.
+pub(crate) fn normalize_displayed_line_borrowed(text: &str) -> Cow<'_, str> {
+    let (norm_len, has_break) = normalized_line_len(text);
+    if !has_break {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(norm_len);
+    for ch in text.chars() {
+        if is_displayed_line_break(ch) {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    debug_assert_eq!(out.len(), norm_len);
+    Cow::Owned(out)
 }
 
 impl RenderElement {
+    fn is_scroll_view(&self) -> bool {
+        self.scroll_view.is_some()
+    }
+
     fn content_rect(&self, rect: Rect) -> Rect {
         rect.inset(self.padding.0, self.padding.1)
     }
@@ -449,9 +867,13 @@ impl RenderElement {
         )
     }
 
+    fn is_text_input(&self) -> bool {
+        matches!(self.content, RenderContent::TextInput { .. })
+    }
+
     fn radius(&self) -> f32 {
         self.style.radius().unwrap_or_else(|| {
-            if self.is_button() {
+            if self.is_button() || self.is_text_input() {
                 self.theme_values.button_radius
             } else {
                 0.0
@@ -459,9 +881,16 @@ impl RenderElement {
         })
     }
 
+    fn border(&self) -> Option<(f32, Rgba8)> {
+        self.style.border().map(|b| (b.width, b.color)).or_else(|| {
+            self.is_text_input()
+                .then_some((1.0, self.theme_values.border))
+        })
+    }
+
     fn label_color(&self) -> Option<Rgba8> {
         match &self.content {
-            RenderContent::Label { .. } => {
+            RenderContent::Label { .. } | RenderContent::TextInput { .. } => {
                 Some(self.style.color().unwrap_or(self.theme_values.text))
             }
             RenderContent::Children(_) => None,
@@ -473,25 +902,27 @@ impl RenderElement {
         hovered_button: Option<usize>,
         pressed_button: Option<usize>,
     ) -> Option<Rgba8> {
-        let RenderContent::Label {
-            button: Some(btn), ..
-        } = &self.content
-        else {
-            return self.style.bg();
-        };
-        let hovered = hovered_button == Some(btn.index);
-        let default_bg = if hovered && pressed_button == Some(btn.index) {
-            self.theme_values.button_pressed_bg
-        } else if hovered {
-            self.theme_values.button_hover_bg
-        } else {
-            self.theme_values.button_bg
-        };
-        self.style
-            .hover_bg()
-            .filter(|_| hovered)
-            .or(self.style.bg())
-            .or(Some(default_bg))
+        match &self.content {
+            RenderContent::Label {
+                button: Some(btn), ..
+            } => {
+                let hovered = hovered_button == Some(btn.index);
+                let default_bg = if hovered && pressed_button == Some(btn.index) {
+                    self.theme_values.button_pressed_bg
+                } else if hovered {
+                    self.theme_values.button_hover_bg
+                } else {
+                    self.theme_values.button_bg
+                };
+                self.style
+                    .hover_bg()
+                    .filter(|_| hovered)
+                    .or(self.style.bg())
+                    .or(Some(default_bg))
+            }
+            RenderContent::TextInput { .. } => self.style.bg().or(Some(self.theme_values.surface)),
+            _ => self.style.bg(),
+        }
     }
 }
 
@@ -502,6 +933,28 @@ fn charge_frame_text_bytes(
     max_frame_text_bytes: usize,
 ) -> Result<(), String> {
     let next = used_bytes.checked_add(text_bytes).ok_or_else(|| {
+        format!(
+            "element `{element_tag}` exceeded per-frame text presentation budget ({max_frame_text_bytes} bytes)"
+        )
+    })?;
+    if next > max_frame_text_bytes {
+        return Err(format!(
+            "element `{element_tag}` exceeded per-frame text presentation budget ({max_frame_text_bytes} bytes)"
+        ));
+    }
+    *used_bytes = next;
+    Ok(())
+}
+
+fn replace_frame_text_bytes(
+    used_bytes: &mut usize,
+    element_tag: &str,
+    previous_bytes: usize,
+    replacement_bytes: usize,
+    max_frame_text_bytes: usize,
+) -> Result<(), String> {
+    let base = used_bytes.saturating_sub(previous_bytes);
+    let next = base.checked_add(replacement_bytes).ok_or_else(|| {
         format!(
             "element `{element_tag}` exceeded per-frame text presentation budget ({max_frame_text_bytes} bytes)"
         )
@@ -545,6 +998,17 @@ pub struct PreparedFrame {
     layout: LayoutNodeResult,
     window_theme: Option<ThemeIdentity>,
     window_background: Rgba8,
+    text_bytes: usize,
+    text_limit: usize,
+}
+
+/// Plain-rectangle clip accumulated from enclosing `ScrollView` viewports for a [`PreparedNode`].
+#[derive(Clone, Copy)]
+enum NodeClip {
+    Unclipped,
+    Rect(Rect),
+    Empty,
+    Invalid(&'static str, Rect),
 }
 
 /// Borrowed read-only view of a node inside a [`PreparedFrame`].
@@ -553,6 +1017,7 @@ pub struct PreparedNode<'a> {
     element: &'a RenderElement,
     spec: &'a LayoutNodeSpec,
     layout: &'a LayoutNodeResult,
+    clip: NodeClip,
 }
 
 impl PreparedFrame {
@@ -575,6 +1040,7 @@ impl PreparedFrame {
                 element,
                 spec,
                 layout,
+                clip: NodeClip::Unclipped,
             })
     }
 
@@ -584,6 +1050,7 @@ impl PreparedFrame {
             element: self.elements.get(first)?,
             spec: self.spec.children.get(first)?,
             layout: self.layout.children.get(first)?,
+            clip: NodeClip::Unclipped,
         };
         for &i in rest {
             node = node.child(i)?;
@@ -591,12 +1058,12 @@ impl PreparedFrame {
         Some(node)
     }
 
-    pub(crate) fn button_occurrence_at(
+    pub(crate) fn target_occurrence_at(
         &self,
         x: f32,
         y: f32,
         generation: u64,
-    ) -> Option<(usize, ButtonOccurrence)> {
+    ) -> Option<(usize, OccurrenceId)> {
         let mut stack: Vec<(&[RenderElement], &[LayoutNodeResult])> =
             vec![(&self.elements, &self.layout.children)];
         while let Some((elements, layouts)) = stack.pop() {
@@ -614,6 +1081,12 @@ impl PreparedFrame {
             match &last_elem.content {
                 RenderContent::Children(children) => {
                     if !children.is_empty() {
+                        if last_elem.is_scroll_view()
+                            && !ClipViewport::new(last_layout.rect, last_elem.radius())
+                                .contains(x, y)
+                        {
+                            continue;
+                        }
                         stack.push((children, &last_layout.children));
                     }
                 }
@@ -622,11 +1095,22 @@ impl PreparedFrame {
                 } if last_layout.rect.contains(x, y) => {
                     return Some((
                         btn.index,
-                        ButtonOccurrence {
+                        OccurrenceId {
                             generation,
                             owner: btn.owner,
                             node: last_elem.node_id,
                             keys: btn.keys.clone(),
+                        },
+                    ));
+                }
+                RenderContent::TextInput { input, .. } if last_layout.rect.contains(x, y) => {
+                    return Some((
+                        input.index,
+                        OccurrenceId {
+                            generation,
+                            owner: input.owner,
+                            node: last_elem.node_id,
+                            keys: input.keys.clone(),
                         },
                     ));
                 }
@@ -639,7 +1123,7 @@ impl PreparedFrame {
     pub(crate) fn index_of_occurrence(
         &self,
         generation: u64,
-        target: &ButtonOccurrence,
+        target: &OccurrenceId,
     ) -> Option<usize> {
         if target.generation != generation {
             return None;
@@ -661,6 +1145,13 @@ impl PreparedFrame {
                     {
                         return Some(btn.index);
                     }
+                    RenderContent::TextInput { input, .. }
+                        if input.owner == target.owner
+                            && elem.node_id == target.node
+                            && input.keys == target.keys =>
+                    {
+                        return Some(input.index);
+                    }
                     _ => {}
                 }
             }
@@ -668,60 +1159,251 @@ impl PreparedFrame {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_root_scroll_height_for_test(&mut self, index: usize, scroll_height: f32) {
+        self.layout.children[index].scroll_height = scroll_height;
+    }
+
+    fn compute_scroll_into_view_overrides(
+        &self,
+        generation: u64,
+        target_index: usize,
+        committed_scroll_offsets: &ScrollOffsetMap,
+        overrides: &mut ScrollOffsetMap,
+    ) -> Result<(), String> {
+        let mut stack: Vec<(&RenderElement, &LayoutNodeResult)> = self
+            .elements
+            .iter()
+            .zip(&self.layout.children)
+            .rev()
+            .collect();
+        let mut ancestors: Vec<(&RenderElement, &PreparedScrollView, &LayoutNodeResult)> =
+            Vec::new();
+        let mut pop_ancestors_at: Vec<usize> = Vec::new();
+        let mut target_rect: Option<Rect> = None;
+
+        loop {
+            while pop_ancestors_at.last().copied() == Some(stack.len()) {
+                pop_ancestors_at.pop();
+                ancestors.pop();
+            }
+            let Some((elem, layout)) = stack.pop() else {
+                break;
+            };
+            match &elem.content {
+                RenderContent::Children(children) => {
+                    if let Some(sv) = elem.scroll_view.as_ref() {
+                        ancestors.push((elem, sv, layout));
+                        pop_ancestors_at.push(stack.len());
+                    }
+                    stack.extend(children.iter().zip(&layout.children).rev());
+                }
+                RenderContent::Label {
+                    button: Some(btn), ..
+                } if btn.index == target_index => {
+                    target_rect = Some(validate_rect(elem.tag, layout.rect)?);
+                    break;
+                }
+                RenderContent::TextInput { input, .. } if input.index == target_index => {
+                    target_rect = Some(validate_rect(elem.tag, layout.rect)?);
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let Some(rect) = target_rect else {
+            return Ok(());
+        };
+        if ancestors.is_empty() {
+            return Ok(());
+        }
+
+        let t_top = rect.y - FOCUS_RING_REVEAL_MARGIN;
+        let t_bot = rect.y + rect.height + FOCUS_RING_REVEAL_MARGIN;
+        let mut inner_shift = 0.0_f32;
+
+        for &(elem, sv, layout) in ancestors.iter().rev() {
+            let vp_rect = validate_rect(elem.tag, layout.rect)?;
+            let range = validate_scroll_range(elem.tag, layout.scroll_height)?;
+            let occ = OccurrenceId {
+                generation,
+                owner: sv.owner,
+                node: elem.node_id,
+                keys: sv.keys.clone(),
+            };
+            let prev =
+                clamp_scroll_offset(committed_scroll_offsets.get(&occ).unwrap_or(0.0), range);
+
+            let box_top = (t_top - inner_shift) - vp_rect.y;
+            let box_bot = (t_bot - inner_shift) - vp_rect.y;
+            let box_height = box_bot - box_top;
+            let vp_height = vp_rect.height;
+
+            let desired = if box_height > vp_height || box_top < prev {
+                box_top
+            } else if box_bot > prev + vp_height {
+                box_bot - vp_height
+            } else {
+                prev
+            };
+            let next = if desired.is_finite() {
+                clamp_scroll_offset(desired, range)
+            } else {
+                prev
+            };
+            overrides.insert(occ, next);
+            inner_shift += next.round();
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn paint(
         self,
+        generation: u64,
         hovered_button: Option<usize>,
         pressed_button: Option<usize>,
-    ) -> Result<(DisplayList, Vec<HitButton>), String> {
-        let mut display_list = DisplayList::new();
-        let mut hit_buttons = Vec::new();
+        focused_target: Option<usize>,
+        focused_edit: Option<&EditState>,
+        committed_scroll_offsets: &ScrollOffsetMap,
+        scroll_into_view: Option<usize>,
+        text_query: &mut dyn TextQuery,
+    ) -> Result<PaintedFrame, String> {
+        let mut scroll_overrides = ScrollOffsetMap::new();
+        if let Some(target_index) = scroll_into_view {
+            self.compute_scroll_into_view_overrides(
+                generation,
+                target_index,
+                committed_scroll_offsets,
+                &mut scroll_overrides,
+            )?;
+        }
+        let mut paint_state = PaintState {
+            display_list: DisplayList::new(),
+            hit_buttons: Vec::new(),
+            focus_order: Vec::new(),
+            focused_order_index: None,
+            staged_edit_state: None,
+            staged_cancel_composition: false,
+            staged_cursor_area: None,
+            clip_stack: Vec::new(),
+            current_clips: None,
+            scroll_parent_stack: Vec::new(),
+            scroll_shift_stack: Vec::new(),
+            scroll_views: Vec::new(),
+            scroll_offsets: ScrollOffsetMap::new(),
+            text_bytes: self.text_bytes,
+            text_limit: self.text_limit,
+        };
         let mut stack: Vec<(RenderElement, &LayoutNodeResult)> = self
             .elements
             .into_iter()
             .zip(&self.layout.children)
             .rev()
             .collect();
-        while let Some((elem, layout)) = stack.pop() {
+        let mut pop_clips_at: Vec<usize> = Vec::new();
+        loop {
+            while pop_clips_at.last().copied() == Some(stack.len()) {
+                pop_clips_at.pop();
+                paint_state.display_list.push(PaintCommand::PopClip);
+                paint_state.clip_stack.pop();
+                paint_state.scroll_parent_stack.pop();
+                paint_state.scroll_shift_stack.pop();
+                paint_state.current_clips = if paint_state.clip_stack.is_empty() {
+                    None
+                } else {
+                    Some(Arc::from(paint_state.clip_stack.as_slice()))
+                };
+            }
+            let Some((elem, layout)) = stack.pop() else {
+                break;
+            };
             emit_element(
                 elem,
                 layout,
+                generation,
                 hovered_button,
                 pressed_button,
-                &mut display_list,
-                &mut hit_buttons,
+                focused_target,
+                focused_edit,
+                committed_scroll_offsets,
+                &scroll_overrides,
+                text_query,
+                &mut paint_state,
                 &mut stack,
+                &mut pop_clips_at,
             )?;
         }
-        Ok((display_list, hit_buttons))
+        Ok(PaintedFrame {
+            display_list: paint_state.display_list,
+            hit_buttons: paint_state.hit_buttons,
+            focus_order: paint_state.focus_order,
+            focused_order_index: paint_state.focused_order_index,
+            staged_edit_state: paint_state.staged_edit_state,
+            staged_cancel_composition: paint_state.staged_cancel_composition,
+            staged_cursor_area: paint_state.staged_cursor_area,
+            scroll_views: paint_state.scroll_views,
+            scroll_offsets: paint_state.scroll_offsets,
+        })
     }
 }
 
 impl<'a> PreparedNode<'a> {
+    fn child_clip(&self) -> NodeClip {
+        if !self.element.is_scroll_view() {
+            return self.clip;
+        }
+        let Ok(viewport) = validate_rect(self.element.tag, self.layout.rect) else {
+            return match self.clip {
+                NodeClip::Invalid(tag, bad) => NodeClip::Invalid(tag, bad),
+                _ => NodeClip::Invalid(self.element.tag, self.layout.rect),
+            };
+        };
+        match self.clip {
+            NodeClip::Unclipped => {
+                if viewport.width > 0.0 && viewport.height > 0.0 {
+                    NodeClip::Rect(viewport)
+                } else {
+                    NodeClip::Empty
+                }
+            }
+            NodeClip::Rect(prev) => {
+                intersect_rects(prev, viewport).map_or(NodeClip::Empty, NodeClip::Rect)
+            }
+            NodeClip::Empty => NodeClip::Empty,
+            NodeClip::Invalid(tag, bad) => NodeClip::Invalid(tag, bad),
+        }
+    }
+
     fn child(&self, index: usize) -> Option<PreparedNode<'a>> {
         let elems = match &self.element.content {
             RenderContent::Children(nodes) => nodes,
-            RenderContent::Label { .. } => return None,
+            RenderContent::Label { .. } | RenderContent::TextInput { .. } => return None,
         };
         Some(PreparedNode {
             element: elems.get(index)?,
             spec: self.spec.children.get(index)?,
             layout: self.layout.children.get(index)?,
+            clip: self.child_clip(),
         })
     }
 
     pub fn children(&self) -> impl ExactSizeIterator<Item = PreparedNode<'a>> {
         let elems: &'a [RenderElement] = match &self.element.content {
             RenderContent::Children(nodes) => nodes,
-            RenderContent::Label { .. } => &[],
+            RenderContent::Label { .. } | RenderContent::TextInput { .. } => &[],
         };
+        let child_clip = self.child_clip();
         elems
             .iter()
             .zip(&self.spec.children)
             .zip(&self.layout.children)
-            .map(|((element, spec), layout)| PreparedNode {
+            .map(move |((element, spec), layout)| PreparedNode {
                 element,
                 spec,
                 layout,
+                clip: child_clip,
             })
     }
 
@@ -739,23 +1421,32 @@ impl<'a> PreparedNode<'a> {
         self.element.node_id
     }
 
+    pub fn is_text_input(&self) -> bool {
+        self.element.is_text_input()
+    }
+
     pub fn label_text(&self) -> Option<&'a str> {
         match &self.element.content {
             RenderContent::Label { text, .. } => Some(text.as_ref()),
+            RenderContent::TextInput { value, .. } => Some(value.as_ref()),
             RenderContent::Children(_) => None,
         }
     }
 
     pub fn font_size(&self) -> Option<f32> {
         match &self.element.content {
-            RenderContent::Label { font_size, .. } => Some(*font_size),
+            RenderContent::Label { font_size, .. } | RenderContent::TextInput { font_size, .. } => {
+                Some(*font_size)
+            }
             RenderContent::Children(_) => None,
         }
     }
 
     pub fn font_weight(&self) -> Option<FontWeight> {
         match &self.element.content {
-            RenderContent::Label { weight, .. } => Some(*weight),
+            RenderContent::Label { weight, .. } | RenderContent::TextInput { weight, .. } => {
+                Some(*weight)
+            }
             RenderContent::Children(_) => None,
         }
     }
@@ -770,7 +1461,7 @@ impl<'a> PreparedNode<'a> {
     }
 
     /// Effective corner radius of this element, including the active theme's `button_radius`
-    /// default for unstyled buttons.
+    /// default for unstyled buttons and text inputs.
     pub fn radius(&self) -> f32 {
         self.element.radius()
     }
@@ -778,7 +1469,7 @@ impl<'a> PreparedNode<'a> {
     pub fn button_index(&self) -> Option<usize> {
         match &self.element.content {
             RenderContent::Label { button, .. } => button.as_ref().map(|b| b.index),
-            RenderContent::Children(_) => None,
+            RenderContent::Children(_) | RenderContent::TextInput { .. } => None,
         }
     }
 
@@ -836,6 +1527,30 @@ impl<'a> PreparedNode<'a> {
             .map(|rect| self.element.content_rect(rect))
     }
 
+    /// Plain-rectangle hit rect for interactive nodes (`Button` and `TextInput`), intersected
+    /// with the viewports of all enclosing `ScrollView`s. Returns `Ok(None)` for non-interactive
+    /// nodes or when the intersection is empty (RFC 0011 Snapshot).
+    pub fn hit_rect(&self) -> Result<Option<Rect>, String> {
+        if !(self.button_index().is_some() || self.is_text_input()) {
+            return Ok(None);
+        }
+        let rect = self.validated_rect()?;
+        match self.clip {
+            NodeClip::Unclipped => Ok(Some(rect)),
+            NodeClip::Rect(clip) => Ok(intersect_rects(rect, clip)),
+            NodeClip::Empty => Ok(None),
+            NodeClip::Invalid(tag, bad) => {
+                validate_rect(tag, bad)?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Rounded Taffy `Layout::scroll_height()` for `ScrollView` nodes, or `0.0` for other nodes.
+    pub fn scroll_height(&self) -> f32 {
+        self.layout.scroll_height
+    }
+
     pub fn background(&self) -> Option<Rgba8> {
         self.element.background(None, None)
     }
@@ -859,10 +1574,20 @@ where
     M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
 {
     let frame = prepare_frame(component, viewport, max_frame_text_bytes, measure_text)?;
-    match frame.paint(hovered_button, pressed_button) {
-        Ok(result) => {
+    let empty_offsets = ScrollOffsetMap::new();
+    match frame.paint(
+        0,
+        hovered_button,
+        pressed_button,
+        None,
+        None,
+        &empty_offsets,
+        None,
+        &mut EmptyTextQuery,
+    ) {
+        Ok(painted) => {
             let _ = component.commit_preparation();
-            Ok(result)
+            Ok((painted.display_list, painted.hit_buttons))
         }
         Err(err) => {
             component.abandon_preparation();
@@ -947,6 +1672,8 @@ fn prepare_frame_dyn(
             measure: measure_text,
         };
         let (root_children_specs, root_children_elems) = builder.build(&program)?;
+        let text_bytes = builder.text_bytes;
+        let text_limit = builder.text_limit;
         let mut height_cache = LabelHeightCache::new(builder.labels);
 
         let viewport_spec = LayoutNodeSpec {
@@ -973,6 +1700,8 @@ fn prepare_frame_dyn(
             layout: layout_result,
             window_theme,
             window_background,
+            text_bytes,
+            text_limit,
         })
     })();
     if result.is_err() {
@@ -1034,6 +1763,7 @@ impl NodeSlice {
 
 struct ContainerFrame {
     tag: &'static str,
+    scroll_view: Option<PreparedScrollView>,
     component_id: ComponentId,
     node_id: NodeId,
     theme: Option<ThemeIdentity>,
@@ -1134,6 +1864,7 @@ impl FrameBuilder<'_, '_> {
                     };
                     let element = RenderElement {
                         tag: done.tag,
+                        scroll_view: done.scroll_view,
                         component_id: done.component_id,
                         node_id: done.node_id,
                         theme: done.theme,
@@ -1262,7 +1993,8 @@ impl FrameBuilder<'_, '_> {
                             let (theme_id, theme_values) = self.active_theme(rendering)?;
                             let style = resolve_node_style(unresolved_style, &theme_values)?;
                             let is_button = kind == BuiltinElement::Button;
-                            let fallback_padding = if is_button {
+                            let is_text_input = kind == BuiltinElement::TextInput;
+                            let fallback_padding = if is_button || is_text_input {
                                 theme_values.button_padding
                             } else {
                                 0.0
@@ -1318,7 +2050,10 @@ impl FrameBuilder<'_, '_> {
                                 ..Default::default()
                             };
                             match kind {
-                                BuiltinElement::Column | BuiltinElement::Row => {
+                                BuiltinElement::Column
+                                | BuiltinElement::Row
+                                | BuiltinElement::ScrollView => {
+                                    let is_scroll_view = kind == BuiltinElement::ScrollView;
                                     layout_style.direction = if kind == BuiltinElement::Row {
                                         FlexDirection::Row
                                     } else {
@@ -1335,15 +2070,28 @@ impl FrameBuilder<'_, '_> {
                                         )?,
                                         None => theme_values.gap,
                                     };
-                                    layout_style.justify_content = JustifyContent::Center;
+                                    layout_style.justify_content = if is_scroll_view {
+                                        JustifyContent::Start
+                                    } else {
+                                        JustifyContent::Center
+                                    };
+                                    layout_style.scroll_container = is_scroll_view;
                                     layout_style.align_items = match el.align() {
                                         Some(Align::Center) => AlignItems::Center,
                                         Some(Align::End) => AlignItems::End,
                                         Some(Align::Stretch) => AlignItems::Stretch,
                                         Some(Align::Start) | None => AlignItems::Start,
                                     };
+                                    let scroll_view = if is_scroll_view {
+                                        let keys =
+                                            self.live.retain_scroll_view_keys(owner, &env)?;
+                                        Some(PreparedScrollView { owner, keys })
+                                    } else {
+                                        None
+                                    };
                                     containers.push(ContainerFrame {
                                         tag,
+                                        scroll_view,
                                         component_id: owner_comp_id,
                                         node_id,
                                         theme: theme_id,
@@ -1441,6 +2189,7 @@ impl FrameBuilder<'_, '_> {
                                     };
                                     let element = RenderElement {
                                         tag,
+                                        scroll_view: None,
                                         component_id: owner_comp_id,
                                         node_id,
                                         theme: theme_id,
@@ -1453,6 +2202,121 @@ impl FrameBuilder<'_, '_> {
                                             font_size,
                                             weight,
                                             button,
+                                        },
+                                    };
+                                    if let Some(parent) = containers.last_mut() {
+                                        parent.child_layouts.push(layout);
+                                        parent.child_elements.push(element);
+                                    } else {
+                                        root_layouts.push(layout);
+                                        root_elements.push(element);
+                                    }
+                                }
+                                BuiltinElement::TextInput => {
+                                    let value_expr = el.value().ok_or_else(|| {
+                                        format!("`{tag}` requires a value expression")
+                                    })?;
+                                    let value = match self
+                                        .live
+                                        .eval_in_env(owner, &env, value_expr)?
+                                    {
+                                        Value::String(s) => s.text,
+                                        other => {
+                                            return Err(format!(
+                                                "element `{tag}` value expected `string`, found `{other}`"
+                                            ));
+                                        }
+                                    };
+                                    let placeholder = match el.placeholder() {
+                                        Some(expr) => {
+                                            match self.live.eval_in_env(owner, &env, expr)? {
+                                                Value::String(s) => Some(s.text),
+                                                other => {
+                                                    return Err(format!(
+                                                        "element `{tag}` placeholder expected `string`, found `{other}`"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        None => None,
+                                    };
+                                    let (showing_placeholder, displayed_source) = match placeholder
+                                    {
+                                        Some(text) if value.is_empty() => (true, text),
+                                        _ => (false, Arc::clone(&value)),
+                                    };
+                                    let (norm_len, has_break) =
+                                        normalized_line_len(&displayed_source);
+                                    charge_frame_text_bytes(
+                                        &mut self.text_bytes,
+                                        tag,
+                                        norm_len,
+                                        self.text_limit,
+                                    )?;
+                                    let displayed = normalize_displayed_line(
+                                        displayed_source,
+                                        norm_len,
+                                        has_break,
+                                    );
+                                    let font_size = self
+                                        .length(
+                                            owner,
+                                            owner_comp,
+                                            &env,
+                                            tag,
+                                            style.size(),
+                                            PixelRange::FontSize,
+                                        )?
+                                        .unwrap_or(theme_values.font_size);
+                                    let weight =
+                                        match style.weight().unwrap_or(StyleWeight::Regular) {
+                                            StyleWeight::Bold => FontWeight::Bold,
+                                            StyleWeight::Medium => FontWeight::Medium,
+                                            StyleWeight::Regular => FontWeight::Regular,
+                                        };
+                                    let (keys, loop_values) = self.live.retain_text_input_loops(
+                                        owner,
+                                        &env,
+                                        value_expr,
+                                        el.on_change(),
+                                        el.on_submit(),
+                                    )?;
+                                    let id = self.next_button;
+                                    self.next_button += 1;
+                                    let input = PreparedTextInput {
+                                        index: id,
+                                        owner,
+                                        keys,
+                                        on_change: el.on_change(),
+                                        on_submit: el.on_submit(),
+                                        loop_values,
+                                    };
+                                    let content_size = Size {
+                                        width: 10.0 * font_size,
+                                        height: (1.25 * font_size).ceil(),
+                                    };
+                                    let layout = LayoutNodeSpec {
+                                        style: layout_style,
+                                        children: Vec::new(),
+                                        leaf: LeafContent::Fixed(content_size),
+                                    };
+                                    let element = RenderElement {
+                                        tag,
+                                        scroll_view: None,
+                                        component_id: owner_comp_id,
+                                        node_id,
+                                        theme: theme_id,
+                                        theme_values,
+                                        style,
+                                        unresolved_style,
+                                        padding: (px, py),
+                                        content: RenderContent::TextInput {
+                                            value,
+                                            displayed,
+                                            showing_placeholder,
+                                            font_size,
+                                            weight,
+                                            input,
                                         },
                                     };
                                     if let Some(parent) = containers.last_mut() {
@@ -1671,20 +2535,74 @@ impl FrameBuilder<'_, '_> {
     }
 }
 
+fn emit_focus_ring(display_list: &mut DisplayList, rect: Rect, radius: f32, accent: Rgba8) {
+    let clamped_radius = radius.min(rect.width.min(rect.height) * 0.5);
+    let ring_radius = if clamped_radius <= 0.0 {
+        0.0
+    } else {
+        clamped_radius + FOCUS_RING_OUTSET
+    };
+    display_list.push(PaintCommand::StrokeRoundedRect {
+        rect: Rect {
+            x: rect.x - FOCUS_RING_OUTSET,
+            y: rect.y - FOCUS_RING_OUTSET,
+            width: rect.width + FOCUS_RING_OUTSET * 2.0,
+            height: rect.height + FOCUS_RING_OUTSET * 2.0,
+        },
+        radius: ring_radius,
+        stroke_width: FOCUS_RING_STROKE_WIDTH,
+        color: Color::from_rgba8(accent.0),
+    });
+}
+
+struct PaintState {
+    display_list: DisplayList,
+    hit_buttons: Vec<HitButton>,
+    focus_order: Vec<FocusEntry>,
+    focused_order_index: Option<usize>,
+    staged_edit_state: Option<EditState>,
+    staged_cancel_composition: bool,
+    staged_cursor_area: Option<Rect>,
+    clip_stack: Vec<ClipViewport>,
+    current_clips: Option<Arc<[ClipViewport]>>,
+    scroll_parent_stack: Vec<usize>,
+    scroll_shift_stack: Vec<f32>,
+    scroll_views: Vec<CommittedScrollView>,
+    scroll_offsets: ScrollOffsetMap,
+    text_bytes: usize,
+    text_limit: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_element<'a>(
     elem: RenderElement,
     layout: &'a LayoutNodeResult,
+    generation: u64,
     hovered_button: Option<usize>,
     pressed_button: Option<usize>,
-    display_list: &mut DisplayList,
-    hit_buttons: &mut Vec<HitButton>,
+    focused_target: Option<usize>,
+    focused_edit: Option<&EditState>,
+    committed_scroll_offsets: &ScrollOffsetMap,
+    scroll_overrides: &ScrollOffsetMap,
+    text_query: &mut dyn TextQuery,
+    state: &mut PaintState,
     stack: &mut Vec<(RenderElement, &'a LayoutNodeResult)>,
+    pop_clips_at: &mut Vec<usize>,
 ) -> Result<(), String> {
-    let rect = validate_rect(elem.tag, layout.rect)?;
-    let style = elem.style;
-    let border = style
+    let raw_rect = validate_rect(elem.tag, layout.rect)?;
+    let scroll_shift = state.scroll_shift_stack.last().copied().unwrap_or(0.0);
+    let rect = validate_rect(
+        elem.tag,
+        Rect {
+            x: raw_rect.x,
+            y: raw_rect.y - scroll_shift,
+            width: raw_rect.width,
+            height: raw_rect.height,
+        },
+    )?;
+    let border = elem
         .border()
-        .map(|b| (b.width, Color::from_rgba8(b.color.0)));
+        .map(|(width, color)| (width, Color::from_rgba8(color.0)));
     let bg = elem
         .background(hovered_button, pressed_button)
         .map(|c| Color::from_rgba8(c.0));
@@ -1692,10 +2610,318 @@ fn emit_element<'a>(
     let radius = elem.radius();
     let label_color = elem.label_color();
     let node = elem.node_id;
+    let scroll_view = elem.scroll_view;
     match elem.content {
         RenderContent::Children(children) => {
-            display_list.paint_box(rect, radius, bg, border);
+            state.display_list.paint_box(rect, radius, bg, border);
+            if let Some(sv) = scroll_view {
+                let range = validate_scroll_range(elem.tag, layout.scroll_height)?;
+                let occ = OccurrenceId {
+                    generation,
+                    owner: sv.owner,
+                    node,
+                    keys: sv.keys,
+                };
+                let offset = if let Some(overridden) = scroll_overrides.get(&occ) {
+                    clamp_scroll_offset(overridden, range)
+                } else {
+                    clamp_scroll_offset(committed_scroll_offsets.get(&occ).unwrap_or(0.0), range)
+                };
+                let clip = ClipViewport::new(rect, radius);
+                let parent = state.scroll_parent_stack.last().copied();
+                let sv_idx = state.scroll_views.len();
+                state.scroll_views.push(CommittedScrollView {
+                    occurrence: occ.clone(),
+                    offset,
+                    range,
+                    viewport: clip,
+                    parent,
+                });
+                state.scroll_offsets.insert(occ, offset);
+                state.display_list.push(PaintCommand::PushClip {
+                    rect: clip.rect,
+                    radius: clip.radius,
+                });
+                state.clip_stack.push(clip);
+                state.scroll_parent_stack.push(sv_idx);
+                state.scroll_shift_stack.push(scroll_shift + offset.round());
+                state.current_clips = Some(Arc::from(state.clip_stack.as_slice()));
+                pop_clips_at.push(stack.len());
+            }
             stack.extend(children.into_iter().zip(&layout.children).rev());
+        }
+        RenderContent::TextInput {
+            value,
+            displayed,
+            showing_placeholder,
+            font_size,
+            weight,
+            input,
+        } => {
+            let is_focused = focused_target == Some(input.index);
+            let occurrence = OccurrenceId {
+                generation,
+                owner: input.owner,
+                node,
+                keys: input.keys.clone(),
+            };
+            if is_focused {
+                state.focused_order_index = Some(state.focus_order.len());
+            }
+            state.focus_order.push(FocusEntry {
+                occurrence,
+                kind: FocusKind::TextInput,
+                rect,
+                action: None,
+                loop_values: input.loop_values,
+                text_input: Some(FocusTextInput {
+                    on_change: input.on_change,
+                    on_submit: input.on_submit,
+                    frame_value: Box::from(value.as_ref()),
+                    content_rect,
+                    font_size,
+                    weight,
+                }),
+            });
+            state.hit_buttons.push(HitButton {
+                #[cfg(test)]
+                index: input.index,
+                kind: FocusKind::TextInput,
+                owner: input.owner,
+                node,
+                keys: input.keys,
+                action: None,
+                loop_values: Box::new([]),
+                rect,
+                clips: state.current_clips.clone(),
+            });
+
+            let line_height = (1.25 * font_size).ceil();
+            let line_y = content_rect.y + (content_rect.height - line_height) * 0.5;
+            let (effective_showing_placeholder, displayed_line, offset_x, caret_x, underline_spans) =
+                if is_focused {
+                    let value_scalars = value.chars().count();
+                    let (mut staged, canceled_composition) = match focused_edit {
+                        Some(prev) if prev.text.as_str() == value.as_ref() => (
+                            EditState {
+                                text: prev.text.clone(),
+                                caret: prev.caret.min(value_scalars),
+                                text_offset: if prev.text_offset.is_finite() {
+                                    prev.text_offset
+                                } else {
+                                    0.0
+                                },
+                                composition: prev.composition.clone(),
+                            },
+                            false,
+                        ),
+                        Some(prev) => (
+                            EditState {
+                                text: value.as_ref().to_owned(),
+                                caret: value_scalars,
+                                text_offset: if prev.text_offset.is_finite() {
+                                    prev.text_offset
+                                } else {
+                                    0.0
+                                },
+                                composition: None,
+                            },
+                            prev.composition.is_some(),
+                        ),
+                        None => (
+                            EditState {
+                                text: value.as_ref().to_owned(),
+                                caret: value_scalars,
+                                text_offset: 0.0,
+                                composition: None,
+                            },
+                            false,
+                        ),
+                    };
+                    if canceled_composition {
+                        state.staged_cancel_composition = true;
+                    }
+
+                    let (
+                        effective_showing_placeholder,
+                        displayed_line,
+                        offset_x,
+                        anchor_x,
+                        caret_x,
+                        underline_spans,
+                    ) = if let Some(preedit) = staged.shown_preedit() {
+                        let (edit_norm_len, _) = normalized_line_len(&staged.text);
+                        let (preedit_norm_len, _) = normalized_line_len(&preedit.text);
+                        let combined_norm_len =
+                            edit_norm_len.checked_add(preedit_norm_len).ok_or_else(|| {
+                                format!(
+                                    "element `TextInput` exceeded per-frame text presentation budget ({} bytes)",
+                                    state.text_limit
+                                )
+                            })?;
+                        replace_frame_text_bytes(
+                            &mut state.text_bytes,
+                            elem.tag,
+                            displayed.len(),
+                            combined_norm_len,
+                            state.text_limit,
+                        )?;
+                        let (displayed_line, preedit_range, cursor_start) =
+                            build_preedit_displayed_line(
+                                &staged.text,
+                                staged.caret,
+                                preedit,
+                                combined_norm_len,
+                            );
+                        let w = content_rect.width;
+                        let e = validate_text_metric(
+                            "line_width",
+                            text_query.line_width(&displayed_line, font_size, weight),
+                        )?;
+                        let anchor_byte = cursor_start.unwrap_or(preedit_range.end);
+                        let c = validate_text_metric(
+                            "line_caret_x",
+                            text_query.line_caret_x(
+                                &displayed_line,
+                                font_size,
+                                weight,
+                                anchor_byte,
+                            ),
+                        )?;
+                        let max_rel = (w - CARET_WIDTH).max(0.0);
+                        let min_offset = c - max_rel;
+                        let mut offset = staged.text_offset.clamp(min_offset, c);
+                        let max_scroll = (e + CARET_WIDTH - w).max(0.0);
+                        offset = offset.clamp(0.0, max_scroll);
+                        staged.text_offset = offset;
+
+                        let raw_spans = text_query.line_spans(
+                            &displayed_line,
+                            font_size,
+                            weight,
+                            preedit_range,
+                        );
+                        let mut spans = Vec::with_capacity(raw_spans.len());
+                        for (lo, hi) in raw_spans {
+                            spans.push(validate_text_span(lo, hi)?);
+                        }
+
+                        let anchor_x = content_rect.x + c - offset;
+                        let caret_x = cursor_start.map(|_| anchor_x);
+                        (false, displayed_line, offset, anchor_x, caret_x, spans)
+                    } else if showing_placeholder {
+                        staged.text_offset = 0.0;
+                        (
+                            true,
+                            displayed,
+                            0.0,
+                            content_rect.x,
+                            Some(content_rect.x),
+                            Vec::new(),
+                        )
+                    } else {
+                        let w = content_rect.width;
+                        let caret_byte = scalar_to_byte(&displayed, staged.caret);
+                        let e = validate_text_metric(
+                            "line_width",
+                            text_query.line_width(&displayed, font_size, weight),
+                        )?;
+                        let c = validate_text_metric(
+                            "line_caret_x",
+                            text_query.line_caret_x(&displayed, font_size, weight, caret_byte),
+                        )?;
+                        let max_rel = (w - CARET_WIDTH).max(0.0);
+                        let min_offset = c - max_rel;
+                        let mut offset = staged.text_offset.clamp(min_offset, c);
+                        let max_scroll = (e + CARET_WIDTH - w).max(0.0);
+                        offset = offset.clamp(0.0, max_scroll);
+                        staged.text_offset = offset;
+                        let anchor_x = content_rect.x + c - offset;
+                        (
+                            false,
+                            displayed,
+                            offset,
+                            anchor_x,
+                            Some(anchor_x),
+                            Vec::new(),
+                        )
+                    };
+
+                    let raw_anchor = Rect {
+                        x: anchor_x,
+                        y: line_y,
+                        width: CARET_WIDTH,
+                        height: line_height,
+                    };
+                    state.staged_cursor_area = intersect_with_clips(
+                        intersect_rects(raw_anchor, content_rect),
+                        &state.clip_stack,
+                    );
+                    state.staged_edit_state = Some(staged);
+                    (
+                        effective_showing_placeholder,
+                        displayed_line,
+                        offset_x,
+                        caret_x,
+                        underline_spans,
+                    )
+                } else {
+                    (showing_placeholder, displayed, 0.0, None, Vec::new())
+                };
+
+            let caret_color = label_color.unwrap_or(elem.theme_values.text);
+            let text_color = if effective_showing_placeholder {
+                elem.theme_values.muted
+            } else {
+                caret_color
+            };
+            state.display_list.paint_box(rect, radius, bg, border);
+            state.display_list.push(PaintCommand::DrawTextLine {
+                rect: content_rect,
+                offset_x,
+                text: displayed_line,
+                font_size,
+                weight,
+                color: Color::from_rgba8(text_color.0),
+            });
+            for (span_start, span_end) in underline_spans {
+                let raw_underline = Rect {
+                    x: content_rect.x + span_start - offset_x,
+                    y: line_y + line_height - PREEDIT_UNDERLINE_HEIGHT,
+                    width: span_end - span_start,
+                    height: PREEDIT_UNDERLINE_HEIGHT,
+                };
+                if let Some(underline_rect) = intersect_rects(raw_underline, content_rect) {
+                    state.display_list.push(PaintCommand::FillRoundedRect {
+                        rect: underline_rect,
+                        radius: 0.0,
+                        color: Color::from_rgba8(caret_color.0),
+                    });
+                }
+            }
+            if let Some(caret_x) = caret_x {
+                let raw_caret = Rect {
+                    x: caret_x,
+                    y: line_y,
+                    width: CARET_WIDTH,
+                    height: line_height,
+                };
+                if let Some(caret_rect) = intersect_rects(raw_caret, content_rect) {
+                    state.display_list.push(PaintCommand::FillRoundedRect {
+                        rect: caret_rect,
+                        radius: 0.0,
+                        color: Color::from_rgba8(caret_color.0),
+                    });
+                }
+            }
+            if is_focused {
+                emit_focus_ring(
+                    &mut state.display_list,
+                    rect,
+                    radius,
+                    elem.theme_values.accent,
+                );
+            }
         }
         RenderContent::Label {
             text,
@@ -1703,18 +2929,41 @@ fn emit_element<'a>(
             weight,
             button,
         } => {
-            if let Some(btn) = button {
-                hit_buttons.push(HitButton {
+            let is_focused = if let Some(btn) = button {
+                let is_focused = focused_target == Some(btn.index);
+                let occurrence = OccurrenceId {
+                    generation,
+                    owner: btn.owner,
+                    node,
+                    keys: btn.keys.clone(),
+                };
+                if is_focused {
+                    state.focused_order_index = Some(state.focus_order.len());
+                }
+                state.focus_order.push(FocusEntry {
+                    occurrence,
+                    kind: FocusKind::Button,
+                    rect,
+                    action: btn.action,
+                    loop_values: btn.loop_values.clone(),
+                    text_input: None,
+                });
+                state.hit_buttons.push(HitButton {
                     #[cfg(test)]
                     index: btn.index,
+                    kind: FocusKind::Button,
                     owner: btn.owner,
                     node,
                     keys: btn.keys,
                     action: btn.action,
                     loop_values: btn.loop_values,
                     rect,
+                    clips: state.current_clips.clone(),
                 });
-            }
+                is_focused
+            } else {
+                false
+            };
             let wrap_width = layout.unrounded_content_width.ok_or_else(|| {
                 format!("element `{}` is missing its layout wrap width", elem.tag)
             })?;
@@ -1724,8 +2973,8 @@ fn emit_element<'a>(
                     elem.tag
                 ));
             }
-            display_list.paint_box(rect, radius, bg, border);
-            display_list.push(PaintCommand::DrawText {
+            state.display_list.paint_box(rect, radius, bg, border);
+            state.display_list.push(PaintCommand::DrawText {
                 rect: content_rect,
                 wrap_width,
                 text,
@@ -1734,14 +2983,22 @@ fn emit_element<'a>(
                 color: Color::from_rgba8(label_color.unwrap_or(elem.theme_values.text).0),
                 align: TextAlign::Center,
             });
+            if is_focused {
+                emit_focus_ring(
+                    &mut state.display_list,
+                    rect,
+                    radius,
+                    elem.theme_values.accent,
+                );
+            }
         }
     }
     Ok(())
 }
 
-/// Top-most (reverse draw order) hit test over committed buttons using half-open `Rect::contains`.
+/// Top-most (reverse draw order) hit test over committed targets, honoring rounded scroll-view clips.
 pub(crate) fn hit_test_button(buttons: &[HitButton], x: f32, y: f32) -> Option<&HitButton> {
-    buttons.iter().rev().find(|b| b.rect.contains(x, y))
+    buttons.iter().rev().find(|b| b.contains(x, y))
 }
 
 #[cfg(test)]

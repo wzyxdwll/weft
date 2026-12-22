@@ -1,0 +1,29 @@
+program file=app.wf runnable=c0
+component c0 App @141..593
+  field f0 state draft: string @159..183 = "":string@181..183
+  field f1 state slot_draft: string @186..215 = "":string@213..215
+  field f2 state submitted: int @218..242 = 0:int@241..242
+  derived_order []
+  action a0 |p0 next: string @325..329| @324..347 [f0 = p0:string@341..345 @333..345]
+  action a1 @360..389 [f2 = (f2:int@374..383 + 1:int@386..387):int@374..387 @362..387]
+  action a2 |p0 text: string @407..418| @407..418 [f0 = p0:string@407..418 @407..418]
+  action a3 |p0 v: string @506..507| @505..522 [f0 = p0:string@519..520 @511..520]
+  action a4 |p0 text: string @556..572| @556..572 [f1 = p0:string@556..572 @556..572]
+  node n0 view[0] Column @256..587 style={}
+    node n1 view[0].0 TextInput @271..390 value=f0:string@281..286 placeholder="Add task":string@301..311 on_change=a0 on_submit=a1 style={}
+    node n2 view[0].1 TextInput @397..419 value=f0:string@413..418 on_change=a2 style={}
+    node n3 view[0].2 TextInput @426..465 value=f0:string@436..441 style={padding_x=10, padding_y=6, bg=#1e293bff, radius=6, border=(1, #334155ff), size=15, weight=bold, color=#f8fafcff, grow=1}
+    node n4 call c1 Forwarder site=0 @472..523 args=[f0(value)=f0:string@489..494 @482..494, f1(on_edit)=a3 @496..522]
+    node n5 call c2 Frame site=0 @530..581
+      slot default
+        node n6 view[0].4.0 TextInput @546..573 value=f1:string@562..572 on_change=a4 style={}
+component c1 Forwarder @594..728
+  field f0 prop value: string @618..641 = "":string@639..641
+  field f1 prop on_edit: action(string) @644..672 = default
+  derived_order []
+  action a0 |p0 text: string @714..721| @714..721 [call f1(p0:string@714..721) @714..721]
+  node n0 view[0] TextInput @686..722 value=f0:string@696..701 on_change=a0 style={}
+component c2 Frame @729..791
+  derived_order []
+  node n0 view[0] Column @760..785 style={}
+    node n1 outlet @775..779

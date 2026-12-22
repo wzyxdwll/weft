@@ -65,7 +65,7 @@ Non-goals: no `.wf` grammar or semantic changes, no visual changes, no scheduler
 All six items are implemented and pass the local validation matrix on Windows x64. After the engine extraction, the native `run` and `dev` smoke tests passed on Windows x64 with AMD Radeon graphics on Vulkan. The same four CI jobs passed on the merged result at `451a41a`. [M2.5 CI](https://github.com/wzyxdwll/weft/actions/runs/47053541219)
 
 ### M3a — Composition, Control Flow & Host Contract ✅
-- [x] **Host API & Type-System RFC**: [RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) specifies the host contract and type-system extensions; M3a implements `props`, callbacks, `list`, `record`, and root-prop defaults, while `option<T>` values are implemented in M3b and host events are planned for M3c
+- [x] **Host API & Type-System RFC**: [RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md) specifies the host contract and type-system extensions; M3a implemented `props`, callbacks, `list`, `record`, and root-prop defaults, while `option<T>` values were implemented in M3b and host events in M3c
 - [x] **Instance Identity**: Stable per-instance identity across component trees, control flow, updates, and hot reloads ([RFC 0007](docs/rfcs/0007-components-and-control-flow.md))
 - [x] **Reactive Runtime RFC**: Reactive ownership scopes, generational slot reclamation, and opt-in equality cutoff ([RFC 0005](docs/rfcs/0005-reactive-scopes.md))
 - [x] **Component Composition & Slots**: Child `component` invocation, reactive `prop` passing, callback bindings, and default/named/forwarded **`slot`** content ([RFC 0007](docs/rfcs/0007-components-and-control-flow.md))
@@ -83,11 +83,13 @@ All six items are implemented and pass the local validation matrix on Windows x6
 All four items are implemented and pass the local validation matrix on Windows x64. The native `run` and `dev` smoke tests of the counter and the checklist, including the checklist's theme switch and a window narrowed to 360 logical pixels, passed on Windows x64 with an NVIDIA GeForce RTX 3080 Laptop GPU on Vulkan. The same four CI jobs passed on the merged result at `eb11e91`. [M3b CI](https://github.com/wzyxdwll/weft/actions/runs/48006178086)
 
 ### M3c — Interaction, Input, Scroll & Host Bridge
-- [ ] **Host Events**: Host event delivery for bound root `action` props ([RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md))
-- [ ] **Focus & Keyboard Activation**: Focus handling and keyboard activation for interactive controls
-- [ ] **Essential Input & Scroll Primitives**: Basic single-line `TextInput` (keyboard entry, caret, backspace, and IME preedit/commit; full IME stays in M5) and basic `ScrollView` (paint and hit-test clipping + wheel scroll) so real interactive apps are buildable
-- [ ] **Embedding API & Host Async Data Bridge**: Public embedding API with host events, and thread-safe Host ↔ UI channels for streaming updates, async task states (`Loading / Ready / Error`), and cancellation
-- [ ] **Definition of Done**: A working light/dark-themed Todo desktop app (typing new items, scrolling long lists, toggling completion, async persistence)
+- [x] **Host Events**: Host event delivery for bound root `action` props ([RFC 0006](docs/rfcs/0006-data-types-and-host-contract.md), [RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md))
+- [x] **Focus & Keyboard Activation**: Focus handling, linear Tab / Shift+Tab traversal with a focus ring, Escape blur, and Enter/Space keyboard activation for interactive controls ([RFC 0011](docs/rfcs/0011-focus-keyboard-textinput-scrollview.md))
+- [x] **Essential Input & Scroll Primitives**: Controlled single-line `TextInput` with `bind:` sugar (keyboard entry, caret, Backspace/Delete, and inline IME preedit/commit; full rich editing and preedit-span candidate positioning stay in M5) and vertical `ScrollView` (paint and rounded hit-test clipping, wheel scrolling, and scrolling into view on Tab) ([RFC 0011](docs/rfcs/0011-focus-keyboard-textinput-scrollview.md))
+- [x] **Embedding API & Host Async Data Bridge**: Experimental public `weft-host` embedding API (`Program`, `App`, `AppHandle`, `Context`) with host events and a thread-safe write/patch queue; async task states and cancellation are expressed through ordinary root props and events ([RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md))
+- [x] **Definition of Done**: A light/dark-themed Todo desktop app (`examples/todo/` hosted by `crates/weft-host/examples/todo.rs`) that types new items, scrolls long lists, toggles completion, and persists asynchronously
+
+All five items are implemented and pass the local validation matrix on Windows x64. The native smoke tests passed on Windows x64 with an NVIDIA GeForce RTX 3080 Laptop GPU on Vulkan: `run` and `dev` of the counter and the checklist, and the Todo example's typing, editing keys, Microsoft Pinyin composition, keyboard navigation, wheel scrolling, theme switch, persistence across a restart and `--watch` reloads. CI for M3c is pending; the milestone is marked complete when CI passes on the merged result.
 
 ---
 
@@ -103,8 +105,8 @@ All four items are implemented and pass the local validation matrix on Windows x
 
 ### M5 — Complete Event System, Native CJK IME & Desktop Integration
 - [ ] **Event Propagation**: Capture & bubble phases, `stop_propagation`, and **Pointer Capture**
-- [ ] **Rich Text Input & Native IME**: Focus tree, Tab traversal, global/local keybindings, double/triple-click selection, multi-line editing (caret, selection, undo/redo, clipboard), and **Windows/macOS native CJK IME candidate window positioning**
-- [ ] **Scroll & Drag-and-Drop**: Smooth trackpad scroll/pinch-zoom, in-app Drag & Drop, and **OS File Drop**
+- [ ] **Rich Text Input & Native IME**: Focus tree (scopes and custom order), global/local keybindings, selection (including double/triple-click), clipboard, undo/redo, multi-line editing, grapheme-cluster movement and complete bidirectional editing, and **Windows/macOS native CJK IME candidate window positioning over the preedit span**
+- [ ] **Scroll & Drag-and-Drop**: Smooth trackpad scrolling, scroll chaining per gesture, scrollbars, keyboard scrolling, pinch-zoom, in-app Drag & Drop, and **OS File Drop**
 - [ ] **Native OS Integration**: Custom borderless titlebars (CSD with Windows Snap Layouts), multi-window state sharing, system tray, native menu bar, native file dialogs, and OS notifications
 - [ ] **Definition of Done**: Desktop utility prototype with custom titlebar, shortcuts, CJK IME search input, file drop, and multi-window sync
 

@@ -9,7 +9,7 @@ const CHINESE_DOC: &str = include_str!("../../../docs/language.zh-CN.md");
 
 /// The examples the reference must contain, as (expected result, source). Pinning them makes the
 /// test fail when a required example is replaced, even by another valid example.
-const REQUIRED_EXAMPLES: [(&str, &str); 35] = [
+const REQUIRED_EXAMPLES: [(&str, &str); 37] = [
     (
         "ok",
         r#"component Counter {
@@ -393,6 +393,43 @@ component Forest {
         r#"component Shown {
     state items: list<int> = [1, 2]
     view { Text("Items: {items}") }
+}
+"#,
+    ),
+    (
+        "ok",
+        r#"component TodoInput {
+    state draft: string = ""
+    state items: list<string> = []
+    view {
+        ScrollView(gap: 8, padding: 12) {
+            TextInput(
+                bind: draft,
+                placeholder: "Add a task...",
+                on_submit: {
+                    items = items.append(draft)
+                    draft = ""
+                },
+            )
+            for item in items {
+                Text(item)
+            }
+        }
+    }
+}
+"#,
+    ),
+    (
+        "bind.conflict bind.target",
+        r#"component BadBind {
+    prop title: string = "Read-only"
+    state draft: string = ""
+    view {
+        Column {
+            TextInput(bind: title)
+            TextInput(draft, bind: draft)
+        }
+    }
 }
 "#,
     ),

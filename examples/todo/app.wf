@@ -1,0 +1,93 @@
+import "./styles.wf" {
+    btn,
+    btn_compact,
+    btn_done,
+    btn_primary,
+    card,
+    dark,
+    input_field,
+    light,
+    list_view,
+    muted,
+    row_card,
+    shell,
+    task_title,
+    task_title_done,
+}
+
+record Task {
+    id: int,
+    title: string,
+    done: bool = false,
+}
+
+component TodoApp {
+    prop tasks: list<Task> = []
+    prop loading: bool = true
+    prop on_add: action(string)
+    prop on_toggle: action(int, bool)
+
+    state draft: string = ""
+    state skin: theme = light
+
+    derived total: int = tasks.len()
+
+    theme = skin
+
+    view {
+        Column(align: stretch).use(shell) {
+            Column(gap: 12, align: stretch).use(card) {
+                Row(gap: 8, align: center).shrink(0) {
+                    Text("Weft Todo").size(20).bold().color(theme.text).grow(1)
+                    if skin == light {
+                        Button("Dark Theme", on_click: { skin = dark }).use(btn).shrink(0)
+                    } else {
+                        Button("Light Theme", on_click: { skin = light }).use(btn).shrink(0)
+                    }
+                }
+
+                if loading {
+                    Text("Loading tasks...").use(muted).shrink(0)
+                } else {
+                    Row(gap: 8, align: center).shrink(0) {
+                        TextInput(
+                            bind: draft,
+                            placeholder: "Add a task...",
+                            on_submit: {
+                                on_add(draft)
+                                draft = ""
+                            },
+                        ).use(input_field)
+                        Button("Add", on_click: {
+                            on_add(draft)
+                            draft = ""
+                        }).use(btn_primary).shrink(0)
+                    }
+                }
+
+                ScrollView(gap: 6, align: stretch).use(list_view) {
+                    if !loading {
+                        if total == 0 {
+                            Text("No tasks yet").use(muted)
+                        } else {
+                            for task in tasks key task.id {
+                                Row(gap: 8, align: center).use(row_card) {
+                                    if task.done {
+                                        Button("[x]", on_click: { on_toggle(task.id, !task.done) }).use(btn_done)
+                                    } else {
+                                        Button("[ ]", on_click: { on_toggle(task.id, !task.done) }).use(btn_compact)
+                                    }
+                                    if task.done {
+                                        Text(task.title).use(task_title_done)
+                                    } else {
+                                        Text(task.title).use(task_title)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

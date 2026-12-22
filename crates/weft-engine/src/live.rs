@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::rc::Rc;
@@ -16,6 +16,11 @@ use weft_compiler::{ExecutableProgram, Number, RecordId, ThemeValues, ValueType}
 use weft_runtime::{Runtime, ScopeId, SignalId, UntypedSignalId};
 use weft_syntax::{CompareOp, FieldKind, LogicOp, UnaryOp};
 
+use crate::host::{
+    apply_patch_ops, convert_host_value, lookup_root_prop, release_host_value, release_patch_ops,
+    HostError, HostEventQueue, HostRootState, HostSetup, HostValueMap, HostValuesGuard, HostWrite,
+    RuntimeError,
+};
 use crate::reload::MigrationContext;
 use crate::value::{
     check_list_len, check_value_size, Compound, EvalError, ExclusiveSlotRef, GenerationBudget,
@@ -580,6 +585,12 @@ pub(crate) enum CallbackBinding {
         /// inside a `for` body (the instance created by the call that passes the block).
         loop_holder: Option<InstanceId>,
     },
+    /// Host-bound root callback prop; invoking it queues a [`crate::HostEvent`] under the root
+    /// prop's name, including when forwarded to child components or `on_click`.
+    Host {
+        /// `FieldId` of the bound `action` prop on the root component.
+        prop: FieldId,
+    },
 }
 
 /// Shared invocation depth and count budget threaded through an outer action and any callbacks
@@ -897,14 +908,14 @@ impl RecordDefaults {
         Ok(defaults)
     }
 
-    fn of(&self, record: RecordId) -> Result<&[Option<Value>], EvalError> {
+    pub(crate) fn of(&self, record: RecordId) -> Result<&[Option<Value>], EvalError> {
         self.fields
             .get(record.index())
             .map(|fields| &**fields)
             .ok_or_else(|| EvalError::Runtime("unknown record type".to_string()))
     }
 
-    fn theme(&self, id: ThemeId) -> Result<ThemeIdentity, EvalError> {
+    pub(crate) fn theme(&self, id: ThemeId) -> Result<ThemeIdentity, EvalError> {
         self.themes
             .get(id.index())
             .cloned()
@@ -981,7 +992,7 @@ impl ContextDefaults {
 pub(crate) type ProviderTable = Rc<HashMap<ContextId, SignalCell>>;
 
 /// Size of a list or record that holds `items`: one per item plus the size of each.
-fn compound_size(items: &[Value]) -> usize {
+pub(crate) fn compound_size(items: &[Value]) -> usize {
     items
         .iter()
         .fold(items.len(), |size, item| size.saturating_add(item.size()))
@@ -1217,6 +1228,8 @@ pub struct LiveComponent {
     /// frees up.
     quota_epoch: SignalId<u64>,
     last_synced_release_epoch: u64,
+    /// Host-written root prop names, bound root callback names, and stopped-patch flags (RFC 0010).
+    pub(crate) host_state: HostRootState,
     #[cfg(test)]
     pub(crate) memo_capture_count: usize,
     #[cfg(test)]
@@ -1225,8 +1238,18 @@ pub struct LiveComponent {
 
 impl LiveComponent {
     pub fn new(program: Arc<ExecutableProgram>, component_id: ComponentId) -> Result<Self, String> {
+        Self::new_with_host(program, component_id, HostSetup::default())
+    }
+
+    /// Create the root component instance with host-supplied initial root prop values and callback
+    /// bindings (RFC 0010).
+    pub fn new_with_host(
+        program: Arc<ExecutableProgram>,
+        component_id: ComponentId,
+        setup: HostSetup,
+    ) -> Result<Self, String> {
         let entry = program.entry_file().map(Arc::<Path>::from);
-        Self::instantiate_entry(
+        Self::instantiate_entry_with_host(
             program,
             component_id,
             entry,
@@ -1235,6 +1258,25 @@ impl LiveComponent {
                 DEFAULT_MAX_TOTAL_RETAINED_STRING_BYTES,
             ),
             HashMap::new(),
+            setup,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_host_and_budget(
+        program: Arc<ExecutableProgram>,
+        component_id: ComponentId,
+        string_budget: StringMemoryBudget,
+        setup: HostSetup,
+    ) -> Result<Self, String> {
+        let entry = program.entry_file().map(Arc::<Path>::from);
+        Self::instantiate_entry_with_host(
+            program,
+            component_id,
+            entry,
+            string_budget,
+            HashMap::new(),
+            setup,
         )
     }
 
@@ -1338,7 +1380,18 @@ impl LiveComponent {
     /// 3. Dispose removed instances children first.
     /// 4. Replace `submitted_postorder` with the preparation's postorder.
     /// 5. Run `on_mount` hooks of newly added instances in the new postorder.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn commit_preparation(&mut self) -> CommitReport {
+        let mut ignored = HostEventQueue::new();
+        self.commit_preparation_with_events(&mut ignored)
+    }
+
+    /// Commit the open staged preparation on a successful frame submission, collecting any host
+    /// events queued by `on_unmount` and `on_mount` hooks into `host_events` in invocation order.
+    pub(crate) fn commit_preparation_with_events(
+        &mut self,
+        host_events: &mut HostEventQueue,
+    ) -> CommitReport {
         let Some(prep) = self.preparation.take() else {
             return CommitReport::default();
         };
@@ -1358,7 +1411,7 @@ impl LiveComponent {
         for &id in &removed {
             let comp_id = self.instances.get(id).component_id;
             if let Some(action_id) = self.program.component(comp_id).on_unmount() {
-                let (res, wrote) = self.run_action_tracked(id, action_id, &[]);
+                let (res, wrote) = self.run_action_tracked(id, action_id, &[], &[], host_events);
                 report.wrote_state |= wrote;
                 if let Err(err) = res {
                     report.errors.push(err);
@@ -1396,7 +1449,7 @@ impl LiveComponent {
         for id in added {
             let comp_id = self.instances.get(id).component_id;
             if let Some(action_id) = self.program.component(comp_id).on_mount() {
-                let (res, wrote) = self.run_action_tracked(id, action_id, &[]);
+                let (res, wrote) = self.run_action_tracked(id, action_id, &[], &[], host_events);
                 report.wrote_state |= wrote;
                 if let Err(err) = res {
                     report.errors.push(err);
@@ -1481,12 +1534,84 @@ impl LiveComponent {
         Self::instantiate_entry(program, component_id, entry, string_budget, preserved)
     }
 
+    #[cfg(test)]
     pub(crate) fn instantiate_entry(
         program: Arc<ExecutableProgram>,
         component_id: ComponentId,
         entry: Option<Arc<Path>>,
         string_budget: StringMemoryBudget,
         preserved: HashMap<String, Value>,
+    ) -> Result<Self, String> {
+        Self::instantiate_entry_inner(
+            program,
+            component_id,
+            entry,
+            string_budget,
+            preserved,
+            HashMap::new(),
+            HostValueMap::default(),
+            HostRootState::default(),
+        )
+    }
+
+    pub(crate) fn instantiate_entry_with_host(
+        program: Arc<ExecutableProgram>,
+        component_id: ComponentId,
+        entry: Option<Arc<Path>>,
+        string_budget: StringMemoryBudget,
+        preserved: HashMap<String, Value>,
+        setup: HostSetup,
+    ) -> Result<Self, String> {
+        let mut values_guard = HostValuesGuard::new(setup.values);
+        let mut host_state = HostRootState::default();
+        for name in setup.bindings {
+            let field =
+                lookup_root_prop(&program, component_id, &name).map_err(|err| err.to_string())?;
+            if !matches!(field.ty(), ValueType::Action(_)) {
+                return Err(HostError::NonActionPropBinding { prop: name }.to_string());
+            }
+            if !host_state.bound_callbacks.insert(name.clone()) {
+                return Err(HostError::DuplicateBinding { prop: name }.to_string());
+            }
+        }
+        let mut initial_host_values = HostValueMap::default();
+        while let Some((name, value)) = values_guard.next() {
+            let field = match lookup_root_prop(&program, component_id, &name) {
+                Ok(field) => field,
+                Err(err) => {
+                    release_host_value(value);
+                    return Err(err.to_string());
+                }
+            };
+            if matches!(field.ty(), ValueType::Action(_)) {
+                release_host_value(value);
+                return Err(HostError::ActionPropValue { prop: name }.to_string());
+            }
+            host_state.written_props.insert(name.clone());
+            initial_host_values.insert(name, value);
+        }
+        Self::instantiate_entry_inner(
+            program,
+            component_id,
+            entry,
+            string_budget,
+            preserved,
+            HashMap::new(),
+            initial_host_values,
+            host_state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn instantiate_entry_inner(
+        program: Arc<ExecutableProgram>,
+        component_id: ComponentId,
+        entry: Option<Arc<Path>>,
+        string_budget: StringMemoryBudget,
+        preserved: HashMap<String, Value>,
+        preserved_root_props: HashMap<String, Value>,
+        host_initial_props: HostValueMap,
+        host_state: HostRootState,
     ) -> Result<Self, String> {
         let mut runtime = Runtime::new();
         let quota_epoch = runtime.create_signal(0_u64);
@@ -1523,6 +1648,7 @@ impl LiveComponent {
         let root_name = Arc::<str>::from(program.component(component_id).name());
         let root_identity = InstanceIdentity::root(entry, root_name);
         let last_synced_release_epoch = string_budget.release_epoch();
+        let bound_root_callbacks = host_state.bound_callbacks.clone();
 
         let mut live = Self {
             program,
@@ -1542,6 +1668,7 @@ impl LiveComponent {
             theme_values,
             quota_epoch,
             last_synced_release_epoch,
+            host_state,
             #[cfg(test)]
             memo_capture_count: 0,
             #[cfg(test)]
@@ -1560,6 +1687,9 @@ impl LiveComponent {
             1,
             string_budget,
             preserved,
+            preserved_root_props,
+            host_initial_props,
+            Some(&bound_root_callbacks),
             Vec::new(),
         ) {
             Ok(inst) => inst,
@@ -1694,6 +1824,20 @@ impl LiveComponent {
         Ok(retained)
     }
 
+    /// Retain the enclosing loop keys in `env` for a `ScrollView` occurrence, charging `owner`'s
+    /// budget and sharing retained allocations back into `env` (RFC 0011 Retained identities).
+    pub(crate) fn retain_scroll_view_keys(
+        &mut self,
+        owner: InstanceId,
+        env: &LoopEnv,
+    ) -> Result<Box<[LoopKey]>, String> {
+        if env.is_empty() {
+            return Ok(Box::new([]));
+        }
+        let owner_budget = self.instances.get(owner).string_budget.clone();
+        self.retain_env_keys(env, &owner_budget)
+    }
+
     /// Retain the enclosing loop keys and any loop variables read by `action_id` for a button
     /// hit entry, charging `owner`'s budget and sharing retained allocations back into `env`.
     pub(crate) fn retain_button_loops(
@@ -1716,6 +1860,42 @@ impl LiveComponent {
             self.program.component(owner_comp_id).action(action_id),
             &mut loop_vars,
         );
+        loop_vars.sort_unstable();
+        loop_vars.dedup();
+        let mut values = Vec::with_capacity(loop_vars.len());
+        for var in loop_vars {
+            let retained = self.retain_env_var(env, var, &owner_budget)?;
+            values.push((var, retained));
+        }
+        Ok((keys, values.into_boxed_slice()))
+    }
+
+    /// Retain the enclosing loop keys and any loop or pattern variables read by a `TextInput`'s
+    /// `value` expression, `on_change`, or `on_submit` actions, charging `owner`'s budget and
+    /// sharing retained allocations back into `env` (RFC 0011 Retained identities).
+    pub(crate) fn retain_text_input_loops(
+        &mut self,
+        owner: InstanceId,
+        env: &LoopEnv,
+        value_expr: &TypedExpr,
+        on_change: Option<ActionId>,
+        on_submit: Option<ActionId>,
+    ) -> Result<RetainedButtonLoops, String> {
+        if env.is_empty() {
+            return Ok((Box::new([]), Box::new([])));
+        }
+        let owner_budget = self.instances.get(owner).string_budget.clone();
+        let keys = self.retain_env_keys(env, &owner_budget)?;
+        let owner_comp_id = self.instances.get(owner).component_id;
+        let owner_comp = self.program.component(owner_comp_id);
+        let mut loop_vars = Vec::new();
+        collect_expr_loop_vars(value_expr, &mut loop_vars);
+        if let Some(action_id) = on_change {
+            collect_action_loop_vars(owner_comp.action(action_id), &mut loop_vars);
+        }
+        if let Some(action_id) = on_submit {
+            collect_action_loop_vars(owner_comp.action(action_id), &mut loop_vars);
+        }
         loop_vars.sort_unstable();
         loop_vars.dedup();
         let mut values = Vec::with_capacity(loop_vars.len());
@@ -1846,6 +2026,9 @@ impl LiveComponent {
             next_depth,
             child_budget,
             preserved,
+            HashMap::new(),
+            HostValueMap::default(),
+            None,
             initial_loop_values,
         ) {
             Ok(inst) => inst,
@@ -1878,6 +2061,9 @@ impl LiveComponent {
         depth: usize,
         instance_budget: StringMemoryBudget,
         mut preserved: HashMap<String, Value>,
+        mut preserved_root_props: HashMap<String, Value>,
+        mut host_initial_props: HostValueMap,
+        bound_root_callbacks: Option<&BTreeSet<String>>,
         initial_loop_values: Vec<(LoopVarId, Value)>,
     ) -> Result<Instance, String> {
         let parent_scope = rendering_parent.map(|pid| self.instances.get(pid).scope);
@@ -1935,10 +2121,18 @@ impl LiveComponent {
                 .map(|(var, val)| (var, rt.create_signal(Ok(val))))
                 .collect();
 
-            // Initialize every callback prop to unbound; passed arguments override below.
+            // Initialize every callback prop to unbound; host bindings (for root) or passed
+            // arguments (for child calls) override below.
             for field in comp.fields() {
                 if matches!(field.ty(), ValueType::Action(_)) {
-                    callbacks[field.id().index()] = Some(CallbackBinding::Unbound);
+                    let binding = if bound_root_callbacks
+                        .is_some_and(|bound| bound.contains(field.name()))
+                    {
+                        CallbackBinding::Host { prop: field.id() }
+                    } else {
+                        CallbackBinding::Unbound
+                    };
+                    callbacks[field.id().index()] = Some(binding);
                 }
             }
 
@@ -2116,11 +2310,62 @@ impl LiveComponent {
                 }
                 let preserved_val = if field.kind() == FieldKind::State {
                     preserved.remove(field.name())
+                } else if is_root && field.kind() == FieldKind::Prop {
+                    preserved_root_props.remove(field.name())
+                } else {
+                    None
+                };
+                let host_initial_val = if preserved_val.is_none()
+                    && is_root
+                    && field.kind() == FieldKind::Prop
+                {
+                    host_initial_props.remove(field.name())
                 } else {
                     None
                 };
                 let initial = if let Some(value) = preserved_val {
                     value
+                } else if let Some(host_val) = host_initial_val {
+                    let mut raw = convert_host_value(
+                        &program,
+                        component_id,
+                        &defaults,
+                        field.name(),
+                        field.ty(),
+                        host_val,
+                        instance_budget.max_single_bytes,
+                        instance_budget.max_total_bytes,
+                    )
+                    .map_err(|err| err.to_string())?;
+                    let mut waves = 0_usize;
+                    let mut candidates = Vec::new();
+                    loop {
+                        match instance_budget.try_commit_retained_value(raw, None) {
+                            Ok(val) => break val,
+                            Err((returned, EvalError::RetainedQuota(msg)))
+                                if waves < max_waves =>
+                            {
+                                raw = returned;
+                                waves += 1;
+                                if try_reclaim_string_quota(
+                                    rt,
+                                    existing_string_memos,
+                                    generation,
+                                    max_single,
+                                    quota_epoch,
+                                    last_epoch,
+                                    None,
+                                    &mut candidates,
+                                ) {
+                                    continue;
+                                }
+                                return Err(format!("prop `{}`: {msg}", field.name()));
+                            }
+                            Err((_, err)) => {
+                                return Err(format!("prop `{}`: {err}", field.name()));
+                            }
+                        }
+                    }
                 } else {
                     let mut waves = 0_usize;
                     let mut candidates = Vec::new();
@@ -2608,6 +2853,24 @@ impl LiveComponent {
         })
     }
 
+    /// Evaluate `expr` in `instance_id` using retained loop/pattern values between frames
+    /// (RFC 0011 Editing, current value). Must not run while a frame preparation is open.
+    pub(crate) fn eval_in_loop_values(
+        &mut self,
+        instance_id: InstanceId,
+        loop_values: &[(LoopVarId, Value)],
+        expr: &TypedExpr,
+    ) -> Result<Value, String> {
+        assert!(
+            !self.has_open_preparation(),
+            "between-frame expression evaluation must not run while a frame preparation is open"
+        );
+        let loops = SliceLoopValues(loop_values);
+        self.eval_with_reclaim(instance_id, |rt, signals, budget, defaults| {
+            eval_expr(expr, rt, signals, &[], &loops, budget, defaults)
+        })
+    }
+
     pub(crate) fn eval_in_key_env(
         &mut self,
         instance_id: InstanceId,
@@ -2716,21 +2979,47 @@ impl LiveComponent {
         self.run_action_in_with_loops(instance_id, action_id, &[])
     }
 
+    #[cfg(test)]
     pub(crate) fn run_action_in_with_loops(
         &mut self,
         instance_id: InstanceId,
         action_id: ActionId,
         loop_values: &[(LoopVarId, Value)],
     ) -> Result<(), String> {
-        self.run_action_tracked(instance_id, action_id, loop_values)
+        let mut ignored = HostEventQueue::new();
+        self.run_action_tracked(instance_id, action_id, &[], loop_values, &mut ignored)
             .0
+    }
+
+    pub(crate) fn run_action_in_with_loops_and_events(
+        &mut self,
+        instance_id: InstanceId,
+        action_id: ActionId,
+        loop_values: &[(LoopVarId, Value)],
+        host_events: &mut HostEventQueue,
+    ) -> Result<(), String> {
+        self.run_action_tracked(instance_id, action_id, &[], loop_values, host_events)
+            .0
+    }
+
+    pub(crate) fn run_action_in_with_params_loops_and_events(
+        &mut self,
+        instance_id: InstanceId,
+        action_id: ActionId,
+        params: &[Value],
+        loop_values: &[(LoopVarId, Value)],
+        host_events: &mut HostEventQueue,
+    ) -> (Result<(), String>, bool) {
+        self.run_action_tracked(instance_id, action_id, params, loop_values, host_events)
     }
 
     fn run_action_tracked(
         &mut self,
         instance_id: InstanceId,
         action_id: ActionId,
+        params: &[Value],
         loop_values: &[(LoopVarId, Value)],
+        host_events: &mut HostEventQueue,
     ) -> (Result<(), String>, bool) {
         debug_assert!(
             !self.has_open_preparation(),
@@ -2741,6 +3030,7 @@ impl LiveComponent {
         let _ = self.instances.get(instance_id);
         let program = Arc::clone(&self.program);
         let defaults = Arc::clone(&self.defaults);
+        let root_component_id = self.component_id;
         let instances = &self.instances;
         let string_memos = &self.string_memos;
         let generation = &self.string_budget.generation;
@@ -2753,6 +3043,7 @@ impl LiveComponent {
             let mut cx = ActionExecContext {
                 program: &program,
                 defaults: &defaults,
+                root_component_id,
                 instances,
                 string_memos,
                 generation,
@@ -2761,16 +3052,293 @@ impl LiveComponent {
                 last_epoch,
                 budget: &mut budget,
                 wrote_state: &mut wrote_state,
+                host_events,
             };
             cx.run_action(
                 rt,
                 instance_id,
                 action_id,
-                &[],
+                params,
                 ActionLoopSource::Values(loop_values),
             )
         });
         (result, wrote_state)
+    }
+
+    /// Apply a batch of [`HostWrite`]s to root props in order inside one reactive batch (RFC 0010).
+    ///
+    /// Returns `(applied_any, errors)`. Errors are collected inside the batch and returned after
+    /// the batch completes so callers never invoke error handlers inside a batch.
+    pub(crate) fn apply_host_writes(
+        &mut self,
+        writes: Vec<HostWrite>,
+    ) -> (bool, Vec<RuntimeError>) {
+        debug_assert!(
+            !self.has_open_preparation(),
+            "host writes must not apply while a frame preparation is open"
+        );
+        if writes.is_empty() {
+            return (false, Vec::new());
+        }
+        let program = Arc::clone(&self.program);
+        let defaults = Arc::clone(&self.defaults);
+        let root_comp_id = self.component_id;
+        let root_inst = self.instances.get(InstanceId::ROOT);
+        let string_memos = &self.string_memos;
+        let generation = &self.string_budget.generation;
+        let max_single = self.string_budget.max_single_bytes;
+        let quota_epoch = self.quota_epoch;
+        let last_epoch = &mut self.last_synced_release_epoch;
+        let host_state = &mut self.host_state;
+        let mut applied_any = false;
+        let mut batch_errors = Vec::new();
+
+        self.runtime.batch(|rt| {
+            for write in writes {
+                match write {
+                    HostWrite::Set { prop, value } => {
+                        let field = match lookup_root_prop(&program, root_comp_id, &prop) {
+                            Ok(field) => field,
+                            Err(err) => {
+                                release_host_value(value);
+                                host_state.stopped_patches.insert(prop.clone());
+                                batch_errors.push(RuntimeError::HostWrite {
+                                    prop,
+                                    reason: err.reason(),
+                                });
+                                continue;
+                            }
+                        };
+                        if matches!(field.ty(), ValueType::Action(_)) {
+                            release_host_value(value);
+                            host_state.stopped_patches.insert(prop.clone());
+                            batch_errors.push(RuntimeError::HostWrite {
+                                prop: prop.clone(),
+                                reason: HostError::ActionPropValue { prop }.reason(),
+                            });
+                            continue;
+                        }
+                        let Some(sig_id) = root_inst
+                            .signals
+                            .get(field.id().index())
+                            .copied()
+                            .flatten()
+                        else {
+                            release_host_value(value);
+                            host_state.stopped_patches.insert(prop.clone());
+                            batch_errors.push(RuntimeError::HostWrite {
+                                prop,
+                                reason: "root prop has no runtime signal".to_string(),
+                            });
+                            continue;
+                        };
+                        let raw = match convert_host_value(
+                            &program,
+                            root_comp_id,
+                            &defaults,
+                            &prop,
+                            field.ty(),
+                            value,
+                            max_single,
+                            root_inst.string_budget.max_total_bytes,
+                        ) {
+                            Ok(raw) => raw,
+                            Err(err) => {
+                                host_state.stopped_patches.insert(prop.clone());
+                                batch_errors.push(RuntimeError::HostWrite {
+                                    prop,
+                                    reason: err.reason(),
+                                });
+                                continue;
+                            }
+                        };
+                        match commit_root_prop_with_reclaim(
+                            rt,
+                            sig_id,
+                            raw,
+                            &root_inst.string_budget,
+                            string_memos,
+                            generation,
+                            max_single,
+                            quota_epoch,
+                            last_epoch,
+                        ) {
+                            Ok(committed) => {
+                                rt.set(sig_id, Ok(committed));
+                                sync_release_epoch(rt, generation, quota_epoch, last_epoch);
+                                host_state.written_props.insert(prop.clone());
+                                host_state.stopped_patches.remove(&prop);
+                                applied_any = true;
+                            }
+                            Err(reason) => {
+                                host_state.stopped_patches.insert(prop.clone());
+                                batch_errors.push(RuntimeError::HostWrite { prop, reason });
+                            }
+                        }
+                    }
+                    HostWrite::Patch { prop, ops } => {
+                        let field = match lookup_root_prop(&program, root_comp_id, &prop) {
+                            Ok(field) => field,
+                            Err(err) => {
+                                release_patch_ops(ops);
+                                host_state.stopped_patches.insert(prop.clone());
+                                batch_errors.push(RuntimeError::HostWrite {
+                                    prop,
+                                    reason: err.reason(),
+                                });
+                                continue;
+                            }
+                        };
+                        if matches!(field.ty(), ValueType::Action(_)) {
+                            release_patch_ops(ops);
+                            host_state.stopped_patches.insert(prop.clone());
+                            batch_errors.push(RuntimeError::HostWrite {
+                                prop: prop.clone(),
+                                reason: HostError::ActionPropValue { prop }.reason(),
+                            });
+                            continue;
+                        }
+                        if host_state.stopped_patches.contains(&prop) {
+                            release_patch_ops(ops);
+                            batch_errors.push(RuntimeError::HostWrite {
+                                prop,
+                                reason: "patches are stopped after a failed write; a whole write is needed to resume".to_string(),
+                            });
+                            continue;
+                        }
+                        let Some(sig_id) = root_inst
+                            .signals
+                            .get(field.id().index())
+                            .copied()
+                            .flatten()
+                        else {
+                            release_patch_ops(ops);
+                            host_state.stopped_patches.insert(prop.clone());
+                            batch_errors.push(RuntimeError::HostWrite {
+                                prop,
+                                reason: "root prop has no runtime signal".to_string(),
+                            });
+                            continue;
+                        };
+                        if ops.is_empty() {
+                            continue;
+                        }
+                        let current = match rt.get(sig_id) {
+                            Ok(val) => val.clone(),
+                            Err(err) => {
+                                release_patch_ops(ops);
+                                host_state.stopped_patches.insert(prop.clone());
+                                batch_errors.push(RuntimeError::HostWrite {
+                                    prop,
+                                    reason: err.to_string(),
+                                });
+                                continue;
+                            }
+                        };
+                        let patched = match apply_patch_ops(
+                            &program,
+                            root_comp_id,
+                            &defaults,
+                            &prop,
+                            field.ty(),
+                            current,
+                            ops,
+                            max_single,
+                            root_inst.string_budget.max_total_bytes,
+                        ) {
+                            Ok(val) => val,
+                            Err(reason) => {
+                                host_state.stopped_patches.insert(prop.clone());
+                                batch_errors.push(RuntimeError::HostWrite { prop, reason });
+                                continue;
+                            }
+                        };
+                        match commit_root_prop_with_reclaim(
+                            rt,
+                            sig_id,
+                            patched,
+                            &root_inst.string_budget,
+                            string_memos,
+                            generation,
+                            max_single,
+                            quota_epoch,
+                            last_epoch,
+                        ) {
+                            Ok(committed) => {
+                                rt.set(sig_id, Ok(committed));
+                                sync_release_epoch(rt, generation, quota_epoch, last_epoch);
+                                host_state.written_props.insert(prop);
+                                applied_any = true;
+                            }
+                            Err(reason) => {
+                                host_state.stopped_patches.insert(prop.clone());
+                                batch_errors.push(RuntimeError::HostWrite { prop, reason });
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        (applied_any, batch_errors)
+    }
+}
+
+fn sync_release_epoch(
+    rt: &mut Runtime,
+    generation: &GenerationBudget,
+    quota_epoch: SignalId<u64>,
+    last_epoch: &mut u64,
+) {
+    let current = generation.release_epoch();
+    if current != *last_epoch {
+        *last_epoch = current;
+        rt.set(quota_epoch, current);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_root_prop_with_reclaim(
+    rt: &mut Runtime,
+    sig_id: SignalCell,
+    mut raw: Value,
+    instance_budget: &StringMemoryBudget,
+    string_memos: &[StringMemo],
+    generation: &GenerationBudget,
+    max_single: usize,
+    quota_epoch: SignalId<u64>,
+    last_epoch: &mut u64,
+) -> Result<Value, String> {
+    let max_waves = string_memos.len().saturating_mul(2).saturating_add(4);
+    let mut waves = 0_usize;
+    let mut candidates = Vec::new();
+    loop {
+        sync_release_epoch(rt, generation, quota_epoch, last_epoch);
+        let old_slot_ref = match rt.get(sig_id) {
+            Ok(Value::String(prev)) => prev.downgrade_exclusive(),
+            _ => None,
+        };
+        match instance_budget.try_commit_retained_value(raw, old_slot_ref.as_ref()) {
+            Ok(val) => return Ok(val),
+            Err((returned, EvalError::RetainedQuota(msg))) if waves < max_waves => {
+                raw = returned;
+                waves += 1;
+                if try_reclaim_string_quota(
+                    rt,
+                    string_memos,
+                    generation,
+                    max_single,
+                    quota_epoch,
+                    last_epoch,
+                    old_slot_ref.as_ref().map(|_| sig_id.untyped()),
+                    &mut candidates,
+                ) {
+                    continue;
+                }
+                return Err(msg);
+            }
+            Err((_, err)) => return Err(err.into_message()),
+        }
     }
 }
 
@@ -2783,6 +3351,7 @@ enum ActionLoopSource<'a> {
 struct ActionExecContext<'a> {
     program: &'a ExecutableProgram,
     defaults: &'a RecordDefaults,
+    root_component_id: ComponentId,
     instances: &'a InstanceTable,
     string_memos: &'a [StringMemo],
     generation: &'a GenerationBudget,
@@ -2791,15 +3360,25 @@ struct ActionExecContext<'a> {
     last_epoch: &'a mut u64,
     budget: &'a mut ActionBudget,
     wrote_state: &'a mut bool,
+    host_events: &'a mut HostEventQueue,
 }
 
 impl ActionExecContext<'_> {
     fn sync_epoch(&mut self, rt: &mut Runtime) {
-        let current = self.generation.release_epoch();
-        if current != *self.last_epoch {
-            *self.last_epoch = current;
-            rt.set(self.quota_epoch, current);
-        }
+        sync_release_epoch(rt, self.generation, self.quota_epoch, self.last_epoch);
+    }
+
+    fn queue_host_event(&mut self, prop: FieldId, args: &[Value]) -> Result<(), String> {
+        let root_comp = self.program.component(self.root_component_id);
+        let Some(field) = root_comp.fields().get(prop.index()) else {
+            return Err(format!("undefined host callback `{prop}`"));
+        };
+        let ValueType::Action(action_ty_id) = field.ty() else {
+            return Err(format!("root prop `{}` is not an `action`", field.name()));
+        };
+        let param_types = self.program.types().action_params(action_ty_id);
+        self.host_events
+            .push_event(self.program, field.name(), param_types, args)
     }
 
     fn eval_in_action(
@@ -2978,6 +3557,9 @@ impl ActionExecContext<'_> {
                                 None => ActionLoopSource::Values(&[]),
                             };
                             self.run_action(rt, author, action, &arg_values, next_loops)
+                        }
+                        Ok(CallbackBinding::Host { prop }) => {
+                            self.queue_host_event(prop, &arg_values)
                         }
                         Err(err) => Err(err),
                     };
