@@ -2,11 +2,11 @@
 
 **English** | [简体中文](language.zh-CN.md)
 
-This document describes the `.wf` language implemented today: M0–M3c, including the M3a expression operators of [RFC 0004](rfcs/0004-expression-operators.md), the type syntax, records, lists, callbacks, M3b `option<T>` values and M3c host events of [RFC 0006](rfcs/0006-data-types-and-host-contract.md), the M3a component invocation, reactive props, callbacks, slots, control flow, contexts and lifecycle hooks of [RFC 0007](rfcs/0007-components-and-control-flow.md), the M3b theme tokens and reactive theme members of [RFC 0008](rfcs/0008-theme-tokens.md), the M3b flex sizing and width-aware text measurement of [RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md), the M3c experimental `weft-host` embedding API and host bridge of [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md), and the M3c focus, keyboard activation, `TextInput` and `ScrollView` features of [RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md). Planned features are listed in [Not Yet Implemented](#13-not-yet-implemented) and in the [roadmap](../ROADMAP.md). Every `.wf` example in this reference is verified against the compiler by `crates/weft-compiler/tests/language_reference.rs`.
+This document describes the `.wf` language implemented today: M0–M3c and the first M4 work package, including the M3a expression operators of [RFC 0004](rfcs/0004-expression-operators.md), the type syntax, records, lists, callbacks, M3b `option<T>` values and M3c host events of [RFC 0006](rfcs/0006-data-types-and-host-contract.md), the M3a component invocation, reactive props, callbacks, slots, control flow, contexts and lifecycle hooks of [RFC 0007](rfcs/0007-components-and-control-flow.md), the M3b theme tokens and reactive theme members of [RFC 0008](rfcs/0008-theme-tokens.md), the M3b flex sizing and width-aware text measurement of [RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md), the M3c experimental `weft-host` embedding API and host bridge of [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md), and the M3c focus, keyboard activation, `TextInput` and `ScrollView` features of [RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md). The M4 work package adds the conditional expressions and conditional styles of [RFC 0012](rfcs/0012-conditional-expressions.md). Planned features are listed in [Not Yet Implemented](#13-not-yet-implemented) and in the [roadmap](../ROADMAP.md). Every `.wf` example in this reference is verified against the compiler by `crates/weft-compiler/tests/language_reference.rs`.
 
 ## 1. Status and Scope
 
-The implemented `.wf` language (M0–M3c) supports file-level style, theme, record, context and `pub component` declarations, cross-file style, theme, record, context and component imports, component declarations with `prop`, `state`, `derived` and `inject` fields plus `provide` members, reactive `theme = expr` members and `on_mount`/`on_unmount` lifecycle hooks, component invocation with named `prop` arguments, reactive prop passing, callback bindings and default/named/forwarded slots, `if`/`else` (including `if some(x) = expr` pattern branches) and keyed `for` control flow, reactive contexts, and lifecycle hooks (components, slots, control flow, contexts and lifecycle hooks per [RFC 0007](rfcs/0007-components-and-control-flow.md)), a type syntax with list, `option<T>`, `theme`, record and callback (`action`) types, record, list and option values with their operations, action blocks with typed parameter lists, callback invocation statements and callback forwarding (types, records, lists, options, callbacks and host events per [RFC 0006](rfcs/0006-data-types-and-host-contract.md) and [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)), arithmetic, comparison, logical and unary expressions (operators per [RFC 0004](rfcs/0004-expression-operators.md)), string templates, six built-in view elements (`Column`, `Row`, `Text`, `Button`, `TextInput`, `ScrollView`), leading style modifiers with six flex sizing properties (`grow`, `shrink`, `min_width`, `max_width`, `min_height`, `max_height`) and single-pass width-aware text measurement ([RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)), theme token references (`theme.TOKEN`) with active-theme visual defaults ([RFC 0008](rfcs/0008-theme-tokens.md)), and focus, keyboard activation, controlled single-line `TextInput` (with `bind:` sugar and inline IME preedit/commit) and vertical `ScrollView` (with clipping, wheel scrolling and scrolling into view) ([RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)). The compiler validates the entire reachable module graph and lowers an error-free graph into an executable program.
+The implemented `.wf` language (M0–M3c and the first M4 work package) supports file-level style, theme, record, context and `pub component` declarations, cross-file style, theme, record, context and component imports, component declarations with `prop`, `state`, `derived` and `inject` fields plus `provide` members, reactive `theme = expr` members and `on_mount`/`on_unmount` lifecycle hooks, component invocation with named `prop` arguments, reactive prop passing, callback bindings and default/named/forwarded slots, `if`/`else` (including `if some(x) = expr` pattern branches) and keyed `for` control flow, reactive contexts, and lifecycle hooks (components, slots, control flow, contexts and lifecycle hooks per [RFC 0007](rfcs/0007-components-and-control-flow.md)), a type syntax with list, `option<T>`, `theme`, record and callback (`action`) types, record, list and option values with their operations, action blocks with typed parameter lists, callback invocation statements and callback forwarding (types, records, lists, options, callbacks and host events per [RFC 0006](rfcs/0006-data-types-and-host-contract.md) and [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)), arithmetic, comparison, logical and unary expressions (operators per [RFC 0004](rfcs/0004-expression-operators.md)), conditional expressions and conditional `.use(...)` modifiers ([RFC 0012](rfcs/0012-conditional-expressions.md)), string templates, six built-in view elements (`Column`, `Row`, `Text`, `Button`, `TextInput`, `ScrollView`), leading style modifiers with six flex sizing properties (`grow`, `shrink`, `min_width`, `max_width`, `min_height`, `max_height`) and single-pass width-aware text measurement ([RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)), theme token references (`theme.TOKEN`) with active-theme visual defaults ([RFC 0008](rfcs/0008-theme-tokens.md)), and focus, keyboard activation, controlled single-line `TextInput` (with `bind:` sugar and inline IME preedit/commit) and vertical `ScrollView` (with clipping, wheel scrolling and scrolling into view) ([RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)). The compiler validates the entire reachable module graph and lowers an error-free graph into an executable program.
 
 Every `weft` code block in this document is a complete, import-free `.wf` file checked by `weft_compiler::analyze_source`. Each block is preceded by a marker comment stating either `ok` or the sorted diagnostic codes produced by the compiler.
 
@@ -118,8 +118,13 @@ type        = "action" [ "(" [ type { "," type } [ "," ] ] ")" ]
 view        = "view" "{" { node } "}" ;
 node        = slot_node | if_node | for_node | element ;
 element     = name [ "(" [ argument { "," argument } [ "," ] ] ")" ]
-              { "." name style_args }
+              { modifier }
               [ "{" { node } "}" ] ;
+modifier    = "." name style_args
+            | "." "use" "(" if_style [ "," ] ")" ;
+if_style    = "if" expression "{" name "}"
+              { "else" "if" expression "{" name "}" }
+              [ "else" "{" name "}" ] ;
 if_node     = "if" ( "some" "(" name ")" "=" expression | expression ) "{" { node } "}"
               [ "else" ( if_node | "{" { node } "}" ) ] ;
 for_node    = "for" name [ "," name ] "in" expression [ "key" expression ] "{" { node } "}" ;
@@ -137,7 +142,10 @@ unary       = { "-" | "!" } postfix ;
 postfix     = primary { "." name [ call_args ] } ;
 primary     = "none" | "some" "(" expression ")"
             | name [ call_args ] | integer | float | boolean | string
-            | list | "(" expression ")" | action ;
+            | list | "(" expression ")" | action | if_expr ;
+if_expr     = "if" expression "{" expression "}"
+              { "else" "if" expression "{" expression "}" }
+              "else" "{" expression "}" ;
 call_args   = "(" [ call_arg { "," call_arg } [ "," ] ] ")" ;
 call_arg    = [ name ":" ] expression ;
 list        = "[" [ expression { "," expression } [ "," ] ] "]" ;
@@ -166,6 +174,7 @@ The following rules sit outside the EBNF notation:
 - **Declaration boundaries.** At file scope, `import`, `style`, `theme`, `record`, `context` and `pub` start a declaration. Inside a declaration, `import` before a quoted path, `pub component`, `style NAME {`, `record NAME {`, `pub style NAME {`, `pub record NAME {`, `theme NAME { NAME :`, `pub theme NAME { NAME :`, `context NAME :` and `pub context NAME :` start a new declaration. A `name` in another production never begins such a sequence, so `view { style Row {} }` parses as an unclosed `view` followed by a `style` declaration rather than two elements, and reports `syntax.expected`. `provide`, `inject`, `on_mount` and `on_unmount` are recognized only at the start of a component `member`, `theme =` starts a `theme_member` at the start of a `member`, and `theme .` starts a `token_ref` in a `style_value`; everywhere else they stay ordinary names.
 - **Slot nodes.** In `node` position, `slot` always starts a `slot_node` and never an `element`: bare `slot` is the default outlet, `slot(name)` is a named outlet, and `slot(name) { ... }` provides content for `name`. Writing `slot { ... }` produces `syntax.expected`.
 - **Control flow.** After `if`, the five tokens `some`, `(`, a `name`, `)` and `=` start an option pattern branch; any other `some(` starts an expression (so `if some(1) == o { ... }` parses as a comparison). `key` is recognized only after the list expression of a `for_node`; elsewhere it is an ordinary `name`. Where an `if` condition, pattern operand, `for` list expression or `for` key expression is expected, a leading `{` begins the body block rather than an action block and reports `syntax.expected` for the missing expression.
+- **Conditional expressions in headers.** In those header positions, and in the condition of an `if_expr` or `if_style`, an `if_expr` must be inside parentheses, brackets or an argument list, as in `if (if a { b } else { c }) { ... }`. Without them the parser reports `syntax.expected` once, at the inner `if`. An `if_expr` has no `some(x) =` pattern branch.
 - **Lexical rules not shown in the productions.**
   - A `"` directly after the name `import` starts an `import_path`.
   - A `color` consumes the entire run of `char::is_alphanumeric()` characters and `_` after `#`.
@@ -177,7 +186,7 @@ The following rules sit outside the EBNF notation:
 - **Operators.** Comparison operators do not chain: in `a < b < c` or `a == b == c`, the second comparison operator produces `syntax.expected` ("comparison operators cannot be chained; add parentheses"), the parser consumes the rest of the chain, and the whole chain becomes an error node. A parenthesized form such as `(a == b) == c` is a normal comparison. Prefix `-` and `!` may be repeated. In a `style_value`, a leading `-` before a number is unchanged: style values are literals, not expressions.
 - **Separators.** Argument lists, list literals, the parameter list of an `action` type, action block parameter lists and import lists require commas between items and allow one trailing comma. A type argument list `<...>` holds exactly one type and no comma. Inside an `action` block, commas between statements are optional, and so are commas between record fields. Style entries, theme entries and component fields have no separator.
 - **Modifiers.** Modifiers appear after the optional argument list and before any child block; a modifier after a child block is a syntax error. Each modifier requires parentheses, so `.bold` without `()` is a syntax error.
-- **Nesting limit.** `parse()` allows a maximum nesting depth of 64, covering element, slot-node and control-flow nesting, parenthesized expressions, list literals, argument lists, type arguments, action blocks and the height of an expression, in which every prefix operator, every `.name` or `.name(...)` step, every list literal and every record construction adds one level. An entire `if` / `else if` / `else` chain is parsed iteratively and counts as one nesting level. Exceeding this limit produces `syntax.depth`. `parse_with_max_depth` clamps caller-supplied depths to `1..=256`.
+- **Nesting limit.** `parse()` allows a maximum nesting depth of 64, covering element, slot-node and control-flow nesting, parenthesized expressions, list literals, argument lists, type arguments, action blocks and the height of an expression, in which every prefix operator, every `.name` or `.name(...)` step, every list literal and every record construction adds one level. An entire `if` / `else if` / `else` chain is parsed iteratively and counts as one nesting level, for a control-flow node as well as for a conditional expression, whose height is one more than that of its tallest condition or value. Exceeding this limit produces `syntax.depth`. `parse_with_max_depth` clamps caller-supplied depths to `1..=256`.
 
 ## 4. Files, Imports and Components
 
@@ -309,7 +318,7 @@ component Callbacks {
 A `record` declaration defines a named type with typed fields. `pub record` also makes it importable (section 4).
 
 - **Fields.** Each field has a name and a type, which may be a scalar, a list, an option or another record. Field names are unique within a record (`name.duplicate`).
-- **Field defaults.** A field declared with `= expression` may be omitted when the record is constructed. A field without a default is required (including a field of type `option<T>` without `= none`). A default is a constant expression: it may contain literals, operators, list literals, option values (`none`, `some(...)`) and record constructions, and read fields and call methods of such values, but it cannot name a component field or any other name (`name.undefined`), except a visible theme. A record field cannot hold a theme, so a theme name in a default is still an error, such as `type.mismatch` for `a: int = dark`.
+- **Field defaults.** A field declared with `= expression` may be omitted when the record is constructed. A field without a default is required (including a field of type `option<T>` without `= none`). A default is a constant expression: it may contain literals, operators, conditional expressions, list literals, option values (`none`, `some(...)`) and record constructions, and read fields and call methods of such values, but it cannot name a component field or any other name (`name.undefined`), except a visible theme. A record field cannot hold a theme, so a theme name in a default is still an error, such as `type.mismatch` for `a: int = dark`.
 - **When defaults are evaluated.** The engine evaluates every field default once per program generation when a program starts or reloads, before it creates any component instance, including the defaults of records that are never used. All instances of the generation share the stored defaults, which are charged once to the generation's retained-value budgets; a construction that omits a field uses the stored value. A default that fails, for example with a computed division by zero or by exceeding a retained-value budget, stops `weft run`, `weft dev` and `weft snapshot` before the first frame. In `weft dev`, a reload with a failing default is rejected and the running program stays active.
 - **Recursion.** A record cannot contain itself through any chain of field types, list element types and option inner types (for example, `record Node { next: option<Node> = none }`). Each record in such a cycle produces `type.recursive`. A record also depends on every record that one of its field defaults constructs, and a cycle of these dependencies, such as `record R { b: bool = R() == R() }`, produces `type.recursive` at the default. Both checks apply to records that are never used.
 - **Construction.** `Todo(id: 1, title: "Milk")` constructs a record from named arguments in any order. A missing required field or an unknown field produces `record.field`, a repeated field produces `argument.duplicate`, and a positional argument produces `element.arity`. Each argument is checked against its field type. In an expression, `Name(...)` must name a record: a callback there produces `action.context`, and any other name produces `name.undefined`.
@@ -702,6 +711,60 @@ component Chained {
 }
 ```
 
+### Conditional Expressions
+
+`if cond { a } else { b }` is an expression that evaluates to one of its values. Any number of `else if cond { ... }` branches may follow the first block, each block holds exactly one expression, and the final `else` is required (`syntax.expected`). It has the precedence of a `primary`: `-if a { 1 } else { 2 }` negates the result, and `if a { xs } else { ys }.len()` calls `len` on the result. To show or hide elements, use the control-flow node in section 8 instead.
+
+- **Conditions.** Each condition must have type `bool` (`type.mismatch` at the condition).
+- **Values with an expected type.** Where the position has a type, such as an annotated field, a `prop` or a record field, each value is checked against it as if it stood there alone: an `int` value converts to `float`, and `none` and `[]` take their type from it.
+- **Values without an expected type.** The first value that is not `none`, `some(...)` or a list literal gives the type; failing that, the first value that is not `none` or `[]`. The other values must fit that type (`type.mismatch` at the value), except that `int` and `float` values mix and give a `float`. So `if a { none } else { some(1) }` is an `option<int>`, and `if a { none } else { none }` reports `type.inference`.
+- **Allowed types.** The result can have any value type, including records, lists, options and themes, but not a callback (`action.context`). The arguments `align` and `weight` still take only a bare name, and `bind:` only a `state` name.
+- **Evaluation.** Conditions evaluate in source order until one is `true`. Later conditions and values that are not selected are not evaluated, so they cannot fail. An `int` value converts to `float` after it is evaluated. As with `&&` and `||`, a `derived` field depends on every field that the expression names, including those in values that are not selected.
+- **Identity.** A conditional creates no instance and no element occurrence, so an element whose label or arguments change through one keeps its focus, press and scroll offset. A `TextInput` also keeps its edit state, unless the conditional changes its value: the edit text is then refreshed as for any other value change (section 8).
+
+The following example uses conditionals in `derived` fields, a dimension argument, a label and an action (`weft check` succeeds):
+
+<!-- check: ok -->
+```weft
+component Conditional {
+    state count: int = 1
+    state wide: bool = false
+    derived label: string = if count == 1 { "1 item" } else { "{count} items" }
+    derived level: string = if count > 90 { "high" } else if count > 50 { "medium" } else { "low" }
+    derived ratio: float = if wide { 7 / 2 } else { 1.5 }
+
+    view {
+        Column(gap: if wide { 16 } else { 8 }) {
+            Text(label)
+            Text("{level} {ratio}")
+            Button(if wide { "Narrow" } else { "Wide" }, on_click: { wide = !wide })
+            Button("+1", on_click: { count = if count < 99 { count + 1 } else { 0 } })
+        }
+    }
+}
+```
+
+The following example leaves out the final `else`, producing `syntax.expected`:
+
+<!-- check: syntax.expected -->
+```weft
+component NoElse {
+    state busy: bool = true
+    view { Text(if busy { "Working" }) }
+}
+```
+
+The following example mixes an `int` and a `string` value, producing `type.mismatch`:
+
+<!-- check: type.mismatch -->
+```weft
+component MixedValues {
+    state known: bool = true
+    derived shown = if known { 1 } else { "unknown" }
+    view { Text(shown) }
+}
+```
+
 ### Zero Divisors
 
 Division by a literal `0` or `0.0`, optionally negated as in `-0` or `-(0.0)`, in a well-typed numeric expression is diagnosed at check time with `number.division_by_zero`:
@@ -730,7 +793,7 @@ component LateDivide {
 Zero-divisor handling follows four rules depending on where the division appears:
 
 - **Literal zero.** A literal `0` or `0.0` divisor, optionally negated (such as `-0` or `-(0.0)`), in a well-typed numeric expression produces `number.division_by_zero` at check time, once.
-- **Folded zero in a dimension.** In the element arguments `gap`, `padding`, `width`, `height` and `size`, the compiler folds constant subexpressions. A divisor that folds to zero (such as `padding: n / (2 - 2)` or `size: n / (1.0 - 1.0)`) produces `style.value` at check time, even when the numerator reads a field and even when a later modifier overrides the argument (such as `Column(padding: 1 / (2 - 2)).padding(4)`).
+- **Folded zero in a dimension.** In the element arguments `gap`, `padding`, `width`, `height` and `size`, the compiler folds constant subexpressions. A divisor that folds to zero (such as `padding: n / (2 - 2)` or `size: n / (1.0 - 1.0)`) produces `style.value` at check time, even when the numerator reads a field and even when a later modifier overrides the argument (such as `Column(padding: 1 / (2 - 2)).padding(4)`). When the whole argument is a conditional expression, each of its values is folded on its own, whichever one is selected. A conditional inside a larger expression is not folded, and neither are its values.
 - **Computed zero elsewhere.** A computed zero divisor passes `weft check` and fails when evaluated. This applies to `prop`, `state` and `derived` initializers, labels, actions, and dimension arguments whose divisor reads a field (such as `padding: 4 / z` when `z` is `0`). A failing `state` initializer such as `1 / (2 - 2)` stops `weft run` with `runtime error: integer division by zero` before a window opens. In `weft snapshot`, `Text(1 / (2 - 2))` and `padding: 4 / z` report `snapshot.frame`, and the `LateDivide` example above reports ``snapshot.frame: derived field `ratio` failed: integer division by zero``.
 - **Overridden arguments are not evaluated.** With `Column(padding: 4 / z).padding(4)`, `weft snapshot` succeeds because `weft-engine` evaluates only surviving style bindings (section 9).
 
@@ -845,7 +908,7 @@ Argument checking follows these rules:
 - Positional and named arguments may appear in any order.
 - Labels on `Text` and `Button` take a value of a displayable type: `int`, `float`, `string` or `bool`. Non-string values use the display format in section 6. A list, record, option, theme or callback label produces `type.mismatch`.
 - On `TextInput`, both the positional value and `placeholder` must be `string` expressions; any other type produces `type.mismatch`. Both are evaluated in every frame, like labels.
-- Numeric arguments (`gap`, `padding`, `width`, `height`, `size`) accept any `int` or `float` expression, including expressions reading fields. Non-numeric values produce `type.mismatch`. Constant-folded values, including prefix `-`, are validated against the style value ranges (section 9) at check time with `style.value`, including folded-zero division (section 6). For example, `width: -4` folds to a negative number and reports `style.value`, while `gap: -(2 - 4)` is valid. Expressions that read fields are validated when a frame is built.
+- Numeric arguments (`gap`, `padding`, `width`, `height`, `size`) accept any `int` or `float` expression, including expressions reading fields. Non-numeric values produce `type.mismatch`. Constant-folded values, including prefix `-`, are validated against the style value ranges (section 9) at check time with `style.value`, including folded-zero division (section 6). For example, `width: -4` folds to a negative number and reports `style.value`, while `gap: -(2 - 4)` is valid. When the whole argument is a conditional expression, each value is validated this way and its condition is never folded, so `gap: if true { 4 } else { -4 }` reports `style.value`. Expressions that read fields, and conditionals inside a larger expression, are validated when a frame is built.
 - Enum arguments take bare names: `align` accepts `start`, `center`, `end` or `stretch`; `weight` accepts `regular`, `medium` or `bold`. Strings or any other value produce `argument.enum`.
 - `on_click` on `Button` and `on_submit` on `TextInput` take an action block with no parameters or a forwarded parameterless callback `prop` (section 10).
 - `on_change` on `TextInput` takes an action block with one parameter (receiving the proposed `string`) or a forwarded callback `prop` of type `action(string)`. A block with another parameter count or a forwarded callback of another signature produces `type.mismatch`; any other value produces `action.context`.
@@ -995,7 +1058,7 @@ Views support conditional branches (`if`/`else if`/`else`) and loops (`for`).
 - **Pattern branches.** Any `if` or `else if` branch may write `if some(x) = expr { ... }` (recognized by the five-token sequence `some`, `(`, name, `)`, `=`; any other `some(` starts an expression, so `if some(1) == o { ... }` is a comparison).
   - `expr` must have an `option<T>` type (`type.mismatch`) and has no expected type, so `if some(x) = none` produces `type.inference`.
   - When `expr` evaluates to `some(v)`, the branch is taken with `x` bound to `v` (of type `T`) in the branch's body only (out of scope in later branches). When `expr` is `none`, the branch is skipped and the chain continues.
-  - `x` follows the read-only and collision rules of loop names: assigning to `x` produces `action.immutable`, calling `x` produces `call.unknown`, repeating a field, injected name, enclosing loop name or enclosing pattern name produces `name.duplicate` (and likewise for a loop name or callback parameter repeating an enclosing pattern name), and `x` is readable anywhere in the body (including nested control flow, labels, arguments, templates, `prop` arguments, action blocks and slot content) but not in field initializers or style modifiers.
+  - `x` follows the read-only and collision rules of loop names: assigning to `x` produces `action.immutable`, calling `x` produces `call.unknown`, repeating a field, injected name, enclosing loop name or enclosing pattern name produces `name.duplicate` (and likewise for a loop name or callback parameter repeating an enclosing pattern name), and `x` is readable anywhere in the body (including nested control flow, labels, arguments, templates, `prop` arguments, action blocks, slot content and the conditions of a conditional `.use(...)`) but not in field initializers.
   - **Identity and staging.** Like any branch, a pattern branch adds no layout node and no snapshot path step, and the bound value adds nothing to component instance identity or button press identity (unlike a `for` key, while keys of inner `for` loops still count). While the branch stays selected, changing the held value keeps surviving instances and button presses alive and updates `x` and `prop`s reading it; switching between `some` and `none` creates or detaches instances as for any branch. The bound value is staged with frame preparation, committed on submission and retained like a loop binding.
 - **Loops.** `for item in list { ... }` or `for item, index in list { ... }`, each optionally followed by `key expr` before `{`. A loop renders its body once per element of the list, in list order.
   - The list expression must have a `list<T>` type (`type.mismatch` at the expression). It has no expected type, so a list literal infers its element type and `[]` produces `type.inference`.
@@ -1008,7 +1071,7 @@ Views support conditional branches (`if`/`else if`/`else`) and loops (`for`).
   - `item` and `index` are read-only in the body: assigning to one produces `action.immutable` at the target (in both `on_click` and callback blocks), and calling one as a statement produces `call.unknown`.
   - A loop name that repeats the other name of the same `for` (such as `for x, x`), a component field or an enclosing loop name produces `name.duplicate` at the repeating name and is not bound again, so uses resolve to the earlier binding (a later type error can still follow when the earlier binding has another type).
   - A callback parameter that repeats an enclosing loop name produces `name.duplicate` at the parameter.
-  - Loop names are readable anywhere in their `for` body, including nested control flow, element labels and arguments, string templates, component `prop` arguments, `on_click` and callback blocks, and slot content written in the body. Field initializers and style modifiers cannot read loop names.
+  - Loop names are readable anywhere in their `for` body, including nested control flow, element labels and arguments, string templates, component `prop` arguments, `on_click` and callback blocks, the conditions of a conditional `.use(...)`, and slot content written in the body. Field initializers cannot read loop names.
 - **Unknown types.** When a condition, list or key expression already failed to type-check, no further diagnostic is reported for it. When a `for` list has an unknown type, `item` gets an unknown type too so its uses do not cascade.
 - **Outlets and providers.** Outlets in `if` branches are valid and share the single-outlet-per-name rule across the whole view (`slot.duplicate`). Outlets inside a `for` body (including forwarding outlets inside slot content passed by a call in the body) produce `slot.context` without triggering `slot.duplicate` and while still declaring their slot to callers. A `slot(name) { ... }` provider inside an `if` or `for` within a call's child block produces `slot.context`.
 
@@ -1099,7 +1162,7 @@ Every live instance carries a program-independent identity used both to preserve
 ### Frames and Input
 
 - **Staged preparation and reload.** Preparing a frame reconciles the instance tree and updates loop bindings provisionally, and also stages focus loss (when the focused occurrence disappears), edit-text refreshes (and any resulting composition cancellation), horizontal text-offset adjustments, scroll-offset clamping and scrolling into view. Only a successful frame submission (`FrameStatus::Rendered`) commits these changes together with the new hit map and scroll views. An unsubmitted or failed frame (for example, a duplicate key) disposes provisional instances and leaves surviving instances, loop bindings, hit map, focus, edit state and scroll offsets unchanged (a pending scroll-into-view request waits for the next submitted frame), while writes made by earlier actions stay committed. Committing a hot reload clears focus, edit state, all scroll offsets and any pending scroll-into-view request; a rejected reload keeps them.
-- **Focus and order.** Every rendered `Button` and `TextInput` occurrence of the submitted frame can take focus, including occurrences clipped out of sight by a `ScrollView`; at most one occurrence has focus. Focus records its occurrence identity (generation, owning instance handle, lexical element site and enclosing loop keys), so focus follows a keyed item that moves and clears on a submitted frame where the occurrence is gone. Two buttons in the branches of one `if`/`else`, such as the `[x]` and `[ ]` toggles of the Todo example, are different occurrences: when activating one by key switches the branch, focus is cleared, and the next Tab starts from the first occurrence. The language has no conditional expression that would pick either label within one button. Focus order is paint order (the preorder of the rendered element tree, matching the snapshot index). Tab and Shift+Tab move focus to the next or previous occurrence with wrap-around (from nothing focused, Tab focuses the first and Shift+Tab focuses the last; without focusable occurrences, both do nothing). The focused occurrence paints a 2 logical px `StrokeRoundedRect` focus ring in the `accent` color of its active theme, outset by 3 logical px on every side of its border box with radius `element_radius + 3` (or `0` when `element_radius` is `0`), clipped by enclosing scroll views. Losing or regaining window focus does not change Weft focus.
+- **Focus and order.** Every rendered `Button` and `TextInput` occurrence of the submitted frame can take focus, including occurrences clipped out of sight by a `ScrollView`; at most one occurrence has focus. Focus records its occurrence identity (generation, owning instance handle, lexical element site and enclosing loop keys), so focus follows a keyed item that moves and clears on a submitted frame where the occurrence is gone. Two buttons in the branches of one `if`/`else` node are different occurrences: when activating one by key switches the branch, focus is cleared, and the next Tab starts from the first occurrence. When one control changes only its label or style, write a single element with a conditional expression (section 6) and a conditional `.use(...)` (section 9), as the task toggle of the Todo example does; it keeps focus. Focus order is paint order (the preorder of the rendered element tree, matching the snapshot index). Tab and Shift+Tab move focus to the next or previous occurrence with wrap-around (from nothing focused, Tab focuses the first and Shift+Tab focuses the last; without focusable occurrences, both do nothing). The focused occurrence paints a 2 logical px `StrokeRoundedRect` focus ring in the `accent` color of its active theme, outset by 3 logical px on every side of its border box with radius `element_radius + 3` (or `0` when `element_radius` is `0`), clipped by enclosing scroll views. Losing or regaining window focus does not change Weft focus.
 - **Keys.** The host forwards key presses with logical key, text, modifier state and repeat flag (key releases and synthetic window-focus presses are ignored). Keys are not suspended during a pending DPI change.
   - **Tab / Shift+Tab:** move focus (acts on repeat).
   - **Enter:** activates a focused `Button` (`on_click`) or submits a focused `TextInput` (`on_submit`); does nothing on repeat or when the action is absent.
@@ -1482,7 +1545,7 @@ Snapshot node paths such as `view[0].3.2` index the rendered built-in element tr
 
 Leading modifiers `.property(literal, ...)` apply a single property to an element. `.use(name)` on an element and `use: name` inside a style block apply a named style.
 
-Style entries and modifier arguments accept literals, theme token references (`theme.TOKEN`) or style names only, never component expressions. For reactive layout dimensions, use named element arguments such as `padding: pad`. The six flex sizing properties (`grow`, `shrink`, `min_width`, `max_width`, `min_height`, `max_height`) are style and modifier properties only and are not accepted as named element arguments.
+Style entries and modifier arguments accept literals, theme token references (`theme.TOKEN`) or style names only, never component expressions. The one exception is the condition of a [conditional `.use(...)`](#conditional-styles). For reactive layout dimensions, use named element arguments such as `padding: pad`. The six flex sizing properties (`grow`, `shrink`, `min_width`, `max_width`, `min_height`, `max_height`) are style and modifier properties only and are not accepted as named element arguments.
 
 | Property | Value | Applies to |
 | --- | --- | --- |
@@ -1506,6 +1569,36 @@ An element starts from its named arguments. Style entries, modifiers and repeate
 Other style errors produce `style.target` (property unsupported on element), `style.unknown_property`, `style.signature` (wrong arity or value kind), `style.unknown_reference`, `style.cycle` (circular `use` inheritance), `style.duplicate` (duplicate definition or imported binding), and `theme.token` (unknown token name).
 
 Full style, theme and flex rules are specified in [RFC 0002](rfcs/0002-wf-style-and-modules.md), [RFC 0008](rfcs/0008-theme-tokens.md) and [RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md).
+
+### Conditional Styles
+
+`.use(if cond { a } else { b })` on a built-in element applies one of several named styles. `else if` branches are allowed and the final `else` is optional: without it, no style applies when every condition is `false`. Each block holds exactly one style name.
+
+- **Where.** Only the `.use(...)` modifier of a built-in element accepts this form. A `use:` entry in a style definition and every other modifier do not.
+- **Overlay.** The selected style overlays the properties it sets at the position of the modifier, so later modifiers still win per property. An unselected style has no effect.
+- **Checks.** Conditions must be `bool` (`type.mismatch`). Every named style is resolved and checked against the element, whether or not it can be selected (`style.unknown_reference`, `style.target`).
+- **Evaluation.** Preparing a frame evaluates the conditions in source order and skips those after the selected one. They can read fields and the loop and pattern bindings in scope. A condition that fails, fails the frame. A named argument such as `padding: pad` is evaluated only when it survives the selected styles.
+- **Identity.** Changing the selected style keeps the element's focus, press, edit state and scroll offset.
+
+The following example switches a button's label and style, and applies a second style only while `chosen` is `true` (`weft check` succeeds):
+
+<!-- check: ok -->
+```weft
+style task { padding: 8 bg: theme.surface }
+style finished { use: task color: #64748b }
+
+component Task {
+    state done: bool = false
+    state chosen: bool = false
+
+    view {
+        Button(if done { "[x]" } else { "[ ]" }, on_click: { done = !done })
+            .use(if done { finished } else { task })
+            .use(if chosen { finished })
+            .radius(6)
+    }
+}
+```
 
 ### Theme Declarations and Token References
 
@@ -1826,7 +1919,7 @@ Each command places different requirements on the analyzed graph:
 | `type.depth` | A type that nests lists, options and records more than 32 levels deep, in an annotation, a record declaration or an inferred expression type |
 | `type.recursive` | A record that contains itself through its field types (including lists and options), or whose field defaults construct it again (one diagnostic per record in the cycle) |
 | `type.inference` | An empty list literal `[]` or `none` in a position without an expected type (including `if some(x) = none`) |
-| `type.mismatch` | An operand, initializer, context default, `provide` expression, `theme = expr` member expression, argument, list element, assignment, `if` condition (must be `bool`), `if some(x) = expr` operand (must be an option), `for` list (must be `list`) or `for` key (must be `int` or `string`) of the wrong type, including a list, record, option, theme or callback used as a label or placeholder, a non-`string` `TextInput` value, `placeholder` or `bind` target `state` field, an action block whose parameter count differs from its expected callback type (including `on_change`, `on_submit` and lifecycle hooks), a forwarded callback prop whose signature does not match, or a non-callback value passed to a callback prop |
+| `type.mismatch` | An operand, initializer, context default, `provide` expression, `theme = expr` member expression, argument, list element, assignment, `if` condition (must be `bool`), conditional condition (must be `bool`) or value, `if some(x) = expr` operand (must be an option), `for` list (must be `list`) or `for` key (must be `int` or `string`) of the wrong type, including a list, record, option, theme or callback used as a label or placeholder, a non-`string` `TextInput` value, `placeholder` or `bind` target `state` field, an action block whose parameter count differs from its expected callback type (including `on_change`, `on_submit` and lifecycle hooks), a forwarded callback prop whose signature does not match, or a non-callback value passed to a callback prop |
 | `field.initializer` | A `prop` or `state` with neither type nor initializer, a `state` or `context` without a default expression whose type has no default (such as `theme` or a record with a required field), or a `derived` without an initializer |
 | `prop.missing` | A component invocation omitting a `prop` that has neither an initializer nor a type default (once per missing prop) |
 | `record.field` | A missing required field or an unknown field in a record construction or `with`, or a `.name` that is not a field of the value |

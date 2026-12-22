@@ -39,11 +39,10 @@ component TodoApp {
             Column(gap: 12, align: stretch).use(card) {
                 Row(gap: 8, align: center).shrink(0) {
                     Text("Weft Todo").size(20).bold().color(theme.text).grow(1)
-                    if skin == light {
-                        Button("Dark Theme", on_click: { skin = dark }).use(btn).shrink(0)
-                    } else {
-                        Button("Light Theme", on_click: { skin = light }).use(btn).shrink(0)
-                    }
+                    Button(
+                        if skin == light { "Dark Theme" } else { "Light Theme" },
+                        on_click: { skin = if skin == light { dark } else { light } },
+                    ).use(btn).shrink(0)
                 }
 
                 if loading {
@@ -72,16 +71,9 @@ component TodoApp {
                         } else {
                             for task in tasks key task.id {
                                 Row(gap: 8, align: center).use(row_card) {
-                                    if task.done {
-                                        Button("[x]", on_click: { on_toggle(task.id, !task.done) }).use(btn_done)
-                                    } else {
-                                        Button("[ ]", on_click: { on_toggle(task.id, !task.done) }).use(btn_compact)
-                                    }
-                                    if task.done {
-                                        Text(task.title).use(task_title_done)
-                                    } else {
-                                        Text(task.title).use(task_title)
-                                    }
+                                    Button(if task.done { "[x]" } else { "[ ]" }, on_click: { on_toggle(task.id, !task.done) })
+                                        .use(if task.done { btn_done } else { btn_compact })
+                                    Text(task.title).use(if task.done { task_title_done } else { task_title })
                                 }
                             }
                         }

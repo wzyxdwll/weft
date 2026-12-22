@@ -9,7 +9,7 @@ const CHINESE_DOC: &str = include_str!("../../../docs/language.zh-CN.md");
 
 /// The examples the reference must contain, as (expected result, source). Pinning them makes the
 /// test fail when a required example is replaced, even by another valid example.
-const REQUIRED_EXAMPLES: [(&str, &str); 37] = [
+const REQUIRED_EXAMPLES: [(&str, &str); 41] = [
     (
         "ok",
         r#"component Counter {
@@ -429,6 +429,61 @@ component Forest {
             TextInput(bind: title)
             TextInput(draft, bind: draft)
         }
+    }
+}
+"#,
+    ),
+    (
+        "ok",
+        r#"component Conditional {
+    state count: int = 1
+    state wide: bool = false
+    derived label: string = if count == 1 { "1 item" } else { "{count} items" }
+    derived level: string = if count > 90 { "high" } else if count > 50 { "medium" } else { "low" }
+    derived ratio: float = if wide { 7 / 2 } else { 1.5 }
+
+    view {
+        Column(gap: if wide { 16 } else { 8 }) {
+            Text(label)
+            Text("{level} {ratio}")
+            Button(if wide { "Narrow" } else { "Wide" }, on_click: { wide = !wide })
+            Button("+1", on_click: { count = if count < 99 { count + 1 } else { 0 } })
+        }
+    }
+}
+"#,
+    ),
+    (
+        "syntax.expected",
+        r#"component NoElse {
+    state busy: bool = true
+    view { Text(if busy { "Working" }) }
+}
+"#,
+    ),
+    (
+        "type.mismatch",
+        r#"component MixedValues {
+    state known: bool = true
+    derived shown = if known { 1 } else { "unknown" }
+    view { Text(shown) }
+}
+"#,
+    ),
+    (
+        "ok",
+        r#"style task { padding: 8 bg: theme.surface }
+style finished { use: task color: #64748b }
+
+component Task {
+    state done: bool = false
+    state chosen: bool = false
+
+    view {
+        Button(if done { "[x]" } else { "[ ]" }, on_click: { done = !done })
+            .use(if done { finished } else { task })
+            .use(if chosen { finished })
+            .radius(6)
     }
 }
 "#,

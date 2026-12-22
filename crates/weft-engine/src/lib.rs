@@ -25,6 +25,8 @@ mod checklist_tests;
 #[cfg(test)]
 mod component_tests;
 #[cfg(test)]
+mod conditional_tests;
+#[cfg(test)]
 mod context_tests;
 #[cfg(test)]
 mod control_flow_tests;

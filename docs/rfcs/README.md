@@ -15,3 +15,4 @@ Design notes for changes affecting `.wf` grammar, module resolution, style seman
 | [0009](0009-flex-sizing-and-text-measurement.md) | Flex sizing and width-aware text measurement | Implemented | M3b |
 | [0010](0010-embedding-api-and-host-bridge.md) | Embedding API, host events and the asynchronous bridge | Implemented (experimental API) | M3c |
 | [0011](0011-focus-keyboard-textinput-scrollview.md) | Focus, keyboard input, TextInput and ScrollView | Implemented | M3c |
+| [0012](0012-conditional-expressions.md) | Conditional expressions and conditional styles | Implemented | M4 |

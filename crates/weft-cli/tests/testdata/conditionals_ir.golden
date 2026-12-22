@@ -1,0 +1,22 @@
+program file=app.wf runnable=c0
+record r0 Item file=app.wf @296..349
+  field #0 id: int @312..346 = (if true:bool@325..329 { 1:int@332..333 } else { 2:int@343..344 }):int@322..346
+context x0 skin: theme file=app.wf @350..403 = (if true:bool@375..379 { t1:theme@382..386 } else { t0:theme@396..401 }):theme@372..403
+theme t0 light file=app.wf @0..52
+  token window_bg = #ffffffff @16..34
+  token text = #111111ff @37..50
+theme t1 dark file=app.wf @53..104
+  token window_bg = #111111ff @68..86
+  token text = #eeeeeeff @89..102
+component c0 App @404..1081
+  field f0 state flag: bool @422..445 = true:bool@441..445
+  field f1 state n: int @448..464 = 1:int@463..464
+  field f2 derived level: string @467..554 deps=[f1] = (if (f1:int@494..495 > 90:int@498..500):bool@494..500 { "high":string@503..509 } else if (f1:int@520..521 > 50:int@524..526):bool@520..526 { "medium":string@529..537 } else { "low":string@547..552 }):string@491..554
+  field f3 derived ratio: float @557..603 deps=[f0] = (if f0:bool@576..580 { int_to_float((7:int@583..584 / 2:int@587..588):int@583..588):float@583..588 } else { 1.5:float@598..601 }):float@573..603
+  field f4 derived picked: option<int> @606..656 deps=[f0] = (if f0:bool@626..630 { none:option<int>@633..637 } else { some(1:int@652..653):option<int>@647..654 }):option<int>@623..656
+  theme = (if f0:bool@670..674 { t1:theme@677..681 } else { t0:theme@691..696 }):theme@667..698 @659..698
+  derived_order [f2, f3, f4]
+  action a0 @977..993 [f0 = (!f0:bool@987..991):bool@986..991 @979..991]
+  node n0 view[0] Column @712..1075 gap=(if f0:bool@727..731 { 4:int@734..735 } else { 8:int@745..746 }):int@724..748 style={padding_x=b0, padding_y=b0} bindings=[b0(arg#1 padding @750..784 = (if f0:bool@762..766 { 6:int@769..770 } else { 12:int@780..782 }):int@759..784)]
+    node n1 view[0].0 Text @794..919 label=(if (f1:int@802..803 == 1:int@807..808):bool@802..808 { "1 item":string@811..819 } else { template([f1@831..832, " items"]):string@829..840 }):string@799..842 style={size=14} use=(if (f1:int@878..879 > 90:int@882..884):bool@878..884 {weight=bold, color=theme.text} else if (f1:int@902..903 > 50:int@906..908):bool@902..908 {color=#475569ff})
+    node n2 view[0].1 Button @926..1069 label=(if f0:bool@936..940 { "[x]":string@943..948 } else { "[ ]":string@958..963 }):string@933..965 on_click=a0 style={} use=(if f0:bool@1011..1015 {bg=theme.accent, hover_bg=#38bdf8ff} else {padding_x=8, padding_y=4}) style={shrink=0}

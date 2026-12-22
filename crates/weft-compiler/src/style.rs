@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use weft_syntax::{
-    Diagnostic, Document, ElementNode, ExprKind, Node, Rgba8, SlotNodeKind, Span, StyleEntry,
+    Diagnostic, Document, ElementNode, Expr, ExprKind, Node, Rgba8, SlotNodeKind, Span, StyleEntry,
     StyleValue,
 };
 
@@ -80,7 +80,7 @@ pub struct ResolvedStyle {
 }
 
 impl ResolvedStyle {
-    fn overlay(&mut self, next: Self) {
+    pub(crate) fn overlay(&mut self, next: Self) {
         self.padding_x = next.padding_x.or(self.padding_x);
         self.padding_y = next.padding_y.or(self.padding_y);
         self.width = next.width.or(self.width);
@@ -156,6 +156,26 @@ pub struct StyleSource {
     pub kind: &'static str,
 }
 
+/// Which branch of one conditional `.use(...)` layer was selected when preparing a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleBranchSelection {
+    /// The `if` (`0`) or `else if` (`1`, ...) branch at this index matched.
+    Branch(usize),
+    /// No branch matched and the `else` block applied.
+    Else,
+    /// No branch matched and there was no `else` block.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StyleSourceCandidate {
+    /// `None` for an unconditional write; `Some((layer, selection))` for a conditional branch.
+    condition: Option<(usize, StyleBranchSelection)>,
+    source: StyleSource,
+}
+
+type ElementSourceMap = BTreeMap<(usize, usize), Vec<StyleSourceCandidate>>;
+
 /// Winning [`StyleSource`] writers for one [`StyleProperty`] across every built-in element of
 /// every component in a validated module graph, keyed by each element's normalized root-relative
 /// file path and source [`Span`].
@@ -164,20 +184,41 @@ pub struct StyleSource {
 /// default have no entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StyleSources {
-    entries: BTreeMap<Arc<Path>, BTreeMap<(usize, usize), StyleSource>>,
+    entries: BTreeMap<Arc<Path>, ElementSourceMap>,
 }
 
 impl StyleSources {
-    pub(crate) fn insert(&mut self, file: &Arc<Path>, span: Span, source: StyleSource) {
+    fn insert(&mut self, file: &Arc<Path>, span: Span, candidates: Vec<StyleSourceCandidate>) {
+        if candidates.is_empty() {
+            return;
+        }
         self.entries
             .entry(Arc::clone(file))
             .or_default()
-            .insert((span.start, span.end), source);
+            .insert((span.start, span.end), candidates);
     }
 
-    /// Look up the winning writer for the element at `span` in root-relative `file`.
+    /// Look up the winning writer for the element at `span` in root-relative `file`, assuming no
+    /// conditional `.use(...)` layers are selected.
     pub fn get(&self, file: &Path, span: Span) -> Option<&StyleSource> {
-        self.entries.get(file)?.get(&(span.start, span.end))
+        self.get_for_selection(file, span, &[])
+    }
+
+    /// Look up the winning writer for the element at `span` in root-relative `file` given the
+    /// per-layer selections captured in a prepared frame.
+    pub fn get_for_selection(
+        &self,
+        file: &Path,
+        span: Span,
+        selection: &[StyleBranchSelection],
+    ) -> Option<&StyleSource> {
+        let candidates = self.entries.get(file)?.get(&(span.start, span.end))?;
+        candidates.iter().find_map(|cand| match cand.condition {
+            None => Some(&cand.source),
+            Some((layer, expected)) => {
+                (selection.get(layer) == Some(&expected)).then_some(&cand.source)
+            }
+        })
     }
 
     /// Returns `true` when no element in the graph has a recorded writer.
@@ -195,43 +236,110 @@ pub(crate) struct StyleTrace {
 }
 
 impl StyleTrace {
+    fn entry_source(
+        &self,
+        entry: &StyleEntry,
+        definition: Option<&Arc<str>>,
+    ) -> Option<StyleSource> {
+        if let ("use", [StyleValue::Name(name)]) = (entry.name.as_str(), entry.args.as_slice()) {
+            return self.names.get(name.as_str()).cloned();
+        }
+        self.property.written_by(&entry.name).then(|| StyleSource {
+            file: self.file.clone(),
+            span: entry.span,
+            definition: definition.cloned(),
+            kind: if definition.is_some() {
+                "definition"
+            } else {
+                "modifier"
+            },
+        })
+    }
+
     fn entries(
         &self,
         entries: &[StyleEntry],
         definition: Option<&Arc<str>>,
     ) -> Option<StyleSource> {
-        entries.iter().rev().find_map(|entry| {
-            if let ("use", [StyleValue::Name(name)]) = (entry.name.as_str(), entry.args.as_slice())
-            {
-                return self.names.get(name.as_str()).cloned();
-            }
-            self.property.written_by(&entry.name).then(|| StyleSource {
-                file: self.file.clone(),
-                span: entry.span,
-                definition: definition.cloned(),
-                kind: if definition.is_some() {
-                    "definition"
-                } else {
-                    "modifier"
-                },
-            })
-        })
+        entries
+            .iter()
+            .rev()
+            .find_map(|entry| self.entry_source(entry, definition))
     }
 
-    pub fn on_element(&self, node: &ElementNode) -> Option<StyleSource> {
-        self.entries(&node.modifiers, None).or_else(|| {
-            let arg = node
-                .named_args
-                .iter()
-                .rev()
-                .find(|a| self.property.written_by(&a.name))?;
-            Some(StyleSource {
-                file: self.file.clone(),
-                span: arg.span,
-                definition: None,
-                kind: "argument",
+    fn on_element(&self, node: &ElementNode) -> Vec<StyleSourceCandidate> {
+        let mut candidates = Vec::new();
+        let mut layer_index = node
+            .modifiers
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    (entry.name.as_str(), entry.args.as_slice()),
+                    ("use", [StyleValue::If(_)])
+                )
             })
-        })
+            .count();
+
+        for entry in node.modifiers.iter().rev() {
+            if let ("use", [StyleValue::If(if_style)]) =
+                (entry.name.as_str(), entry.args.as_slice())
+            {
+                layer_index -= 1;
+                let mut all_branches_write = if_style.else_style.is_some();
+                for (branch_idx, branch) in if_style.branches.iter().enumerate() {
+                    if let Some(source) = self.names.get(branch.style.as_str()).cloned() {
+                        candidates.push(StyleSourceCandidate {
+                            condition: Some((
+                                layer_index,
+                                StyleBranchSelection::Branch(branch_idx),
+                            )),
+                            source,
+                        });
+                    } else {
+                        all_branches_write = false;
+                    }
+                }
+                if let Some((else_name, _)) = &if_style.else_style {
+                    if let Some(source) = self.names.get(else_name.as_str()).cloned() {
+                        candidates.push(StyleSourceCandidate {
+                            condition: Some((layer_index, StyleBranchSelection::Else)),
+                            source,
+                        });
+                    } else {
+                        all_branches_write = false;
+                    }
+                }
+                if all_branches_write {
+                    return candidates;
+                }
+                continue;
+            }
+            if let Some(source) = self.entry_source(entry, None) {
+                candidates.push(StyleSourceCandidate {
+                    condition: None,
+                    source,
+                });
+                return candidates;
+            }
+        }
+
+        if let Some(arg) = node
+            .named_args
+            .iter()
+            .rev()
+            .find(|a| self.property.written_by(&a.name))
+        {
+            candidates.push(StyleSourceCandidate {
+                condition: None,
+                source: StyleSource {
+                    file: self.file.clone(),
+                    span: arg.span,
+                    definition: None,
+                    kind: "argument",
+                },
+            });
+        }
+        candidates
     }
 
     /// Record the winning writer for every built-in element in `document`, descending through
@@ -245,9 +353,8 @@ impl StyleTrace {
                 match node {
                     Node::Element(el) => {
                         if lookup_builtin_element(&el.tag).is_some() {
-                            if let Some(source) = self.on_element(el) {
-                                out.insert(&self.file, el.span, source);
-                            }
+                            let candidates = self.on_element(el);
+                            out.insert(&self.file, el.span, candidates);
                         }
                         stack.extend(el.children.iter().rev());
                     }
@@ -654,18 +761,198 @@ fn write_length(style: &mut ResolvedStyle, name: &str, value: StyleLength) {
     }
 }
 
-pub(crate) fn element_style(
-    node: &ElementNode,
+/// Flattened base style before the first conditional `.use(...)` modifier, paired with ordered
+/// conditional style layers.
+pub(crate) struct ElementStylePlan<'a> {
+    pub base: ResolvedStyle,
+    pub layers: Vec<ResolvedStyleLayer<'a>>,
+}
+
+/// One conditional `.use(if ...)` modifier and the flattened unconditional modifiers that follow
+/// it up to the next conditional modifier.
+pub(crate) struct ResolvedStyleLayer<'a> {
+    pub branches: Vec<(&'a Expr, ResolvedStyle)>,
+    pub else_style: Option<ResolvedStyle>,
+    pub after: ResolvedStyle,
+}
+
+impl ElementStylePlan<'_> {
+    /// Clear any `StyleLength::Argument(_)` slot in `base` that every possible evaluation of a
+    /// later layer unconditionally overrides, so overridden named arguments are never lowered or
+    /// evaluated.
+    pub(crate) fn prune_overridden_arguments(&mut self) {
+        if self.layers.is_empty() {
+            return;
+        }
+        fn layer_always_sets(
+            layer: &ResolvedStyleLayer<'_>,
+            has_slot: fn(&ResolvedStyle) -> bool,
+        ) -> bool {
+            if has_slot(&layer.after) {
+                return true;
+            }
+            let Some(else_style) = &layer.else_style else {
+                return false;
+            };
+            has_slot(else_style) && layer.branches.iter().all(|(_, s)| has_slot(s))
+        }
+        if matches!(self.base.padding_x, Some(StyleLength::Argument(_)))
+            && self
+                .layers
+                .iter()
+                .any(|l| layer_always_sets(l, |s| s.padding_x.is_some()))
+        {
+            self.base.padding_x = None;
+        }
+        if matches!(self.base.padding_y, Some(StyleLength::Argument(_)))
+            && self
+                .layers
+                .iter()
+                .any(|l| layer_always_sets(l, |s| s.padding_y.is_some()))
+        {
+            self.base.padding_y = None;
+        }
+        if matches!(self.base.width, Some(StyleLength::Argument(_)))
+            && self
+                .layers
+                .iter()
+                .any(|l| layer_always_sets(l, |s| s.width.is_some()))
+        {
+            self.base.width = None;
+        }
+        if matches!(self.base.height, Some(StyleLength::Argument(_)))
+            && self
+                .layers
+                .iter()
+                .any(|l| layer_always_sets(l, |s| s.height.is_some()))
+        {
+            self.base.height = None;
+        }
+        if matches!(self.base.size, Some(StyleLength::Argument(_)))
+            && self
+                .layers
+                .iter()
+                .any(|l| layer_always_sets(l, |s| s.size.is_some()))
+        {
+            self.base.size = None;
+        }
+    }
+}
+
+fn check_style_target(
+    kind: Option<BuiltinElement>,
+    patch: ResolvedStyle,
+    span: Span,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if kind.is_some() && kind != Some(BuiltinElement::Button) && patch.hover_bg.is_some() {
+        diagnostics.push(Diagnostic::coded(
+            "style.target",
+            "hover_bg requires a Button",
+            span,
+        ));
+    }
+    if matches!(
+        kind,
+        Some(BuiltinElement::Column | BuiltinElement::Row | BuiltinElement::ScrollView)
+    ) && (patch.size.is_some() || patch.weight.is_some() || patch.color.is_some())
+    {
+        diagnostics.push(Diagnostic::coded(
+            "style.target",
+            "text styling requires Text, Button, or TextInput",
+            span,
+        ));
+    }
+}
+
+#[inline(never)]
+fn resolve_conditional_layer<'a>(
+    if_style: &'a weft_syntax::IfStyle,
+    kind: Option<BuiltinElement>,
+    scope: &StyleTable,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> ResolvedStyleLayer<'a> {
+    let mut branches = Vec::with_capacity(if_style.branches.len());
+    for branch in &if_style.branches {
+        let patch = match scope.get(branch.style.as_str()).copied() {
+            Some(found) => {
+                check_style_target(kind, found, branch.style_span, diagnostics);
+                found
+            }
+            None => {
+                diagnostics.push(Diagnostic::coded(
+                    "style.unknown_reference",
+                    format!("unknown style `{}`", branch.style),
+                    branch.style_span,
+                ));
+                ResolvedStyle::default()
+            }
+        };
+        branches.push((&branch.condition, patch));
+    }
+    let else_style =
+        if_style
+            .else_style
+            .as_ref()
+            .map(|(name, span)| match scope.get(name.as_str()).copied() {
+                Some(found) => {
+                    check_style_target(kind, found, *span, diagnostics);
+                    found
+                }
+                None => {
+                    diagnostics.push(Diagnostic::coded(
+                        "style.unknown_reference",
+                        format!("unknown style `{name}`"),
+                        *span,
+                    ));
+                    ResolvedStyle::default()
+                }
+            });
+    ResolvedStyleLayer {
+        branches,
+        else_style,
+        after: ResolvedStyle::default(),
+    }
+}
+
+pub(crate) fn element_style<'a>(
+    node: &'a ElementNode,
     kind: Option<BuiltinElement>,
     scope: &StyleTable,
     file: Option<&Arc<Path>>,
     token_refs: &mut Vec<TokenRangeRef>,
     diagnostics: &mut Vec<Diagnostic>,
-) -> ResolvedStyle {
-    let mut style = ResolvedStyle::default();
+) -> ElementStylePlan<'a> {
+    let mut base = ResolvedStyle::default();
     for (i, arg) in node.named_args.iter().enumerate() {
         match arg.name.as_str() {
             "padding" | "width" | "height" | "size" | "gap" => {
+                if matches!(arg.value.kind, ExprKind::If(_)) {
+                    let range = PixelRange::for_property(&arg.name);
+                    let mut had_error = false;
+                    Number::fold_conditional_values(&arg.value, |val_span, folded| {
+                        let checked = match folded {
+                            Ok(Some(n)) => range
+                                .check(n.as_f64())
+                                .map(|_| ())
+                                .map_err(|e| (e, val_span)),
+                            Ok(None) => Ok(()),
+                            Err((e, span)) => Err((e, span)),
+                        };
+                        if let Err((e, span)) = checked {
+                            diagnostics.push(Diagnostic::coded(
+                                "style.value",
+                                format!("argument `{}`: {e}", arg.name),
+                                span,
+                            ));
+                            had_error = true;
+                        }
+                    });
+                    if !had_error && arg.name != "gap" {
+                        write_length(&mut base, &arg.name, StyleLength::Argument(i));
+                    }
+                    continue;
+                }
                 let px = match Number::constant(&arg.value) {
                     Ok(Some(n)) => PixelRange::for_property(&arg.name)
                         .check(n.as_f64())
@@ -687,12 +974,12 @@ pub(crate) fn element_style(
                     }
                 };
                 if arg.name != "gap" {
-                    write_length(&mut style, &arg.name, value);
+                    write_length(&mut base, &arg.name, value);
                 }
             }
             "weight" => {
                 if let ExprKind::Ident(s) = &arg.value.kind {
-                    style.weight = match s.as_str() {
+                    base.weight = match s.as_str() {
                         "regular" => Some(StyleWeight::Regular),
                         "medium" => Some(StyleWeight::Medium),
                         "bold" => Some(StyleWeight::Bold),
@@ -703,27 +990,24 @@ pub(crate) fn element_style(
             _ => {}
         }
     }
+    let mut layers: Vec<ResolvedStyleLayer<'a>> = Vec::new();
     for entry in &node.modifiers {
+        if let ("use", [StyleValue::If(if_style)]) = (entry.name.as_str(), entry.args.as_slice()) {
+            layers.push(resolve_conditional_layer(
+                if_style,
+                kind,
+                scope,
+                diagnostics,
+            ));
+            continue;
+        }
         let patch = property(entry, scope, true, file, token_refs, diagnostics);
-        if kind.is_some() && kind != Some(BuiltinElement::Button) && patch.hover_bg.is_some() {
-            diagnostics.push(Diagnostic::coded(
-                "style.target",
-                "hover_bg requires a Button",
-                entry.span,
-            ));
+        check_style_target(kind, patch, entry.span, diagnostics);
+        if let Some(last) = layers.last_mut() {
+            last.after.overlay(patch);
+        } else {
+            base.overlay(patch);
         }
-        if matches!(
-            kind,
-            Some(BuiltinElement::Column | BuiltinElement::Row | BuiltinElement::ScrollView)
-        ) && (patch.size.is_some() || patch.weight.is_some() || patch.color.is_some())
-        {
-            diagnostics.push(Diagnostic::coded(
-                "style.target",
-                "text styling requires Text, Button, or TextInput",
-                entry.span,
-            ));
-        }
-        style.overlay(patch);
     }
-    style
+    ElementStylePlan { base, layers }
 }

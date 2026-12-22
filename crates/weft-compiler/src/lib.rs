@@ -18,8 +18,9 @@ pub use modules::{
     MemoryResolver, SourceResolver,
 };
 pub use style::{
-    Border, PixelRange, ResolvedStyle, StyleColor, StyleLength, StyleNumber, StyleProperty,
-    StyleSource, StyleSources, StyleTable, StyleWeight, MAX_FONT_SIZE, MAX_LAYOUT_DIM,
+    Border, PixelRange, ResolvedStyle, StyleBranchSelection, StyleColor, StyleLength, StyleNumber,
+    StyleProperty, StyleSource, StyleSources, StyleTable, StyleWeight, MAX_FONT_SIZE,
+    MAX_LAYOUT_DIM,
 };
 pub use theme::{
     ThemeToken, ThemeTokenKind, ThemeTokenSpec, ThemeTokenValue, ThemeValues, THEME_TOKENS,
@@ -34,8 +35,8 @@ use program::{
     Assignment, BindingId, CallViewNode, Component, ComponentId, Context, ContextId,
     ElementViewNode, Field, FieldId, ForViewNode, IfBranch as IrIfBranch, IfViewNode, Invocation,
     LoopVar, LoopVarId, NodeId, NodeLength, NodeStyle, OutletViewNode, ParamId, PropArg,
-    PropArgValue, Provide, SlotContent, StyleBinding, TemplatePart, Theme, ThemeId, ThemeMember,
-    TypedExpr, TypedExprKind, ViewNode, ViewNodeKind,
+    PropArgValue, Provide, SlotContent, StyleBinding, StyleBranch, StyleLayer, TemplatePart, Theme,
+    ThemeId, ThemeMember, TypedExpr, TypedExprKind, ViewNode, ViewNodeKind,
 };
 use theme::{check_token_ranges, lower_themes, ThemeRangeRecord, TokenRangeRef};
 use weft_syntax::{
@@ -2102,6 +2103,9 @@ pub(crate) fn check_expr(
             name_span,
         } => data::check_field(cx, expr, target, name, *name_span, scope, diagnostics),
         ExprKind::MethodCall(call) => data::check_method(cx, expr, call, scope, diagnostics),
+        ExprKind::If(cond_expr) => {
+            data::check_if(cx, expr, cond_expr, expected, scope, diagnostics)
+        }
     }
 }
 
@@ -3554,7 +3558,7 @@ fn validate_and_collect_element(
     }
 
     let mut seen_named = BTreeSet::new();
-    let style = style::element_style(
+    let mut style_plan = style::element_style(
         node,
         spec.map(|s| s.kind),
         styles,
@@ -3562,6 +3566,8 @@ fn validate_and_collect_element(
         lowering.token_refs,
         diagnostics,
     );
+    style_plan.prune_overridden_arguments();
+    let style = style_plan.base;
     node_styles.push(style);
     let mut align: Option<Align> = None;
     let mut gap: Option<TypedExpr> = None;
@@ -4021,6 +4027,19 @@ fn validate_and_collect_element(
         }
     }
 
+    let style_layers = if style_plan.layers.is_empty() {
+        Vec::new()
+    } else {
+        lower_style_layers(
+            cx,
+            style_plan.layers,
+            scope,
+            &mut refs,
+            lowering,
+            diagnostics,
+        )
+    };
+
     let deps = filter_scope_deps(&refs, scope);
     if !deps.is_empty() {
         out.push(ViewBinding {
@@ -4088,6 +4107,7 @@ fn validate_and_collect_element(
                 spec.kind,
                 path.to_string(),
                 node_style,
+                style_layers,
                 align,
                 gap,
                 label,
@@ -4143,6 +4163,36 @@ fn validate_and_collect_element(
     node_id
 }
 
+#[inline(never)]
+fn lower_style_layers(
+    cx: &mut Cx<'_>,
+    layers: Vec<style::ResolvedStyleLayer<'_>>,
+    scope: &Scope,
+    refs: &mut Vec<String>,
+    lowering: &mut ViewLowering<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<StyleLayer> {
+    let mut lowered = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let mut branches = Vec::with_capacity(layer.branches.len());
+        for (cond_expr, patch) in layer.branches {
+            cond_expr.collect_identifiers(refs);
+            if let Some(cond) = data::check_bool_condition(cx, cond_expr, scope, diagnostics) {
+                branches.push(StyleBranch::new(cond, NodeStyle::from_static(patch)));
+            } else {
+                lowering.fail(
+                    "failed to lower conditional style condition",
+                    cond_expr.span,
+                );
+            }
+        }
+        let else_style = layer.else_style.map(NodeStyle::from_static);
+        let after = NodeStyle::from_static(layer.after);
+        lowered.push(StyleLayer::new(branches, else_style, after));
+    }
+    lowered
+}
+
 fn check_enum_arg<'a>(
     cx: &mut Cx<'_>,
     arg_name: &str,
@@ -4175,7 +4225,11 @@ fn check_enum_arg<'a>(
                 ),
                 arg_span,
             ));
-            check_expr(cx, expr, Expected::Infer, scope, diagnostics);
+            // The values of a conditional are usually enum names, which would each report
+            // `name.undefined` if checked (RFC 0012: no cascade).
+            if !matches!(expr.kind, ExprKind::If(_)) {
+                check_expr(cx, expr, Expected::Infer, scope, diagnostics);
+            }
             None
         }
     }
@@ -4685,6 +4739,13 @@ fn collect_typed_expr_fields(expr: &TypedExpr, out: &mut Vec<FieldId>) {
             TypedExprKind::OptionUnwrapOr { option, default } => {
                 stack.push(default);
                 stack.push(option);
+            }
+            TypedExprKind::If(if_expr) => {
+                stack.push(if_expr.else_value());
+                for branch in if_expr.branches().iter().rev() {
+                    stack.push(branch.value());
+                    stack.push(branch.condition());
+                }
             }
         }
     }

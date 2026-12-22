@@ -96,6 +96,7 @@ All five items are implemented and pass the local validation matrix on Windows x
 ## Phase 2: Visual Pipeline, Profiling, Desktop Integration & Data Infrastructure (M4–M6)
 
 ### M4 — 2D Visual Pipeline, Media, Animation & Early Frame Telemetry
+- [x] **Conditional Expressions & Styles**: `if` expressions and conditional `.use(...)`, so one element can change its label and style with state and keep focus ([RFC 0012](docs/rfcs/0012-conditional-expressions.md))
 - [ ] **Visual Effects**: `clip` / `overflow: hidden`, `opacity` layers, linear/radial `Gradient`, Gaussian box shadows (`draw_blurred_rounded_rect`), and Backdrop Blur
 - [ ] **Media & Vector Assets**: Async PNG / JPEG / WebP decoding with GPU texture caching and SVG vector icons
 - [ ] **Custom `Canvas` Escape Hatch**: Direct 2D vector drawing API into `DisplayList` / Vello paths for charts and node graphs

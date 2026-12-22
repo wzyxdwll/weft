@@ -322,7 +322,9 @@ pub(crate) fn capture(
             )
             .expect("writing to a String");
             if let Some(property) = options.property {
-                let source = style_sources.and_then(|sources| sources.get(owner_file, span));
+                let source = style_sources.and_then(|sources| {
+                    sources.get_for_selection(owner_file, span, node.style_selections())
+                });
                 write!(
                     out,
                     r#","explanation":{{"property":{},"source":{},"token":{}}}"#,
@@ -506,6 +508,97 @@ mod tests {
             frame_err.1.contains("`d`"),
             "expected instantiation error to name `d`, got: {}",
             frame_err.1
+        );
+    }
+
+    #[test]
+    fn snapshot_explain_tracks_conditional_style_selection_and_later_modifier() {
+        let styles_src = concat!(
+            "pub style s_on { bg: #11aa33 }\n",
+            "pub style s_off { bg: theme.accent }\n",
+        );
+        let run_case = |flag_value: &str| {
+            let app_src = format!(
+                concat!(
+                    "import \"./styles.wf\" {{ s_on, s_off }}\n",
+                    "component App {{\n",
+                    "  state flag: bool = {flag}\n",
+                    "  view {{\n",
+                    "    Column {{\n",
+                    "      Button(\"pick\").use(if flag {{ s_on }} else {{ s_off }})\n",
+                    "      Button(\"over\").use(if flag {{ s_on }} else {{ s_off }}).bg(#990000)\n",
+                    "    }}\n",
+                    "  }}\n",
+                    "}}\n",
+                ),
+                flag = flag_value
+            );
+            let resolver = weft_compiler::MemoryResolver {
+                files: [
+                    ("app.wf".into(), app_src),
+                    ("styles.wf".into(), styles_src.to_string()),
+                ]
+                .into(),
+            };
+            let entry = Path::new("app.wf");
+            let property = StyleProperty::parse("bg").unwrap();
+            let (analysis, sources) =
+                analyze_entry_with_style_sources(&resolver, entry, property).unwrap();
+            assert!(analysis.diagnostics.is_empty());
+            let program = Arc::new(analysis.program.expect("validated program"));
+            let comp_id = program.runnable_component().expect("runnable component");
+
+            let pick_opts = SnapshotOptions {
+                node: Some(NodeSelector {
+                    label: "view[0].0",
+                    indices: vec![0, 0],
+                }),
+                property: Some(property),
+                ..SnapshotOptions::default()
+            };
+            let pick = capture(
+                Arc::clone(&program),
+                comp_id,
+                entry,
+                &pick_opts,
+                Some(&sources),
+            )
+            .unwrap();
+
+            let over_opts = SnapshotOptions {
+                node: Some(NodeSelector {
+                    label: "view[0].1",
+                    indices: vec![0, 1],
+                }),
+                property: Some(property),
+                ..SnapshotOptions::default()
+            };
+            let over = capture(program, comp_id, entry, &over_opts, Some(&sources)).unwrap();
+            (pick, over)
+        };
+
+        let (pick_true, over_true) = run_case("true");
+        assert!(
+            pick_true.contains(r#""kind":"definition","definition":"s_on","file":"styles.wf""#),
+            "{pick_true}"
+        );
+        assert!(pick_true.contains(r##""bg":"#11aa33ff""##), "{pick_true}");
+        assert!(pick_true.contains(r#""token":null"#), "{pick_true}");
+        assert!(
+            over_true.contains(r#""kind":"modifier","definition":null,"file":"app.wf""#),
+            "{over_true}"
+        );
+        assert!(over_true.contains(r##""bg":"#990000ff""##), "{over_true}");
+
+        let (pick_false, over_false) = run_case("false");
+        assert!(
+            pick_false.contains(r#""kind":"definition","definition":"s_off","file":"styles.wf""#),
+            "{pick_false}"
+        );
+        assert!(pick_false.contains(r#""token":"accent""#), "{pick_false}");
+        assert!(
+            over_false.contains(r#""kind":"modifier","definition":null,"file":"app.wf""#),
+            "{over_false}"
         );
     }
 }

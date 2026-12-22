@@ -107,6 +107,25 @@ pub struct StyleEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgba8(pub [u8; 4]);
 
+/// One `if` or `else if` branch of a conditional style modifier ([`IfStyle`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfStyleBranch {
+    pub condition: Expr,
+    pub style: String,
+    pub style_span: Span,
+}
+
+/// A conditional style argument of `.use(...)`:
+/// `if cond { name } { else if cond { name } } [ else { name } ]`.
+/// Boxed in [`StyleValue`] to keep every style value small, with a flat `branches` vector so
+/// parsing and dropping a long chain never recurses per branch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfStyle {
+    pub branches: Vec<IfStyleBranch>,
+    pub else_style: Option<(String, Span)>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StyleValue {
     Number(f64),
@@ -114,6 +133,7 @@ pub enum StyleValue {
     Name(String),
     Bool(bool),
     Token { name: String, span: Span },
+    If(Box<IfStyle>),
     Error,
 }
 
@@ -511,6 +531,22 @@ impl From<&str> for StringLiteral {
     }
 }
 
+/// One `if` or `else if` branch of a conditional expression ([`IfExpr`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfExprBranch {
+    pub condition: Expr,
+    pub value: Expr,
+}
+
+/// A conditional expression: `if cond { value } { else if cond { value } } else { value }`.
+/// Boxed in [`ExprKind`] to keep every expression node small, with a flat `branches` vector so
+/// parsing and dropping a long chain never recurses per branch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IfExpr {
+    pub branches: Vec<IfExprBranch>,
+    pub else_value: Expr,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expr {
     pub kind: ExprKind,
@@ -561,6 +597,8 @@ pub enum ExprKind {
     },
     /// `target.name(args)`.
     MethodCall(Box<MethodCallExpr>),
+    /// `if cond { value } { else if cond { value } } else { value }`.
+    If(Box<IfExpr>),
     Error,
 }
 
@@ -599,6 +637,13 @@ impl Expr {
                 ExprKind::MethodCall(call) => {
                     stack.extend(call.args.iter().rev().map(|a| &a.value));
                     stack.push(&call.target);
+                }
+                ExprKind::If(cond_expr) => {
+                    stack.push(&cond_expr.else_value);
+                    for branch in cond_expr.branches.iter().rev() {
+                        stack.push(&branch.value);
+                        stack.push(&branch.condition);
+                    }
                 }
                 // Action blocks are deferred event handlers, not eager dependencies of the
                 // enclosing expression.

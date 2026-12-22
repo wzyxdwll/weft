@@ -62,6 +62,25 @@ impl Number {
         }
     }
 
+    /// Fold every leaf value of a conditional dimension argument in source order, descending
+    /// iteratively through nested conditionals without ever folding conditions.
+    pub(crate) fn fold_conditional_values(
+        expr: &Expr,
+        mut visit: impl FnMut(Span, Result<Option<Self>, (&'static str, Span)>),
+    ) {
+        let mut stack = vec![expr];
+        while let Some(current) = stack.pop() {
+            if let ExprKind::If(cond_expr) = &current.kind {
+                stack.push(&cond_expr.else_value);
+                for branch in cond_expr.branches.iter().rev() {
+                    stack.push(&branch.value);
+                }
+            } else {
+                visit(current.span, Self::constant(current));
+            }
+        }
+    }
+
     fn constant_eval(expr: &Expr) -> Result<ConstEval, (&'static str, Span)> {
         match &expr.kind {
             ExprKind::Int(n) => Ok(ConstEval::Const(Self::Int(*n))),

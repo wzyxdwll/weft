@@ -2,11 +2,11 @@
 
 [English](language.md) | **简体中文**
 
-本文档描述当前已实现的 `.wf` 语言：M0–M3c，包含 [RFC 0004](rfcs/0004-expression-operators.md) 引入的 M3a 表达式运算符、[RFC 0006](rfcs/0006-data-types-and-host-contract.md) 引入的类型语法、记录、列表、回调、M3b `option<T>` 可选值与 M3c 宿主事件、[RFC 0007](rfcs/0007-components-and-control-flow.md) 引入的 M3a 组件调用、响应式 `prop`、回调绑定、插槽、控制流、上下文与生命周期钩子、[RFC 0008](rfcs/0008-theme-tokens.md) 引入的 M3b 主题令牌与响应式主题成员、[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md) 引入的 M3b 弹性尺寸与宽度感知文本测量、[RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md) 引入的 M3c 实验性 `weft-host` 嵌入 API 与宿主桥接，以及 [RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md) 引入的 M3c 焦点、键盘激活、`TextInput` 与 `ScrollView` 特性。规划中的能力列于[尚未实现](#十三尚未实现)及[路线图](../ROADMAP.zh-CN.md)。文档中的每个 `.wf` 示例均由 `crates/weft-compiler/tests/language_reference.rs` 针对编译器自动校验。
+本文档描述当前已实现的 `.wf` 语言：M0–M3c 以及 M4 的首个工作包，包含 [RFC 0004](rfcs/0004-expression-operators.md) 引入的 M3a 表达式运算符、[RFC 0006](rfcs/0006-data-types-and-host-contract.md) 引入的类型语法、记录、列表、回调、M3b `option<T>` 可选值与 M3c 宿主事件、[RFC 0007](rfcs/0007-components-and-control-flow.md) 引入的 M3a 组件调用、响应式 `prop`、回调绑定、插槽、控制流、上下文与生命周期钩子、[RFC 0008](rfcs/0008-theme-tokens.md) 引入的 M3b 主题令牌与响应式主题成员、[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md) 引入的 M3b 弹性尺寸与宽度感知文本测量、[RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md) 引入的 M3c 实验性 `weft-host` 嵌入 API 与宿主桥接，以及 [RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md) 引入的 M3c 焦点、键盘激活、`TextInput` 与 `ScrollView` 特性。M4 工作包新增 [RFC 0012](rfcs/0012-conditional-expressions.md) 引入的条件表达式与条件样式。规划中的能力列于[尚未实现](#十三尚未实现)及[路线图](../ROADMAP.zh-CN.md)。文档中的每个 `.wf` 示例均由 `crates/weft-compiler/tests/language_reference.rs` 针对编译器自动校验。
 
 ## 一、状态与范围
 
-当前实现的 `.wf` 语言（M0–M3c）支持文件级样式、主题、记录、上下文与 `pub component` 声明、跨文件样式、主题、记录、上下文与组件导入、带 `prop`/`state`/`derived`/`inject` 字段及 `provide` 成员、响应式 `theme = expr` 成员和 `on_mount`/`on_unmount` 生命周期钩子的组件声明、带命名 `prop` 参数、响应式 `prop` 传递、回调绑定及默认/命名/转发插槽的组件调用、`if`/`else`（含 `if some(x) = expr` 模式分支）和带键 `for` 控制流、响应式上下文以及生命周期钩子（组件、插槽、控制流、上下文与生命周期钩子见 [RFC 0007](rfcs/0007-components-and-control-flow.md)）、包含列表、`option<T>`、`theme`、记录与回调（`action`）类型的类型语法、记录值、列表值与可选值及其操作、带类型化参数列表的动作块、回调调用语句以及回调转发（类型、记录、列表、可选值、回调与宿主事件见 [RFC 0006](rfcs/0006-data-types-and-host-contract.md) 与 [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)）、算术、比较、逻辑与一元表达式（运算符见 [RFC 0004](rfcs/0004-expression-operators.md)）、字符串模板、六个内置视图元素（`Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView`）、含六项弹性尺寸属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）的前置样式修饰符与单遍宽度感知文本测量（[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)）、主题令牌引用（`theme.TOKEN`）与活跃主题视觉默认值（[RFC 0008](rfcs/0008-theme-tokens.md)），以及焦点、键盘激活、受控单行 `TextInput`（含 `bind:` 语法糖与行内 IME preedit/commit）与垂直 `ScrollView`（含裁剪、滚轮滚动与滚入视口）（[RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)）。编译器校验整个可达模块图，并在模块图无错误时将其降级为可执行程序。
+当前实现的 `.wf` 语言（M0–M3c 以及 M4 的首个工作包）支持文件级样式、主题、记录、上下文与 `pub component` 声明、跨文件样式、主题、记录、上下文与组件导入、带 `prop`/`state`/`derived`/`inject` 字段及 `provide` 成员、响应式 `theme = expr` 成员和 `on_mount`/`on_unmount` 生命周期钩子的组件声明、带命名 `prop` 参数、响应式 `prop` 传递、回调绑定及默认/命名/转发插槽的组件调用、`if`/`else`（含 `if some(x) = expr` 模式分支）和带键 `for` 控制流、响应式上下文以及生命周期钩子（组件、插槽、控制流、上下文与生命周期钩子见 [RFC 0007](rfcs/0007-components-and-control-flow.md)）、包含列表、`option<T>`、`theme`、记录与回调（`action`）类型的类型语法、记录值、列表值与可选值及其操作、带类型化参数列表的动作块、回调调用语句以及回调转发（类型、记录、列表、可选值、回调与宿主事件见 [RFC 0006](rfcs/0006-data-types-and-host-contract.md) 与 [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)）、算术、比较、逻辑与一元表达式（运算符见 [RFC 0004](rfcs/0004-expression-operators.md)）、条件表达式与条件 `.use(...)` 修饰符（[RFC 0012](rfcs/0012-conditional-expressions.md)）、字符串模板、六个内置视图元素（`Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView`）、含六项弹性尺寸属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）的前置样式修饰符与单遍宽度感知文本测量（[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)）、主题令牌引用（`theme.TOKEN`）与活跃主题视觉默认值（[RFC 0008](rfcs/0008-theme-tokens.md)），以及焦点、键盘激活、受控单行 `TextInput`（含 `bind:` 语法糖与行内 IME preedit/commit）与垂直 `ScrollView`（含裁剪、滚轮滚动与滚入视口）（[RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)）。编译器校验整个可达模块图，并在模块图无错误时将其降级为可执行程序。
 
 本文档中的每个 `weft` 代码块都是完整且不含导入的 `.wf` 文件，由 `weft_compiler::analyze_source` 检查。每个代码块正上方的标记注释标明了期望结果：`ok`，或编译器按升序排列产出的诊断码列表。
 
@@ -118,8 +118,13 @@ type        = "action" [ "(" [ type { "," type } [ "," ] ] ")" ]
 view        = "view" "{" { node } "}" ;
 node        = slot_node | if_node | for_node | element ;
 element     = name [ "(" [ argument { "," argument } [ "," ] ] ")" ]
-              { "." name style_args }
+              { modifier }
               [ "{" { node } "}" ] ;
+modifier    = "." name style_args
+            | "." "use" "(" if_style [ "," ] ")" ;
+if_style    = "if" expression "{" name "}"
+              { "else" "if" expression "{" name "}" }
+              [ "else" "{" name "}" ] ;
 if_node     = "if" ( "some" "(" name ")" "=" expression | expression ) "{" { node } "}"
               [ "else" ( if_node | "{" { node } "}" ) ] ;
 for_node    = "for" name [ "," name ] "in" expression [ "key" expression ] "{" { node } "}" ;
@@ -137,7 +142,10 @@ unary       = { "-" | "!" } postfix ;
 postfix     = primary { "." name [ call_args ] } ;
 primary     = "none" | "some" "(" expression ")"
             | name [ call_args ] | integer | float | boolean | string
-            | list | "(" expression ")" | action ;
+            | list | "(" expression ")" | action | if_expr ;
+if_expr     = "if" expression "{" expression "}"
+              { "else" "if" expression "{" expression "}" }
+              "else" "{" expression "}" ;
 call_args   = "(" [ call_arg { "," call_arg } [ "," ] ] ")" ;
 call_arg    = [ name ":" ] expression ;
 list        = "[" [ expression { "," expression } [ "," ] ] "]" ;
@@ -166,6 +174,7 @@ hex         = digit | "A" | ... | "F" | "a" | ... | "f" ;
 - **声明边界。** 在文件顶层，`import`、`style`、`theme`、`record`、`context` 和 `pub` 开启新声明。在声明内部，引号路径之前的 `import`、`pub component`，以及 `style NAME {`、`record NAME {`、`pub style NAME {`、`pub record NAME {`、`theme NAME { NAME :`、`pub theme NAME { NAME :`、`context NAME :` 和 `pub context NAME :`，仍会开启新声明。其他产生式中的 `name` 不会以此类序列开头，因此 `view { style Row {} }` 会被解析为未闭合的 `view` 后接 `style` 声明，而不是两个元素，并报告 `syntax.expected`。`provide`、`inject`、`on_mount` 和 `on_unmount` 仅在组件 `member` 开头被识别，`theme =` 在 `member` 开头开启 `theme_member`，`theme .` 在 `style_value` 中开启 `token_ref`，在其余位置均保持为普通名称。
 - **插槽节点。** 在 `node` 位置，`slot` 总是开启 `slot_node` 而不作为 `element`：裸 `slot` 是默认插槽出口，`slot(name)` 是命名插槽出口，`slot(name) { ... }` 为 `name` 提供内容。书写 `slot { ... }` 会报 `syntax.expected`。
 - **控制流。** 在 `if` 之后，由 `some`、`(`、`name`、`)`、`=` 五个记号组成的序列开启可选值模式分支；其他任何 `some(` 都开启普通表达式（因此 `if some(1) == o { ... }` 解析为比较表达式）。`key` 仅在 `for_node` 的列表表达式之后被识别，在其余位置都是普通 `name`。在期望 `if` 条件、模式操作数、`for` 列表表达式或 `for` 键表达式的位置，前置 `{` 会开启主体块而非动作块，并在该处为缺失的表达式报 `syntax.expected`。
+- **头部中的条件表达式。** 在上述头部位置，以及 `if_expr` 与 `if_style` 的条件中，`if_expr` 必须位于圆括号、方括号或参数列表之内，例如 `if (if a { b } else { c }) { ... }`。否则解析器在内层 `if` 处报一次 `syntax.expected`。`if_expr` 没有 `some(x) =` 模式分支。
 - **产生式未体现的词法规则。**
   - 紧跟在名称 `import` 之后的 `"` 会启动 `import_path`。
   - `color` 会吞入 `#` 之后连续的 `char::is_alphanumeric()` 字符及 `_`。
@@ -177,7 +186,7 @@ hex         = digit | "A" | ... | "F" | "a" | ... | "f" ;
 - **运算符。** 比较运算符不能连用：在 `a < b < c` 或 `a == b == c` 中，第二个比较运算符报 `syntax.expected`（"comparison operators cannot be chained; add parentheses"），解析器会吞掉整条链的其余部分，并把整条链变成一个错误节点。带括号的写法（如 `(a == b) == c`）是普通比较。前置 `-` 和 `!` 可以重复书写。在 `style_value` 中，数字之前的前置 `-` 保持不变：样式值是字面量，不是表达式。
 - **分隔符。** 参数列表、列表字面量、`action` 类型的参数列表、动作块的参数列表和导入列表的各项之间需要逗号，且允许一个尾随逗号。类型参数列表 `<...>` 恰好包含一个类型，不带逗号。在 `action` 块中，语句之间的逗号可选；记录字段之间的逗号同样可选。样式条目、主题条目和组件字段之间没有分隔符。
 - **修饰符。** 修饰符位于可选参数列表之后、子元素块之前；放在子元素块之后会报语法错误。每个修饰符都必须带括号，例如不带 `()` 的 `.bold` 是语法错误。
-- **嵌套深度限制。** `parse()` 允许的最大嵌套深度为 64，覆盖元素、插槽节点与控制流嵌套、括号表达式、列表字面量、参数列表、类型参数、动作块以及表达式高度，其中每个前置运算符、每一步 `.name` 或 `.name(...)`、每个列表字面量和每次记录构造都使高度增加一层；整条 `if` / `else if` / `else` 链以迭代方式解析，只计作一层嵌套；超限报 `syntax.depth`。`parse_with_max_depth` 将调用方传入的深度钳制在 `1..=256`。
+- **嵌套深度限制。** `parse()` 允许的最大嵌套深度为 64，覆盖元素、插槽节点与控制流嵌套、括号表达式、列表字面量、参数列表、类型参数、动作块以及表达式高度，其中每个前置运算符、每一步 `.name` 或 `.name(...)`、每个列表字面量和每次记录构造都使高度增加一层；整条 `if` / `else if` / `else` 链以迭代方式解析，只计作一层嵌套，控制流节点与条件表达式都是如此，而条件表达式的高度比其最高的条件或值多一层；超限报 `syntax.depth`。`parse_with_max_depth` 将调用方传入的深度钳制在 `1..=256`。
 
 ## 四、文件、导入与组件
 
@@ -309,7 +318,7 @@ component Callbacks {
 `record` 声明定义一个带类型字段的具名类型。`pub record` 还使它可以被其他文件导入（第四节）。
 
 - **字段。** 每个字段有名称和类型，类型可以是标量、列表、可选值或其他记录。同一记录内的字段名必须唯一（`name.duplicate`）。
-- **字段默认值。** 以 `= expression` 声明的字段在构造记录时可以省略；没有默认值的字段是必填的（包括未写 `= none` 的 `option<T>` 字段）。默认值是常量表达式：可以包含字面量、运算符、列表字面量、可选值（`none`、`some(...)`）和记录构造，也可以读取这些值的字段、调用它们的方法，但除可见主题外，不能引用组件字段或其他任何名称（`name.undefined`）。记录字段不能保存主题，因此默认值中的主题名仍是错误，例如 `a: int = dark` 报 `type.mismatch`。
+- **字段默认值。** 以 `= expression` 声明的字段在构造记录时可以省略；没有默认值的字段是必填的（包括未写 `= none` 的 `option<T>` 字段）。默认值是常量表达式：可以包含字面量、运算符、条件表达式、列表字面量、可选值（`none`、`some(...)`）和记录构造，也可以读取这些值的字段、调用它们的方法，但除可见主题外，不能引用组件字段或其他任何名称（`name.undefined`）。记录字段不能保存主题，因此默认值中的主题名仍是错误，例如 `a: int = dark` 报 `type.mismatch`。
 - **默认值的求值时机。** 引擎在程序启动或重载时、创建任何组件实例之前，按世代把每个字段默认值求值一次，从未使用的记录也不例外。同一世代中的所有实例共享已保存的默认值，这些默认值只向世代的保留值预算计费一次；省略某个字段的构造会使用已保存的值。默认值求值失败（例如计算得到的除零或超出保留值预算）会使 `weft run`、`weft dev` 和 `weft snapshot` 在首帧之前停止。在 `weft dev` 中，默认值失败的重载会被拒绝，正在运行的程序保持不变。
 - **递归。** 记录不能经由任何字段类型、列表元素类型与可选值内部类型的链条包含自身（例如 `record Node { next: option<Node> = none }`），这种环中的每个记录各报一条 `type.recursive`。记录还依赖其字段默认值所构造的每个记录；这类依赖成环时（例如 `record R { b: bool = R() == R() }`），在该默认值处报 `type.recursive`。两项检查同样适用于从未使用的记录。
 - **构造。** `Todo(id: 1, title: "Milk")` 用命名参数构造记录，参数顺序任意。缺少必填字段或出现未知字段报 `record.field`，重复的字段报 `argument.duplicate`，位置参数报 `element.arity`。每个参数都按其字段类型检查。在表达式中，`Name(...)` 的名称必须是记录：若是回调则报 `action.context`，其他名称报 `name.undefined`。
@@ -702,6 +711,60 @@ component Chained {
 }
 ```
 
+### 条件表达式
+
+`if cond { a } else { b }` 是一个表达式，求值结果是其中一个值。第一个块之后可跟任意数量的 `else if cond { ... }` 分支，每个块恰好包含一个表达式，最后的 `else` 不可省略（`syntax.expected`）。它的优先级与 `primary` 相同：`-if a { 1 } else { 2 }` 对结果取负，`if a { xs } else { ys }.len()` 对结果调用 `len`。若要显示或隐藏元素，请使用第八节的控制流节点。
+
+- **条件。** 每个条件的类型都必须是 `bool`（否则在条件处报 `type.mismatch`）。
+- **有期望类型时的值。** 当所在位置已有类型（例如带类型注解的字段、`prop` 或记录字段）时，每个值都按单独出现在该位置的方式检查：`int` 值转换为 `float`，`none` 与 `[]` 从该类型取得自己的类型。
+- **没有期望类型时的值。** 类型由第一个不是 `none`、`some(...)` 或列表字面量的值决定；若没有这样的值，则由第一个不是 `none` 或 `[]` 的值决定。其余值必须符合该类型（否则在该值处报 `type.mismatch`），但 `int` 与 `float` 值可以混用，结果为 `float`。因此 `if a { none } else { some(1) }` 的类型是 `option<int>`，而 `if a { none } else { none }` 报 `type.inference`。
+- **允许的类型。** 结果可以是任何值类型，包括记录、列表、可选值和主题，但不能是回调（`action.context`）。参数 `align` 与 `weight` 仍只接受裸名称，`bind:` 仍只接受 `state` 名称。
+- **求值。** 条件按源码顺序求值，直到某个条件为 `true`。其后的条件以及未被选中的值不会求值，因此不会失败。`int` 值在求值之后才转换为 `float`。与 `&&` 和 `||` 一样，`derived` 字段依赖表达式中出现的每个字段，包括未被选中的值中的字段。
+- **身份。** 条件表达式不创建实例，也不产生新的元素出现，因此标签或参数通过它变化的元素会保留焦点、按压和滚动偏移。`TextInput` 也会保留编辑状态，除非条件表达式改变了它的值：此时编辑文本会像其他任何值变化一样被刷新（第八节）。
+
+下面的示例在 `derived` 字段、尺寸参数、标签和动作中使用条件表达式（`weft check` 通过）：
+
+<!-- check: ok -->
+```weft
+component Conditional {
+    state count: int = 1
+    state wide: bool = false
+    derived label: string = if count == 1 { "1 item" } else { "{count} items" }
+    derived level: string = if count > 90 { "high" } else if count > 50 { "medium" } else { "low" }
+    derived ratio: float = if wide { 7 / 2 } else { 1.5 }
+
+    view {
+        Column(gap: if wide { 16 } else { 8 }) {
+            Text(label)
+            Text("{level} {ratio}")
+            Button(if wide { "Narrow" } else { "Wide" }, on_click: { wide = !wide })
+            Button("+1", on_click: { count = if count < 99 { count + 1 } else { 0 } })
+        }
+    }
+}
+```
+
+下面的示例省略了最后的 `else`，报 `syntax.expected`：
+
+<!-- check: syntax.expected -->
+```weft
+component NoElse {
+    state busy: bool = true
+    view { Text(if busy { "Working" }) }
+}
+```
+
+下面的示例混用了 `int` 与 `string` 值，报 `type.mismatch`：
+
+<!-- check: type.mismatch -->
+```weft
+component MixedValues {
+    state known: bool = true
+    derived shown = if known { 1 } else { "unknown" }
+    view { Text(shown) }
+}
+```
+
 ### 零除数处理
 
 在类型正确的数值表达式中，除以字面量 `0` 或 `0.0`（可带前置负号，如 `-0` 或 `-(0.0)`）在检查阶段即报 `number.division_by_zero`：
@@ -730,7 +793,7 @@ component LateDivide {
 零除数按出现位置分为四种情形：
 
 - **字面量零。** 类型正确的数值表达式中出现字面量 `0` 或 `0.0` 作为除数（可带前置负号，如 `-0` 或 `-(0.0)`）时，检查阶段报 `number.division_by_zero`，且只报一次。
-- **尺寸参数中的折叠零。** 在元素参数 `gap`、`padding`、`width`、`height` 和 `size` 中，编译器会折叠常量子表达式。若除数折叠为零（例如 `padding: n / (2 - 2)` 或 `size: n / (1.0 - 1.0)`），检查阶段即报 `style.value`，即使分子读取了字段，也即使后续修饰符覆盖了该参数（例如 `Column(padding: 1 / (2 - 2)).padding(4)`）。
+- **尺寸参数中的折叠零。** 在元素参数 `gap`、`padding`、`width`、`height` 和 `size` 中，编译器会折叠常量子表达式。若除数折叠为零（例如 `padding: n / (2 - 2)` 或 `size: n / (1.0 - 1.0)`），检查阶段即报 `style.value`，即使分子读取了字段，也即使后续修饰符覆盖了该参数（例如 `Column(padding: 1 / (2 - 2)).padding(4)`）。当整个参数是一个条件表达式时，它的每个值各自折叠，与哪个值被选中无关。位于更大表达式内部的条件表达式不参与折叠，其各个值也不折叠。
 - **其余位置的计算零。** 其他位置的计算零除数可通过 `weft check`，并在求值阶段报错。这涵盖 `prop`/`state`/`derived` 初始化表达式、标签、动作，以及除数读取字段的尺寸参数（例如 `z` 为 `0` 时的 `padding: 4 / z`）。在 `weft run` 中，失败的 `state` 初始化表达式（如 `1 / (2 - 2)`）会在打开窗口前以 `runtime error: integer division by zero` 终止。在 `weft snapshot` 中，`Text(1 / (2 - 2))` 和 `padding: 4 / z` 报 `snapshot.frame`，上方的 `LateDivide` 示例报 ``snapshot.frame: derived field `ratio` failed: integer division by zero``。
 - **被覆盖的响应式参数不会求值。** 对于 `Column(padding: 4 / z).padding(4)`，`weft snapshot` 可正常成功，因为 `weft-engine` 仅求值最终生效的样式绑定（第九节）。
 
@@ -845,7 +908,7 @@ component TwoRoots {
 - 位置参数与命名参数可以按任意顺序书写。
 - `Text` 与 `Button` 的标签必须是可显示类型的值：`int`、`float`、`string` 或 `bool`。非字符串值采用第六节的显示格式。以列表、记录、选项、主题或回调作为标签报 `type.mismatch`。
 - 在 `TextInput` 上，位置值与 `placeholder` 都必须是 `string` 表达式，其他任何类型报 `type.mismatch`。二者在每一帧中都会像标签一样重新求值。
-- 数值参数（`gap`、`padding`、`width`、`height`、`size`）接受任意 `int` 或 `float` 表达式，并可读取字段。非数值表达式报 `type.mismatch`。折叠为常量的值（包括前置 `-`）会在检查阶段按第九节的范围规则校验并报 `style.value`，包括折叠零除数（第六节）。例如，`width: -4` 折叠为负数并报 `style.value`，而 `gap: -(2 - 4)` 是合法的。读取字段的表达式在构帧时校验范围。
+- 数值参数（`gap`、`padding`、`width`、`height`、`size`）接受任意 `int` 或 `float` 表达式，并可读取字段。非数值表达式报 `type.mismatch`。折叠为常量的值（包括前置 `-`）会在检查阶段按第九节的范围规则校验并报 `style.value`，包括折叠零除数（第六节）。例如，`width: -4` 折叠为负数并报 `style.value`，而 `gap: -(2 - 4)` 是合法的。当整个参数是一个条件表达式时，它的每个值都按此校验，条件则从不折叠，因此 `gap: if true { 4 } else { -4 }` 报 `style.value`。读取字段的表达式，以及位于更大表达式内部的条件表达式，在构帧时校验范围。
 - 枚举参数使用裸名称：`align` 接受 `start`、`center`、`end` 或 `stretch`；`weight` 接受 `regular`、`medium` 或 `bold`。传入字符串或其他值报 `argument.enum`。
 - `Button` 的 `on_click` 与 `TextInput` 的 `on_submit` 接受无参数的动作块或转发的无参回调 `prop`（第十节）。
 - `TextInput` 的 `on_change` 接受带一个参数的动作块（接收提议的 `string`）或类型为 `action(string)` 的转发回调 `prop`。参数个数不符的动作块或签名不符的转发回调报 `type.mismatch`；其他任何值报 `action.context`。
@@ -995,7 +1058,7 @@ component BadBind {
 - **模式分支。** 任意 `if` 或 `else if` 分支均可写作 `if some(x) = expr { ... }`（按五个连续记号 `some`、`(`、名称、`)`、`=` 识别；其他以 `some(` 开头的形式均作为普通表达式解析，因此 `if some(1) == o { ... }` 是比较运算）。
   - `expr` 必须具有 `option<T>` 类型（`type.mismatch`）且此处没有期望类型，因此 `if some(x) = none` 报 `type.inference`。
   - 当 `expr` 求值为 `some(v)` 时进入该分支，并将 `x` 绑定到 `v`（类型为 `T`），作用域仅限该分支主体（后续分支中不可见）。当 `expr` 为 `none` 时跳过该分支并继续检查后续分支。
-  - `x` 遵循循环名称的只读与冲突规则：向 `x` 赋值报 `action.immutable`，调用 `x` 报 `call.unknown`，与字段、注入名称、外层循环名称或外层模式名称重名报 `name.duplicate`（与外层模式名称重名的循环名称或回调参数同样如此）；`x` 可在分支主体内任意位置读取（包括嵌套控制流、标签、参数、模板、`prop` 参数、动作块与插槽内容），但不能在字段初始化表达式或样式修饰符中读取。
+  - `x` 遵循循环名称的只读与冲突规则：向 `x` 赋值报 `action.immutable`，调用 `x` 报 `call.unknown`，与字段、注入名称、外层循环名称或外层模式名称重名报 `name.duplicate`（与外层模式名称重名的循环名称或回调参数同样如此）；`x` 可在分支主体内任意位置读取（包括嵌套控制流、标签、参数、模板、`prop` 参数、动作块、插槽内容与条件 `.use(...)` 的条件），但不能在字段初始化表达式中读取。
   - **身份与暂存。** 与普通分支一样，模式分支不增加布局节点，也不增加快照路径步长；绑定的值本身不计入组件实例身份或按钮按压身份（不同于 `for` 键，而内层 `for` 循环的键仍正常计入）。只要该分支保持选中，改变其所持有的值会保持存活实例与按钮按压有效，并更新 `x` 与读取它的 `prop`；在 `some` 与 `none` 之间切换时按普通分支规则创建或分离实例。模式绑定的值随构帧暂存、随提交生效，并按循环绑定的方式保留。
 - **循环。** `for item in list { ... }` 或 `for item, index in list { ... }`，在 `{` 之前均可选跟 `key expr`。循环按列表顺序为每个元素渲染一次主体。
   - 列表表达式的类型必须是 `list<T>`（否则在表达式处报 `type.mismatch`）。该位置没有期望类型，因此列表字面量自行推导元素类型，空的 `[]` 报 `type.inference`。
@@ -1008,7 +1071,7 @@ component BadBind {
   - `item` 和 `index` 在循环体内都是只读的：向其赋值在目标处报 `action.immutable`（在 `on_click` 块和回调块中均如此），将其作为调用语句的被调方报 `call.unknown`。
   - 若循环名称与同一 `for` 的另一个名称（如 `for x, x`）、组件字段或外层循环名称重复，则在重复的名称处报 `name.duplicate` 且不再重新绑定，因此循环体内的引用解析到先前的绑定（若先前绑定具有其他类型，后续仍可能产生类型错误）。
   - 回调参数与外层循环名称重复时，在该参数处报 `name.duplicate`。
-  - 循环名称在其 `for` 主体内的任意位置均可读，包括嵌套控制流、元素标签与参数、字符串模板、组件 `prop` 参数、`on_click` 与回调块，以及写在循环体内的插槽内容。字段初始化表达式和样式修饰符不能读取循环名称。
+  - 循环名称在其 `for` 主体内的任意位置均可读，包括嵌套控制流、元素标签与参数、字符串模板、组件 `prop` 参数、`on_click` 与回调块、条件 `.use(...)` 的条件，以及写在循环体内的插槽内容。字段初始化表达式不能读取循环名称。
 - **未知类型。** 若条件、列表或键表达式在类型检查中已经失败，不再为该表达式产生额外诊断。若 `for` 的列表类型未知，`item` 也获得未知类型，因此其使用处不会级联报错。
 - **出口与提供者。** `if` 分支内的插槽出口是合法的，并在整个视图范围内共用同一插槽名最多一个出口的规则（`slot.duplicate`）。`for` 循环体内的出口（包括循环体内调用所传内容中的转发出口）报 `slot.context`，不计入 `slot.duplicate`，同时仍向调用方声明该插槽。位于调用子块内 `if` 或 `for` 中的 `slot(name) { ... }` 提供者报 `slot.context`。
 
@@ -1099,7 +1162,7 @@ component BadControlFlow {
 ### 帧准备与输入
 
 - **暂存构帧与热重载。** 构帧会以暂存方式协调实例树并更新循环绑定，同时暂存焦点丢失（聚焦出现消失时）、编辑文本刷新（以及由此导致的组合输入取消）、水平文本偏移调整、滚动偏移钳制与滚入视口。只有成功提交帧（`FrameStatus::Rendered`）时才会连同新命中表和滚动视图一并提交。未提交或失败的帧（例如重复键）会销毁暂存实例，保持已有存活实例、循环绑定、命中表、焦点、编辑状态与滚动偏移不变（待执行的滚入视口请求会留待下一次提交帧），此前动作写入的状态保持生效。提交热重载会清除焦点、编辑状态、所有滚动偏移以及待执行的滚入视口请求；被拒绝的重载保留它们。
-- **焦点与顺序。** 已提交帧中渲染出的每一个 `Button` 和 `TextInput` 出现都可以获得焦点，包括被 `ScrollView` 裁剪到视口之外的出现；同一时刻最多只有一个出现持有焦点。焦点按出现标识记录（程序世代、所属实例句柄、词法元素节点及外层循环键），因此焦点会跟随移动的带键条目，并在不再包含该出现的已提交帧上清除。同一 `if`/`else` 两个分支中的两个按钮（例如 Todo 示例中的 `[x]` 与 `[ ]` 切换按钮）是不同的出现：用键盘激活其中一个并因此切换分支时，焦点会被清除，下一次 Tab 从第一个出现开始。语言目前没有条件表达式，无法在同一个按钮内选择其中一个标签。焦点顺序即绘制顺序（已渲染元素树的前序遍历，与快照索引顺序一致）。Tab 与 Shift+Tab 分别将焦点移向下一个或上一个出现并循环首尾（当前无焦点时，Tab 聚焦第一个、Shift+Tab 聚焦最后一个；无可聚焦出现时两者均无操作）。聚焦出现紧随自身绘制指令之后绘制一条宽 2 逻辑像素的 `StrokeRoundedRect` 焦点环：颜色取其活动主题的 `accent`，在边框盒四边各向外扩 3 逻辑像素，圆角半径为 `元素圆角 + 3`（元素圆角为 `0` 时为 `0`），并受外层滚动视图裁剪。窗口失焦或重获焦点不改变 Weft 的焦点。
+- **焦点与顺序。** 已提交帧中渲染出的每一个 `Button` 和 `TextInput` 出现都可以获得焦点，包括被 `ScrollView` 裁剪到视口之外的出现；同一时刻最多只有一个出现持有焦点。焦点按出现标识记录（程序世代、所属实例句柄、词法元素节点及外层循环键），因此焦点会跟随移动的带键条目，并在不再包含该出现的已提交帧上清除。同一 `if`/`else` 节点两个分支中的两个按钮是不同的出现：用键盘激活其中一个并因此切换分支时，焦点会被清除，下一次 Tab 从第一个出现开始。若一个控件只改变标签或样式，请写成单个元素，配合条件表达式（第六节）与条件 `.use(...)`（第九节），就像 Todo 示例的任务切换按钮那样，这样焦点会保留。焦点顺序即绘制顺序（已渲染元素树的前序遍历，与快照索引顺序一致）。Tab 与 Shift+Tab 分别将焦点移向下一个或上一个出现并循环首尾（当前无焦点时，Tab 聚焦第一个、Shift+Tab 聚焦最后一个；无可聚焦出现时两者均无操作）。聚焦出现紧随自身绘制指令之后绘制一条宽 2 逻辑像素的 `StrokeRoundedRect` 焦点环：颜色取其活动主题的 `accent`，在边框盒四边各向外扩 3 逻辑像素，圆角半径为 `元素圆角 + 3`（元素圆角为 `0` 时为 `0`），并受外层滚动视图裁剪。窗口失焦或重获焦点不改变 Weft 的焦点。
 - **键盘输入。** 宿主向引擎传递每次按键按下事件，包含逻辑键、文本、修饰键状态与重复标记（忽略按键释放及窗口获得焦点时的合成按键）。待提交 DPI 变化期间不会挂起按键。
   - **Tab / Shift+Tab：** 移动焦点（按住重复时持续触发）。
   - **Enter：** 激活聚焦的 `Button`（`on_click`）或提交聚焦的 `TextInput`（`on_submit`）；重复按键或缺少对应动作时无操作。
@@ -1482,7 +1545,7 @@ component FlexWrap {
 
 元素后的前置修饰符 `.property(literal, ...)` 应用单个属性。元素上的 `.use(name)` 与样式块中的 `use: name` 应用整组命名样式。
 
-样式条目和修饰符参数只能是字面量、主题令牌引用（`theme.TOKEN`）或样式名，不能是组件表达式。若需要响应式尺寸，请使用元素命名参数（例如 `padding: pad`）。六个弹性尺寸属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）仅作为样式属性和修饰符提供，不接受作为元素命名参数。
+样式条目和修饰符参数只能是字面量、主题令牌引用（`theme.TOKEN`）或样式名，不能是组件表达式。唯一的例外是[条件 `.use(...)`](#条件样式) 的条件。若需要响应式尺寸，请使用元素命名参数（例如 `padding: pad`）。六个弹性尺寸属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）仅作为样式属性和修饰符提供，不接受作为元素命名参数。
 
 | 属性 | 值 | 适用元素 |
 | --- | --- | --- |
@@ -1506,6 +1569,36 @@ component FlexWrap {
 其余样式错误包括：`style.target`（元素不支持该属性）、`style.unknown_property`（未知属性或修饰符）、`style.signature`（参数个数或值类别错误）、`style.unknown_reference`（引用当前文件不可见的样式）、`style.cycle`（循环 `use` 继承）、`style.duplicate`（重复的样式定义或导入绑定）以及 `theme.token`（未知令牌名）。
 
 完整样式、主题与弹性布局规则见 [RFC 0002](rfcs/0002-wf-style-and-modules.md)、[RFC 0008](rfcs/0008-theme-tokens.md) 与 [RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)。
+
+### 条件样式
+
+内置元素上的 `.use(if cond { a } else { b })` 从多个命名样式中应用一个。可以有 `else if` 分支，最后的 `else` 可以省略：省略时，若所有条件都为 `false`，则不应用任何样式。每个块恰好包含一个样式名。
+
+- **适用位置。** 只有内置元素的 `.use(...)` 修饰符接受这种形式，样式定义中的 `use:` 条目和其他修饰符都不接受。
+- **叠加。** 选中的样式在该修饰符的位置叠加它所设置的属性，因此后续修饰符仍按属性优先。未选中的样式没有任何效果。
+- **检查。** 条件必须是 `bool`（`type.mismatch`）。每个命名样式无论能否被选中，都会解析并按该元素检查（`style.unknown_reference`、`style.target`）。
+- **求值。** 构帧时按源码顺序对条件求值，并跳过选中分支之后的条件。条件可以读取字段以及作用域内的循环与模式绑定。条件求值失败会使该帧失败。`padding: pad` 这类命名参数只有在选中样式之后仍然生效时才会求值。
+- **身份。** 切换选中的样式会保留元素的焦点、按压、编辑状态和滚动偏移。
+
+下面的示例切换按钮的标签与样式，并且只在 `chosen` 为 `true` 时应用第二个样式（`weft check` 通过）：
+
+<!-- check: ok -->
+```weft
+style task { padding: 8 bg: theme.surface }
+style finished { use: task color: #64748b }
+
+component Task {
+    state done: bool = false
+    state chosen: bool = false
+
+    view {
+        Button(if done { "[x]" } else { "[ ]" }, on_click: { done = !done })
+            .use(if done { finished } else { task })
+            .use(if chosen { finished })
+            .radius(6)
+    }
+}
+```
 
 ### 主题声明与令牌引用
 
@@ -1826,7 +1919,7 @@ JSON 输出（来自 `weft check --format json` 与 `weft snapshot`）遵循[机
 | `type.depth` | 类型中列表、选项与记录的嵌套超过 32 层，出现在标注、记录声明或推导出的表达式类型中 |
 | `type.recursive` | 记录经由字段类型（含列表与选项）包含自身，或其字段默认值再次构造它（环中每个记录各报一条） |
 | `type.inference` | 空的列表字面量 `[]` 或 `none` 出现在没有期望类型的位置（包括 `if some(x) = none`） |
-| `type.mismatch` | 操作数、初始化表达式、上下文默认值、`provide` 表达式、`theme = expr` 成员表达式、参数、列表元素、赋值、`if` 条件（必须为 `bool`）、`if some(x) = expr` 操作数（必须为选项）、`for` 列表（必须为 `list`）或 `for` 键（必须为 `int` 或 `string`）的类型不匹配，包括把列表、记录、选项、主题或回调用作标签或占位符，非 `string` 的 `TextInput` 值、`placeholder` 或 `bind` 目标 `state` 字段，动作块参数个数与期望回调类型不符（包括 `on_change`、`on_submit` 与生命周期钩子），转发的回调 `prop` 签名不匹配，或向回调 `prop` 传入非回调值 |
+| `type.mismatch` | 操作数、初始化表达式、上下文默认值、`provide` 表达式、`theme = expr` 成员表达式、参数、列表元素、赋值、`if` 条件（必须为 `bool`）、条件表达式或条件样式的条件（须为 `bool`）、条件表达式的值、`if some(x) = expr` 操作数（必须为选项）、`for` 列表（必须为 `list`）或 `for` 键（必须为 `int` 或 `string`）的类型不匹配，包括把列表、记录、选项、主题或回调用作标签或占位符，非 `string` 的 `TextInput` 值、`placeholder` 或 `bind` 目标 `state` 字段，动作块参数个数与期望回调类型不符（包括 `on_change`、`on_submit` 与生命周期钩子），转发的回调 `prop` 签名不匹配，或向回调 `prop` 传入非回调值 |
 | `field.initializer` | 既无类型又无初始化表达式的 `prop`/`state`，类型没有默认值（如 `theme` 或含必填字段的记录）且缺少默认值/初始化表达式的 `state` 或 `context`，或缺少初始化表达式的 `derived` |
 | `prop.missing` | 组件调用省略了既无初始化表达式又无类型默认值的 `prop`（每个缺失 `prop` 报一次） |
 | `record.field` | 记录构造或 `with` 中缺少必填字段或出现未知字段，或 `.name` 不是该值的字段 |

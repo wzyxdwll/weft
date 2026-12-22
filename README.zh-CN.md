@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-> **实验性原型 · M0–M3c**　桌面 GPU 示例包含双文件计数器、三文件清单应用，以及基于实验性 `weft-host` 嵌入 crate 托管的持久化双文件 Todo 应用。M3a 新增带 `prop`、回调与插槽的组件组合、`if`/`else` 与带键 `for` 控制流、记录与列表、上下文、生命周期钩子及表达式运算符；M3b 新增 `option<T>` 可选值、支持宽度感知文本换行的弹性尺寸，以及带响应式主题成员的主题令牌；M3c 新增焦点与键盘激活、支持 IME preedit/commit 的单行 `TextInput`、支持裁剪与滚轮滚动的 `ScrollView`，以及带宿主事件和异步宿主数据桥的实验性 `weft-host` 嵌入 crate。编译器校验模块图、解析样式继承与模块导入并产出可执行程序，无窗口引擎用带作用域的 Signals 和 Taffy 求值构帧，Vello 负责绘制原生窗口。
+> **实验性原型 · M0–M3c**　桌面 GPU 示例包含双文件计数器、三文件清单应用，以及基于实验性 `weft-host` 嵌入 crate 托管的持久化双文件 Todo 应用。M3a 新增带 `prop`、回调与插槽的组件组合、`if`/`else` 与带键 `for` 控制流、记录与列表、上下文、生命周期钩子及表达式运算符；M3b 新增 `option<T>` 可选值、支持宽度感知文本换行的弹性尺寸，以及带响应式主题成员的主题令牌；M3c 新增焦点与键盘激活、支持 IME preedit/commit 的单行 `TextInput`、支持裁剪与滚轮滚动的 `ScrollView`，以及带宿主事件和异步宿主数据桥的实验性 `weft-host` 嵌入 crate。M4 的首个工作包新增条件表达式与条件 `.use(...)` 样式。编译器校验模块图、解析样式继承与模块导入并产出可执行程序，无窗口引擎用带作用域的 Signals 和 Taffy 求值构帧，Vello 负责绘制原生窗口。
 
 **Weft** 是一个采用 **MIT OR Apache-2.0** 彻底开源的项目，使用 **Rust** 构建 **GPU 优先的声明式 UI 框架** 与专属 **`.wf` UI 语言**，长期面向桌面生产力工具、数据密集型软件与多端跨平台应用。
 
@@ -49,7 +49,7 @@ Todo 示例将 [examples/todo/app.wf](examples/todo/app.wf)、[examples/todo/sty
 
 **当前范围**
 
-- 支持 `Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView` 六个内置元素。每次重绘读取已拍平的样式和响应式值，重建 Taffy 布局树和显示列表。
+- 支持 `Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView` 六个内置元素。每次重绘读取解析后的样式和响应式值，重建 Taffy 布局树和显示列表。
 - M2a 与 M2b 的实现均已通过 Windows、Ubuntu、macOS 及 Rust 1.89 MSRV CI。计数器与清单示例的原生 GPU 均在 Windows x64 本地验证。[M2a CI](https://github.com/wzyxdwll/weft/actions/runs/46645702839) · [M2b CI](https://github.com/wzyxdwll/weft/actions/runs/46647043561)
 - 在 `weft dev` 中点击 +1，再修改 `styles.wf` 的卡片背景，窗口会带着当前计数重绘。保存无效样式时，终端会报告文件位置，按钮仍可操作。M2.5 在不改变语言与视觉表现的前提下，将执行迁至经校验的可执行程序和无窗口 `weft-engine` crate；M3a 新增了组件组合、插槽、控制流、记录、列表、回调、上下文与生命周期钩子，M3b 新增了 `option<T>` 可选值、带宽度感知文本换行的弹性尺寸和主题令牌，M3c 新增了焦点与键盘激活、支持 IME preedit/commit 的 `TextInput`、支持裁剪与滚轮滚动的 `ScrollView`，以及带宿主事件和异步宿主数据桥的实验性 `weft-host` 嵌入 crate。详见[路线图](ROADMAP.zh-CN.md)。
 
@@ -85,7 +85,7 @@ cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf --node 'view[
 
 ## 计数器的样式与模块
 
-命名参数提供基础值。样式块内的 `use:`、元素上的 `.use(...)` 和单个修饰符都在书写位置生效。每个属性最后一次写入的值决定结果。示例中的 Reset 继承普通按钮的字号、圆角和悬停色，再单独覆盖背景色。完整属性表、参数范围和路径规则见 [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md)。
+命名参数提供基础值。样式块内的 `use:`、元素上的 `.use(...)` 和单个修饰符都在书写位置生效。每个属性最后一次写入的值决定结果。`.use(if cond { a } else { b })` 按状态选择命名样式（[RFC 0012](docs/rfcs/0012-conditional-expressions.md)）。示例中的 Reset 继承普通按钮的字号、圆角和悬停色，再单独覆盖背景色。完整属性表、参数范围和路径规则见 [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md)。
 
 ```weft
 // styles.wf
@@ -164,7 +164,7 @@ weft/
 │   ├── language.md / language.zh-CN.md
 │   ├── threat-model.md / threat-model.zh-CN.md
 │   ├── benchmarks/      # 热重载实测耗时样本
-│   └── rfcs/            # README.md、0000-template.md、RFC 0001–0011
+│   └── rfcs/            # README.md、0000-template.md、RFC 0001–0012
 ├── AGENTS.md            # 人机共享工程规范
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md
