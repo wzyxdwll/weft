@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文**
 
-> **实验性原型 · M0–M3c**　桌面 GPU 示例包含双文件计数器、三文件清单应用，以及基于实验性 `weft-host` 嵌入 crate 托管的持久化双文件 Todo 应用。M3a 新增带 `prop`、回调与插槽的组件组合、`if`/`else` 与带键 `for` 控制流、记录与列表、上下文、生命周期钩子及表达式运算符；M3b 新增 `option<T>` 可选值、支持宽度感知文本换行的弹性尺寸，以及带响应式主题成员的主题令牌；M3c 新增焦点与键盘激活、支持 IME preedit/commit 的单行 `TextInput`、支持裁剪与滚轮滚动的 `ScrollView`，以及带宿主事件和异步宿主数据桥的实验性 `weft-host` 嵌入 crate。M4 的首个工作包新增条件表达式与条件 `.use(...)` 样式。编译器校验模块图、解析样式继承与模块导入并产出可执行程序，无窗口引擎用带作用域的 Signals 和 Taffy 求值构帧，Vello 负责绘制原生窗口。
+> **实验性原型 · M0–M3c**　桌面 GPU 示例包含双文件计数器、三文件清单应用，以及基于实验性 `weft-host` 嵌入 crate 托管的持久化双文件 Todo 应用。M3a 新增带 `prop`、回调与插槽的组件组合、`if`/`else` 与带键 `for` 控制流、记录与列表、上下文、生命周期钩子及表达式运算符；M3b 新增 `option<T>` 可选值、支持宽度感知文本换行的弹性尺寸，以及带响应式主题成员的主题令牌；M3c 新增焦点与键盘激活、支持 IME preedit/commit 的单行 `TextInput`、支持裁剪与滚轮滚动的 `ScrollView`，以及带宿主事件和异步宿主数据桥的实验性 `weft-host` 嵌入 crate。M4 的首个工作包新增条件表达式与条件 `.use(...)` 样式，第二个工作包新增帧耗时记录与无头交互脚本。编译器校验模块图、解析样式继承与模块导入并产出可执行程序，无窗口引擎用带作用域的 Signals 和 Taffy 求值构帧，Vello 负责绘制原生窗口。
 
 **Weft** 是一个采用 **MIT OR Apache-2.0** 彻底开源的项目，使用 **Rust** 构建 **GPU 优先的声明式 UI 框架** 与专属 **`.wf` UI 语言**，长期面向桌面生产力工具、数据密集型软件与多端跨平台应用。
 
@@ -41,11 +41,16 @@ cargo run --locked -p weft-cli -- snapshot examples/checklist/app.wf
 cargo run --locked -p weft-cli -- snapshot examples/todo/app.wf
 cargo run --locked -p weft-cli -- ast examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
+
+# 用交互脚本在无窗口下驱动程序
+cargo run --locked -p weft-cli -- play examples/counter/app.wf examples/counter/app.play
+# 窗口关闭时打印帧耗时（窗口线程上的 CPU 时间）
+cargo run --locked -p weft-cli -- run examples/counter/app.wf --frame-stats
 ```
 
 计数器的视图和点击动作位于 [app.wf](examples/counter/app.wf)，配色、边框和内边距位于 [styles.wf](examples/counter/styles.wf)。清单示例由 [app.wf](examples/checklist/app.wf)、[widgets.wf](examples/checklist/widgets.wf) 和 [styles.wf](examples/checklist/styles.wf) 组成：可尝试勾选、删除和新增任务，点击 `Hide Done` / `Show All` 观察已挂载与已卸载行计数变化，以及点击 `Scope: Work` 切换注入到每一行的上下文标签。还可以点击 `Light Theme` / `Dark Theme` 在不卸载任务行的前提下切换主题，点击任务标题通过 `option` 显示当前选中任务，以及收窄窗口观察长任务标题在行内自动换行。
 
-Todo 示例将 [examples/todo/app.wf](examples/todo/app.wf)、[examples/todo/styles.wf](examples/todo/styles.wf) 与基于实验性 `weft-host` 嵌入 crate（`Program`、`App`、`AppHandle`、`Context`，见 [RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md)）编写的原生 Rust 宿主（[crates/weft-host/examples/todo.rs](crates/weft-host/examples/todo.rs)）配合运行。启动时终端会打印纯文本任务文件路径（默认为 `<temp_dir>/weft-todo.txt`，也可在 `--` 后传入自定义路径），并在后台线程中异步加载与保存任务。可尝试在输入框中键入新任务（含方向键、Home/End、Backspace/Delete 与 IME preedit/commit），按 Enter 或点击 `Add` 添加条目，用 Tab / Shift+Tab 切换焦点并用 Enter 或 Space 激活聚焦按钮，按 Escape 清除焦点（再次按 Escape 关闭窗口），用鼠标滚轮滚动长列表或用 Tab 将视口外条目滚入视口，切换完成状态与 `Light Theme` / `Dark Theme` 主题，然后重启应用验证持久化；传入 `-- --watch` 可在运行时热重载 `.wf` 修改。`check`、`ir`、`snapshot` 和 `run` 会校验入口及其依赖。`ast` 展示指定文件的语法树。
+Todo 示例将 [examples/todo/app.wf](examples/todo/app.wf)、[examples/todo/styles.wf](examples/todo/styles.wf) 与基于实验性 `weft-host` 嵌入 crate（`Program`、`App`、`AppHandle`、`Context`，见 [RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md)）编写的原生 Rust 宿主（[crates/weft-host/examples/todo.rs](crates/weft-host/examples/todo.rs)）配合运行。启动时终端会打印纯文本任务文件路径（默认为 `<temp_dir>/weft-todo.txt`，也可在 `--` 后传入自定义路径），并在后台线程中异步加载与保存任务。可尝试在输入框中键入新任务（含方向键、Home/End、Backspace/Delete 与 IME preedit/commit），按 Enter 或点击 `Add` 添加条目，用 Tab / Shift+Tab 切换焦点并用 Enter 或 Space 激活聚焦按钮，按 Escape 清除焦点（再次按 Escape 关闭窗口），用鼠标滚轮滚动长列表或用 Tab 将视口外条目滚入视口，切换完成状态与 `Light Theme` / `Dark Theme` 主题，然后重启应用验证持久化；传入 `-- --watch` 可在运行时热重载 `.wf` 修改。[demo.wf](examples/todo/demo.wf) 代替 Rust 宿主，使 `weft play` 能针对同一视图运行 [demo.play](examples/todo/demo.play)。`check`、`ir`、`snapshot`、`play` 和 `run` 会校验入口及其依赖。`ast` 展示指定文件的语法树。
 
 **当前范围**
 
@@ -62,6 +67,10 @@ cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf --node 'view[
 ```
 
 第一条命令输出一份 JSON 报告，每条诊断指向所属文件及其 UTF-8 字节区间。第二条列出初始帧中的节点路径、标签和求值后的文字。第三条查询 Reset 按钮。它的常态填充为 `#991b1bff`，悬停填充 `#475569ff` 来自 `styles.wf` 中的 `btn`。快照给出按钮的布局框、内容框和命中框，单位为逻辑像素。传入 `--viewport 480x320` 可检查其他尺寸。详见[机器可读调试输出](docs/architecture.zh-CN.md#机器可读调试输出)。快照不打开窗口也不申请 GPU 设备，它使用与窗口相同的 Parley 文本引擎测量文字，而 `weft-render` 仅在启用 `gpu` feature 时构建该引擎，因此构建 `weft-cli` 仍会编译 GPU 依赖栈。
+
+`weft play <file.wf> <script>` 在无窗口下运行程序并执行脚本中的步骤：指针、按键、IME 与滚轮输入，以及检查文字、焦点、节点和运行时错误的 `expect` 行。与 `weft snapshot` 不同，它会提交帧，因此生命周期钩子会运行。它使用同一个文本引擎，因此尺寸取决于已安装的字体。每个示例的入口旁都有一份脚本（[计数器](examples/counter/app.play)、[清单](examples/checklist/app.play)、[Todo](examples/todo/demo.play)），`cargo test --workspace` 会运行它们。详见 [RFC 0013](docs/rfcs/0013-frame-timing-and-headless-scripts.md)。
+
+`weft run --frame-stats` 与 `weft dev --frame-stats` 在窗口无错误关闭时打印一个按帧阶段给出分位数的 JSON 对象，`weft play --frame-stats` 则把其各阶段的统计加入输出。这些都是窗口线程上的 CPU 时间：提交阶段在命令入队时结束，不测量 GPU 时间。窗口按需重绘，因此两帧之间的间隔并不是帧率。
 
 ---
 
@@ -154,17 +163,17 @@ weft/
 │   ├── weft-lsp/        # 语言服务器分析宿主（stdio 协议层规划于 M10）
 │   ├── weft-engine/     # 无窗口引擎：实例化、求值、构帧、输入提交与热重载
 │   ├── weft-host/       # 实验性嵌入 API、原生窗口/GPU 宿主与开发期监听器（`examples/todo.rs`）
-│   └── weft-cli/        # 基于 `weft-host` 的轻量命令行工具（`run` / `dev` / `check` / `ast` / `ir` / `snapshot`）
+│   └── weft-cli/        # 基于 `weft-host` 的轻量命令行工具（`run` / `dev` / `check` / `ast` / `ir` / `snapshot` / `play`）
 ├── examples/
-│   ├── counter/         # 原生 GPU 计数器（app.wf 和 styles.wf）
-│   ├── checklist/       # 多文件清单示例（app.wf、widgets.wf 和 styles.wf）
-│   └── todo/            # 持久化 Todo 应用（app.wf 和 styles.wf；Rust 宿主位于 crates/weft-host/examples/todo.rs）
+│   ├── counter/         # 原生 GPU 计数器（app.wf、styles.wf 和 app.play）
+│   ├── checklist/       # 多文件清单示例（app.wf、widgets.wf、styles.wf 和 app.play）
+│   └── todo/            # 持久化 Todo 应用（app.wf、styles.wf、demo.wf 和 demo.play；Rust 宿主位于 crates/weft-host/examples/todo.rs）
 ├── docs/
 │   ├── architecture.md / architecture.zh-CN.md
 │   ├── language.md / language.zh-CN.md
 │   ├── threat-model.md / threat-model.zh-CN.md
 │   ├── benchmarks/      # 热重载实测耗时样本
-│   └── rfcs/            # README.md、0000-template.md、RFC 0001–0012
+│   └── rfcs/            # README.md、0000-template.md、RFC 0001–0013
 ├── AGENTS.md            # 人机共享工程规范
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md

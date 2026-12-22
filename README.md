@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **Experimental prototype · M0–M3c**. Desktop GPU examples include a two-file counter, a three-file checklist and a persistent two-file Todo app hosted via the experimental `weft-host` embedding crate. M3a adds components with props, callbacks and slots, `if`/`else` and keyed `for`, records and lists, contexts, lifecycle hooks, and expression operators; M3b adds `option<T>` values, flex sizing with width-aware text wrapping, and theme tokens with a reactive theme member; M3c adds focus and keyboard activation, single-line `TextInput` with IME preedit and commit, `ScrollView` with clipping and wheel scrolling, and the experimental `weft-host` embedding crate with host events and an asynchronous host data bridge. The first M4 work package adds conditional expressions and conditional `.use(...)` styles. The compiler validates the module graph, resolves style inheritance and imports, and produces an executable program; a windowless engine evaluates it with scoped Signals and Taffy, and Vello paints the native window.
+> **Experimental prototype · M0–M3c**. Desktop GPU examples include a two-file counter, a three-file checklist and a persistent two-file Todo app hosted via the experimental `weft-host` embedding crate. M3a adds components with props, callbacks and slots, `if`/`else` and keyed `for`, records and lists, contexts, lifecycle hooks, and expression operators; M3b adds `option<T>` values, flex sizing with width-aware text wrapping, and theme tokens with a reactive theme member; M3c adds focus and keyboard activation, single-line `TextInput` with IME preedit and commit, `ScrollView` with clipping and wheel scrolling, and the experimental `weft-host` embedding crate with host events and an asynchronous host data bridge. The first M4 work package adds conditional expressions and conditional `.use(...)` styles, and the second adds frame timing and headless interaction scripts. The compiler validates the module graph, resolves style inheritance and imports, and produces an executable program; a windowless engine evaluates it with scoped Signals and Taffy, and Vello paints the native window.
 
 **Weft** is an open-source (**MIT OR Apache-2.0**) effort to build a **GPU-first declarative UI framework** and dedicated **`.wf` UI language** in **Rust**, targeting desktop productivity tools, data-intensive software, and cross-platform apps.
 
@@ -41,11 +41,16 @@ cargo run --locked -p weft-cli -- snapshot examples/checklist/app.wf
 cargo run --locked -p weft-cli -- snapshot examples/todo/app.wf
 cargo run --locked -p weft-cli -- ast examples/counter/app.wf
 cargo run --locked -p weft-cli -- ir examples/counter/app.wf
+
+# Drive a program without a window with an interaction script
+cargo run --locked -p weft-cli -- play examples/counter/app.wf examples/counter/app.play
+# Print frame timing (CPU time on the window thread) when the window closes
+cargo run --locked -p weft-cli -- run examples/counter/app.wf --frame-stats
 ```
 
 The counter's view and click actions live in [app.wf](examples/counter/app.wf), with colors, borders and spacing in [styles.wf](examples/counter/styles.wf). The checklist spans [app.wf](examples/checklist/app.wf), [widgets.wf](examples/checklist/widgets.wf) and [styles.wf](examples/checklist/styles.wf): try toggling, removing and adding tasks, clicking `Hide Done` / `Show All` to watch the mounted and unmounted row counters update, and clicking `Scope: Work` to switch the context badge injected into every row. Click `Light Theme` / `Dark Theme` to switch themes without unmounting rows, click a task title to show the selected task through an `option`, and narrow the window to watch long task titles wrap cleanly inside their rows.
 
-The Todo example pairs [examples/todo/app.wf](examples/todo/app.wf) and [examples/todo/styles.wf](examples/todo/styles.wf) with a native Rust host ([crates/weft-host/examples/todo.rs](crates/weft-host/examples/todo.rs)) built on the experimental `weft-host` embedding crate (`Program`, `App`, `AppHandle`, `Context`; see [RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md)). On startup it prints the plain-text tasks file path (defaulting to `<temp_dir>/weft-todo.txt`, or pass a custom path after `--`) and loads and saves tasks asynchronously on background threads. Try typing new tasks (including arrow keys, Home/End, Backspace/Delete and IME preedit/commit), pressing Enter or clicking `Add`, moving focus with Tab / Shift+Tab and activating buttons with Enter or Space, pressing Escape to clear focus (and a second time to close the window), scrolling a long list with the mouse wheel or Tabbing an off-screen item into view, toggling completion, switching between `Light Theme` / `Dark Theme`, and restarting to verify persistence; pass `-- --watch` to hot-reload `.wf` edits while running. `check`, `ir`, `snapshot` and `run` validate the entry and its dependencies. `ast` shows the syntax tree of the named file.
+The Todo example pairs [examples/todo/app.wf](examples/todo/app.wf) and [examples/todo/styles.wf](examples/todo/styles.wf) with a native Rust host ([crates/weft-host/examples/todo.rs](crates/weft-host/examples/todo.rs)) built on the experimental `weft-host` embedding crate (`Program`, `App`, `AppHandle`, `Context`; see [RFC 0010](docs/rfcs/0010-embedding-api-and-host-bridge.md)). On startup it prints the plain-text tasks file path (defaulting to `<temp_dir>/weft-todo.txt`, or pass a custom path after `--`) and loads and saves tasks asynchronously on background threads. Try typing new tasks (including arrow keys, Home/End, Backspace/Delete and IME preedit/commit), pressing Enter or clicking `Add`, moving focus with Tab / Shift+Tab and activating buttons with Enter or Space, pressing Escape to clear focus (and a second time to close the window), scrolling a long list with the mouse wheel or Tabbing an off-screen item into view, toggling completion, switching between `Light Theme` / `Dark Theme`, and restarting to verify persistence; pass `-- --watch` to hot-reload `.wf` edits while running. [demo.wf](examples/todo/demo.wf) stands in for the Rust host, so that `weft play` can run [demo.play](examples/todo/demo.play) against the same view. `check`, `ir`, `snapshot`, `play` and `run` validate the entry and its dependencies. `ast` shows the syntax tree of the named file.
 
 **Current scope**
 
@@ -62,6 +67,10 @@ cargo run --locked -p weft-cli -- snapshot examples/counter/app.wf --node 'view[
 ```
 
 The first command produces one JSON report. Each diagnostic identifies its file and UTF-8 byte range. The second lists the paths, tags and evaluated labels of the initial frame. The third inspects the Reset button. Its normal fill is `#991b1bff` and its hover fill is `#475569ff`, inherited from `btn` in `styles.wf`. The snapshot includes its layout, content and hit rectangles in logical pixels. Pass `--viewport 480x320` to inspect a different size. See the [machine output contract](docs/architecture.md#machine-readable-debug-output). Snapshots open no window and acquire no GPU device. They measure text with the same Parley text engine as the window, which `weft-render` builds only with its `gpu` feature, so building `weft-cli` still compiles the GPU stack.
+
+`weft play <file.wf> <script>` runs a program without a window and performs the steps of a script: pointer, key, IME and wheel input, and `expect` lines that check text, focus, nodes and runtime errors. Unlike `weft snapshot`, it commits its frames, so lifecycle hooks run. It uses the same text engine, so sizes depend on the installed fonts. Each example has a script next to its entry ([counter](examples/counter/app.play), [checklist](examples/checklist/app.play), [Todo](examples/todo/demo.play)), and `cargo test --workspace` runs them. See [RFC 0013](docs/rfcs/0013-frame-timing-and-headless-scripts.md).
+
+`weft run --frame-stats` and `weft dev --frame-stats` print one JSON object with percentiles per frame stage when the window closes without an error, and `weft play --frame-stats` adds the statistics of its stages to its output. These are CPU times on the window thread: submission ends when the commands are queued, and GPU time is not measured. The window redraws on demand, so the interval between two frames is not a frame rate.
 
 ---
 
@@ -154,17 +163,17 @@ weft/
 │   ├── weft-lsp/        # Language server analysis host (transport planned in M10)
 │   ├── weft-engine/     # Windowless engine: instantiation, evaluation, frames, input, reload
 │   ├── weft-host/       # Experimental embedding API, native window/GPU host, dev watcher (`examples/todo.rs`)
-│   └── weft-cli/        # Thin `weft` CLI over `weft-host` (`run`, `dev`, `check`, `ast`, `ir`, `snapshot`)
+│   └── weft-cli/        # Thin `weft` CLI over `weft-host` (`run`, `dev`, `check`, `ast`, `ir`, `snapshot`, `play`)
 ├── examples/
-│   ├── counter/         # Native GPU counter (app.wf and styles.wf)
-│   ├── checklist/       # Multi-file checklist (app.wf, widgets.wf and styles.wf)
-│   └── todo/            # Persistent Todo app (app.wf and styles.wf; Rust host in crates/weft-host/examples/todo.rs)
+│   ├── counter/         # Native GPU counter (app.wf, styles.wf and app.play)
+│   ├── checklist/       # Multi-file checklist (app.wf, widgets.wf, styles.wf and app.play)
+│   └── todo/            # Persistent Todo app (app.wf, styles.wf, demo.wf and demo.play; Rust host in crates/weft-host/examples/todo.rs)
 ├── docs/
 │   ├── architecture.md / architecture.zh-CN.md
 │   ├── language.md / language.zh-CN.md
 │   ├── threat-model.md / threat-model.zh-CN.md
 │   ├── benchmarks/      # Recorded hot-reload timing samples
-│   └── rfcs/            # README.md, 0000-template.md, RFCs 0001–0012
+│   └── rfcs/            # README.md, 0000-template.md, RFCs 0001–0013
 ├── AGENTS.md            # Shared engineering guidelines for AI/human contributors
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md

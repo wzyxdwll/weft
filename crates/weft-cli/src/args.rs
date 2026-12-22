@@ -12,6 +12,13 @@ pub(super) enum Command {
     Run,
     Dev,
     Snapshot,
+    Play,
+}
+
+/// The second file and the repetition of `play`.
+pub(super) struct PlayOptions<'a> {
+    pub script: &'a Path,
+    pub repeat: u64,
 }
 
 pub(super) struct NodeSelector<'a> {
@@ -20,7 +27,7 @@ pub(super) struct NodeSelector<'a> {
 }
 
 impl<'a> NodeSelector<'a> {
-    fn parse(label: &'a str) -> Option<Self> {
+    pub(super) fn parse(label: &'a str) -> Option<Self> {
         let (root, rest) = label.strip_prefix("view[")?.split_once(']')?;
         let index = |s: &str| {
             if s.is_empty()
@@ -56,14 +63,20 @@ pub(super) struct Invocation<'a> {
     pub path: &'a Path,
     pub json: bool,
     pub snapshot: SnapshotOptions<'a>,
+    /// `--frame-stats` of `run`, `dev` and `play`.
+    pub frame_stats: bool,
+    /// `Some` exactly for `play`.
+    pub play: Option<PlayOptions<'a>>,
+}
+
+/// One window or script dimension: finite, above 0 and within the layout limit.
+pub(super) fn dimension(s: &str) -> Option<f32> {
+    let n: f64 = s.parse().ok()?;
+    (n as f32 > 0.0 && n <= MAX_LAYOUT_DIM).then_some(n as f32)
 }
 
 fn viewport(s: &str) -> Option<Size> {
     let (w, h) = s.split_once('x')?;
-    let dimension = |s: &str| {
-        let n: f64 = s.parse().ok()?;
-        (n as f32 > 0.0 && n <= MAX_LAYOUT_DIM).then_some(n as f32)
-    };
     Some(Size {
         width: dimension(w)?,
         height: dimension(h)?,
@@ -81,12 +94,16 @@ pub(super) fn parse(args: &[OsString]) -> Result<Invocation<'_>, String> {
         Some("run") => Command::Run,
         Some("dev") => Command::Dev,
         Some("snapshot") => Command::Snapshot,
+        Some("play") => Command::Play,
         _ => return Err(format!("unknown command `{}`", name.to_string_lossy())),
     };
     let mut path = None;
     let mut snapshot = SnapshotOptions::default();
     let mut format = None;
+    let mut frame_stats = false;
     let mut positional = false;
+    let mut script = None;
+    let mut repeat = None;
     let mut args = tail.iter();
     while let Some(arg) = args.next() {
         if !positional && arg == "--" {
@@ -103,6 +120,20 @@ pub(super) fn parse(args: &[OsString]) -> Result<Invocation<'_>, String> {
                     .ok_or_else(|| format!("expected a UTF-8 value for {key}"))
             };
             match (command, key) {
+                (Command::Run | Command::Dev | Command::Play, "--frame-stats")
+                    if !frame_stats && inline.is_none() =>
+                {
+                    frame_stats = true;
+                }
+                (Command::Play, "--repeat") if repeat.is_none() => {
+                    repeat = Some(
+                        value()?
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|&n| n >= 1)
+                            .ok_or("expected a repeat count of at least 1")?,
+                    );
+                }
                 (Command::Check | Command::Snapshot, "--format") if format.is_none() => {
                     let value = value()?;
                     if !(value == "json" || (value == "text" && command == Command::Check)) {
@@ -131,24 +162,106 @@ pub(super) fn parse(args: &[OsString]) -> Result<Invocation<'_>, String> {
                     ))
                 }
             }
-        } else if path.replace(Path::new(arg)).is_some() {
+        } else if path.is_none() {
+            path = Some(Path::new(arg));
+        } else if command != Command::Play {
             return Err("too many arguments (expected one .wf file)".into());
+        } else if script.replace(Path::new(arg)).is_some() {
+            return Err("too many arguments (expected one .wf file and one script)".into());
         }
     }
     if snapshot.property.is_some() && snapshot.node.is_none() {
         return Err("--explain requires --node".into());
     }
+    let path = path.ok_or("expected a .wf file")?;
+    let play = if command == Command::Play {
+        Some(PlayOptions {
+            script: script.ok_or("expected a script file")?,
+            repeat: repeat.unwrap_or(1),
+        })
+    } else {
+        None
+    };
     Ok(Invocation {
         command,
-        path: path.ok_or("expected a .wf file")?,
-        json: command == Command::Snapshot || format == Some("json"),
+        path,
+        json: matches!(command, Command::Snapshot | Command::Play) || format == Some("json"),
         snapshot,
+        frame_stats,
+        play,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_stats_belongs_to_run_and_dev_once_and_without_a_value() {
+        let parsed = |command: &str| {
+            let args: Vec<_> = command.split(' ').map(OsString::from).collect();
+            parse(&args).map(|invocation| invocation.frame_stats)
+        };
+        for command in [
+            "weft run --frame-stats app.wf",
+            "weft run app.wf --frame-stats",
+            "weft dev app.wf --frame-stats",
+        ] {
+            assert_eq!(parsed(command), Ok(true), "{command}");
+        }
+        assert_eq!(parsed("weft run app.wf"), Ok(false));
+        for command in [
+            "weft run --frame-stats --frame-stats app.wf",
+            "weft run --frame-stats=x app.wf",
+            "weft dev --frame-stats= app.wf",
+            "weft check --frame-stats app.wf",
+            "weft ast --frame-stats app.wf",
+            "weft ir --frame-stats app.wf",
+            "weft snapshot --frame-stats app.wf",
+        ] {
+            assert!(parsed(command).is_err(), "{command}");
+        }
+    }
+
+    #[test]
+    fn play_takes_two_files_and_each_option_once() {
+        let parsed = |command: &str| {
+            let args: Vec<_> = command.split(' ').map(OsString::from).collect();
+            parse(&args).map(|invocation| {
+                let play = invocation.play.expect("play options");
+                (
+                    invocation.path.to_owned(),
+                    play.script.to_owned(),
+                    play.repeat,
+                    invocation.frame_stats,
+                )
+            })
+        };
+        let files = |repeat, stats| Ok(("a.wf".into(), "s".into(), repeat, stats));
+        assert_eq!(parsed("weft play a.wf s"), files(1, false));
+        assert_eq!(
+            parsed("weft play --repeat 3 a.wf --frame-stats s"),
+            files(3, true)
+        );
+        assert_eq!(parsed("weft play a.wf s --repeat=2"), files(2, false));
+        assert_eq!(parsed("weft play -- a.wf s"), files(1, false));
+        for command in [
+            "weft play",
+            "weft play a.wf",
+            "weft play a.wf s t",
+            "weft play a.wf s --repeat",
+            "weft play a.wf s --repeat 0",
+            "weft play a.wf s --repeat -1",
+            "weft play a.wf s --repeat 1.5",
+            "weft play a.wf s --repeat 1 --repeat 1",
+            "weft play a.wf s --frame-stats --frame-stats",
+            "weft play a.wf s --format json",
+            "weft play a.wf s --viewport 3x4",
+            "weft run a.wf --repeat 2",
+        ] {
+            assert!(parsed(command).is_err(), "{command}");
+        }
+    }
 
     #[test]
     fn selectors_and_viewports_fail_before_io_and_options_accept_both_positions() {

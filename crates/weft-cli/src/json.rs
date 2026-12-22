@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Display};
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::Duration;
 
+use weft_host::{FrameStage, FrameStats};
 use weft_syntax::{Diagnostic, Span};
 
 pub(super) const SCHEMA_VERSION: u8 = 1;
@@ -48,6 +50,65 @@ pub(super) fn path_text(path: &Path) -> std::borrow::Cow<'_, str> {
 
 pub(super) fn span_json(span: Span) -> String {
     format!(r#"{{"start":{},"end":{}}}"#, span.start, span.end)
+}
+
+/// The frame statistics of a window run, on one line (RFC 0013 `--frame-stats`).
+pub(super) fn frame_stats(out: &mut impl Write, stats: &FrameStats) -> io::Result<()> {
+    write!(
+        out,
+        r#"{{"schema_version":{SCHEMA_VERSION},"kind":"frame_stats","#
+    )?;
+    frame_stats_fields(out, "window", stats)?;
+    out.write_all(b"}\n")
+}
+
+/// The keys from `source` to `total`, without the surrounding braces.
+pub(super) fn frame_stats_fields(
+    out: &mut impl Write,
+    source: &str,
+    stats: &FrameStats,
+) -> io::Result<()> {
+    const STAGES: [(FrameStage, &str); 8] = [
+        (FrameStage::Prepare, "prepare"),
+        (FrameStage::Layout, "layout"),
+        (FrameStage::Measure, "measure"),
+        (FrameStage::Paint, "paint"),
+        (FrameStage::Acquire, "acquire"),
+        (FrameStage::Encode, "encode"),
+        (FrameStage::Submit, "submit"),
+        (FrameStage::Present, "present"),
+    ];
+    write!(
+        out,
+        r#""source":{},"frames":{},"window":{},"unit":"us","stages":{{"#,
+        Quoted(source),
+        stats.frames(),
+        stats.window()
+    )?;
+    let mut separator = "";
+    for (stage, name) in STAGES {
+        let numbers = summary(|p| stats.percentile(stage, p), || stats.max(stage));
+        if let Some(numbers) = numbers {
+            write!(out, "{separator}{}:{numbers}", Quoted(name))?;
+            separator = ",";
+        }
+    }
+    let total = summary(|p| stats.total_percentile(p), || stats.total_max());
+    write!(out, r#"}},"total":{}"#, total.as_deref().unwrap_or("null"))
+}
+
+/// Percentiles and maximum in whole microseconds, or `None` without a value.
+fn summary(
+    percentile: impl Fn(u8) -> Option<Duration>,
+    max: impl Fn() -> Option<Duration>,
+) -> Option<String> {
+    Some(format!(
+        r#"{{"p50":{},"p95":{},"p99":{},"max":{}}}"#,
+        percentile(50)?.as_micros(),
+        percentile(95)?.as_micros(),
+        percentile(99)?.as_micros(),
+        max()?.as_micros()
+    ))
 }
 
 #[derive(Clone, Copy)]

@@ -7,14 +7,16 @@ use std::fmt;
 use std::io;
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use weft_engine::{
-    drive_window_redraw, FrameCoordinator, HostSetup, ImeEvent, KeyPress, LiveComponent,
-    RedrawHost, ReloadUpdate, RenderStepOutcome, RuntimeError, RuntimeErrorBuffer,
-    RuntimeErrorSink, TextQuery,
+    drive_window_redraw, FrameCoordinator, FrameStage as EngineStage, HostSetup, ImeEvent,
+    KeyPress, LiveComponent, RedrawHost, ReloadUpdate, RenderStepOutcome, RuntimeError,
+    RuntimeErrorBuffer, RuntimeErrorSink, TextQuery,
 };
 use weft_layout::Size;
 use weft_render::{Color, DisplayList, FontWeight, FrameStatus};
@@ -22,11 +24,17 @@ use weft_render::{Color, DisplayList, FontWeight, FrameStatus};
 use crate::dev::{WatchResult, Watcher};
 use crate::queue::{EndOnDrop, SharedState};
 use crate::{
-    panic_payload_to_string, write_default_error, Context, Error, ErrorFlow, Event, Program,
+    panic_payload_to_string, write_default_error, Context, Error, ErrorFlow, Event, FrameRecorder,
+    FrameStage, FrameTiming, Program,
 };
 
 pub(crate) type EventHandler = Box<dyn FnMut(&Event, &mut Context)>;
 pub(crate) type ErrorHandler = Box<dyn FnMut(&Error) -> ErrorFlow>;
+pub(crate) type FrameHandler = Box<dyn FnMut(&FrameTiming)>;
+
+/// The recorder shared with the renderer's observer. Every borrow ends before control leaves the
+/// recorder.
+pub(crate) type SharedRecorder = Rc<RefCell<FrameRecorder>>;
 
 struct ErrorChannel {
     errors: RefCell<Vec<Error>>,
@@ -60,15 +68,34 @@ struct CoreRedrawHost<'a, H> {
     watcher: Option<&'a Watcher>,
     channel: &'a ErrorChannel,
     inner: &'a mut H,
+    recorder: Option<&'a RefCell<FrameRecorder>>,
+    /// The record of the frame that this redraw submitted.
+    timing: Option<FrameTiming>,
+}
+
+impl<H: RedrawHost> CoreRedrawHost<'_, H> {
+    fn record(&self, step: impl FnOnce(&mut FrameRecorder)) {
+        if let Some(recorder) = self.recorder {
+            step(&mut recorder.borrow_mut());
+        }
+    }
+
+    /// Run a text call of the inner host, counted as `measure`.
+    fn measured<T>(&mut self, call: impl FnOnce(&mut H) -> T) -> T {
+        self.record(FrameRecorder::measure_begin);
+        let result = call(self.inner);
+        self.record(FrameRecorder::measure_end);
+        result
+    }
 }
 
 impl<H: RedrawHost> TextQuery for CoreRedrawHost<'_, H> {
     fn line_width(&mut self, text: &str, font_size: f32, weight: FontWeight) -> f32 {
-        self.inner.line_width(text, font_size, weight)
+        self.measured(|inner| inner.line_width(text, font_size, weight))
     }
 
     fn line_caret_x(&mut self, text: &str, font_size: f32, weight: FontWeight, byte: usize) -> f32 {
-        self.inner.line_caret_x(text, font_size, weight, byte)
+        self.measured(|inner| inner.line_caret_x(text, font_size, weight, byte))
     }
 
     fn line_boundary_at(
@@ -78,7 +105,7 @@ impl<H: RedrawHost> TextQuery for CoreRedrawHost<'_, H> {
         weight: FontWeight,
         x: f32,
     ) -> Option<usize> {
-        self.inner.line_boundary_at(text, font_size, weight, x)
+        self.measured(|inner| inner.line_boundary_at(text, font_size, weight, x))
     }
 
     fn line_spans(
@@ -88,12 +115,14 @@ impl<H: RedrawHost> TextQuery for CoreRedrawHost<'_, H> {
         weight: FontWeight,
         range: Range<usize>,
     ) -> Vec<(f32, f32)> {
-        self.inner.line_spans(text, font_size, weight, range)
+        self.measured(|inner| inner.line_spans(text, font_size, weight, range))
     }
 }
 
 impl<H: RedrawHost> RedrawHost for CoreRedrawHost<'_, H> {
     fn take_reload(&mut self) -> Option<ReloadUpdate> {
+        // It can run between painting and presentation.
+        self.record(FrameRecorder::pause);
         if let Some(result) = self.watcher.and_then(Watcher::take) {
             return Some(match result {
                 Ok(revision) => ReloadUpdate::Ready(revision),
@@ -117,7 +146,18 @@ impl<H: RedrawHost> RedrawHost for CoreRedrawHost<'_, H> {
         weight: FontWeight,
         max_width: Option<f32>,
     ) -> Size {
-        self.inner.measure_text(text, font_size, weight, max_width)
+        self.measured(|inner| inner.measure_text(text, font_size, weight, max_width))
+    }
+
+    fn stage_started(&mut self, stage: EngineStage) {
+        self.record(|recorder| {
+            recorder.stage(match stage {
+                EngineStage::Prepare => FrameStage::Prepare,
+                EngineStage::Layout => FrameStage::Layout,
+                EngineStage::Paint => FrameStage::Paint,
+            })
+        });
+        self.inner.stage_started(stage);
     }
 
     fn present_frame(
@@ -126,8 +166,15 @@ impl<H: RedrawHost> RedrawHost for CoreRedrawHost<'_, H> {
         background: Color,
         scale_factor: f64,
     ) -> Result<FrameStatus, String> {
-        self.inner
-            .present_frame(display_list, background, scale_factor)
+        self.record(FrameRecorder::pause);
+        let status = self
+            .inner
+            .present_frame(display_list, background, scale_factor);
+        let submitted = matches!(status, Ok(FrameStatus::Rendered));
+        self.timing = self
+            .recorder
+            .and_then(|recorder| recorder.borrow_mut().finish(submitted));
+        status
     }
 }
 
@@ -180,6 +227,9 @@ pub(crate) struct HostCore {
     end_guard: EndOnDrop,
     event_handlers: HashMap<String, EventHandler>,
     error_handler: Option<ErrorHandler>,
+    frame_handler: Option<FrameHandler>,
+    /// Present exactly when there is a frame handler, so that no clock is read without one.
+    recorder: Option<SharedRecorder>,
     watcher: Option<Watcher>,
     exit_error: Option<Error>,
     #[cfg(test)]
@@ -219,6 +269,8 @@ impl HostCore {
             end_guard,
             event_handlers,
             error_handler,
+            frame_handler: None,
+            recorder: None,
             watcher: None,
             exit_error: None,
             #[cfg(test)]
@@ -233,6 +285,23 @@ impl HostCore {
 
     pub(crate) fn set_watcher(&mut self, watcher: Watcher) {
         self.watcher = Some(watcher);
+    }
+
+    /// Time the submitted frames and report each one to `handler`.
+    pub(crate) fn set_frame_handler(&mut self, handler: FrameHandler) {
+        let origin = Instant::now();
+        self.set_frame_clock(move || origin.elapsed());
+        self.frame_handler = Some(handler);
+    }
+
+    /// Replace the recorder with one that reads `clock`.
+    pub(crate) fn set_frame_clock(&mut self, clock: impl FnMut() -> Duration + 'static) {
+        self.recorder = Some(Rc::new(RefCell::new(FrameRecorder::new(clock))));
+    }
+
+    /// A handle to the recorder for the renderer's observer.
+    pub(crate) fn frame_recorder(&self) -> Option<SharedRecorder> {
+        self.recorder.clone()
     }
 
     pub(crate) fn coordinator(&self) -> &FrameCoordinator {
@@ -288,6 +357,18 @@ impl HostCore {
                 )));
                 return false;
             }
+        }
+        true
+    }
+
+    fn deliver_timing(&mut self, timing: &FrameTiming) -> bool {
+        let Some(handler) = self.frame_handler.as_mut() else {
+            return true;
+        };
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| handler(timing))) {
+            let message = panic_payload_to_string(payload);
+            self.record_error(Error::Fatal(format!("frame handler panicked: {message}")));
+            return false;
         }
         true
     }
@@ -602,21 +683,25 @@ impl HostCore {
         let prev_frame_seq = self.coordinator.submitted_frame_seq();
 
         let channel = ErrorChannel::new();
-        let (outcome, sync_cursor) = {
+        let (outcome, sync_cursor, timing) = {
             let mut redraw_host = CoreRedrawHost {
                 watcher: self.watcher.as_ref(),
                 channel: &channel,
                 inner: host,
+                recorder: self.recorder.as_deref(),
+                timing: None,
             };
             let mut sink = ChannelRuntimeSink(&channel);
-            drive_window_redraw(
+            redraw_host.record(FrameRecorder::begin);
+            let (outcome, sync_cursor) = drive_window_redraw(
                 &mut self.coordinator,
                 scale_factor,
                 phys_width,
                 phys_height,
                 &mut redraw_host,
                 &mut sink,
-            )
+            );
+            (outcome, sync_cursor, redraw_host.timing)
         };
         let frame_submitted = self.coordinator.submitted_frame_seq() != prev_frame_seq;
 
@@ -651,6 +736,13 @@ impl HostCore {
 
         if self.is_exit_requested() {
             return RenderOutcome::Exit;
+        }
+
+        // The frame handler runs before the drain, which then applies what it queued.
+        if let Some(timing) = timing {
+            if !self.deliver_timing(&timing) || self.is_exit_requested() {
+                return RenderOutcome::Exit;
+            }
         }
 
         // Step 4: drain queued host writes outside drive_window_redraw.
@@ -713,6 +805,8 @@ pub(crate) fn delegate_text_queries_through_core_host<H: RedrawHost>(
         watcher: None,
         channel: &channel,
         inner,
+        recorder: None,
+        timing: None,
     };
     let w = host.line_width(text, font_size, weight);
     let cx = host.line_caret_x(text, font_size, weight, byte);

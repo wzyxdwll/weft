@@ -97,11 +97,11 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 
 ### M4 — 完整 2D 视觉管线、媒体、动画与早期帧剖析
 - [x] **条件表达式与条件样式**：`if` 表达式与条件 `.use(...)`，使同一个元素可随状态改变标签与样式并保留焦点（[RFC 0012](docs/rfcs/0012-conditional-expressions.md)）
-- [ ] **视觉特效**：`clip`/`overflow: hidden`、`opacity` 层、线性/径向 `Gradient`、高斯模糊阴影（`draw_blurred_rounded_rect`）与毛玻璃模糊
+- [ ] **视觉特效**：`clip`/`overflow: hidden`、`opacity` 层、线性/径向 `Gradient` 与高斯模糊阴影（`draw_blurred_rounded_rect`）
 - [ ] **媒体与矢量**：PNG / JPEG / WebP 异步解码与 GPU 纹理缓存、SVG 矢量图标
 - [ ] **自定义 `Canvas` 逃生舱**：直接向 `DisplayList` / Vello 路径绘图的 2D 接口（用于图表与节点连线）
 - [ ] **动画系统**：基于 VSync 的 `.animate(duration, easing)` 过渡与物理弹簧动画
-- [ ] **早期性能采集与无头测试框架**：内置轻量帧耗时采集（Layout / Text / Paint / GPU 提交）与可扩展的无头交互测试器，使 M4 起所有帧率验收有数据支撑
+- [x] **早期性能采集与无头测试框架**：内置轻量帧耗时采集（按阶段记录窗口线程上的 CPU 时间，含布局、文本、绘制与队列提交；不测量 GPU 时间）与可扩展的无头交互测试器，使 M4 起所有帧率验收有数据支撑（[RFC 0013](docs/rfcs/0013-frame-timing-and-headless-scripts.md)）
 - [ ] **验收标准**：包含图片卡片、阴影/渐变、SVG、动画与实时 `Canvas` 折线图的演示页，并输出实测帧时间分位数
 
 ### M5 — 完整事件系统、原生中文 IME 与桌面系统集成
@@ -172,3 +172,9 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 - [ ] **原生视图混排（PlatformView）**：在 Weft 场景中嵌入 Android `View` / iOS `UIView`
 - [ ] **构建与真机热重载**：`weft build android / ios`（`.apk`/`.aab`、`.ipa`）与局域网真机 `weft dev`
 - [ ] **验收标准**：同一套 `.wf` + Rust 示例工程在 Windows / macOS / Linux / Android / iOS 五端完成构建、启动及触控/IME/生命周期端到端验收
+
+---
+
+## 未排期
+
+- [ ] **毛玻璃模糊**：移出 M4，因为它需要在两次 Vello 渲染之间增加一个额外的 GPU 通道

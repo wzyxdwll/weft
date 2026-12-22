@@ -212,9 +212,9 @@ For a complete two-file project that imports styles across files, see [examples/
 
 ### Entry Component and Namespaces
 
-`weft run`, `weft dev` and `weft snapshot` execute the first component declared in the entry file. A component may invoke other components declared in the same file or imported as `pub component` (section 8); `weft check` validates all reachable modules and `weft ir` prints entry components followed by transitively called components from other files.
+`weft run`, `weft dev`, `weft snapshot` and `weft play` execute the first component declared in the entry file. A component may invoke other components declared in the same file or imported as `pub component` (section 8); `weft check` validates all reachable modules and `weft ir` prints entry components followed by transitively called components from other files.
 
-`weft check` accepts files without components, such as style-only modules. Running a componentless file with `weft run` prints ``error: no component found in `PATH` `` and exits 1; `weft snapshot` reports `snapshot.component`.
+`weft check` accepts files without components, such as style-only modules. Running a componentless file with `weft run` prints ``error: no component found in `PATH` `` and exits 1; `weft snapshot` reports `snapshot.component`, and `weft play` reports `play.component`.
 
 In one file, components, contexts, records, styles and themes share a single namespace, imported names included. A name declared or imported twice produces `name.duplicate`, except that two styles keep producing `style.duplicate` (section 9). A record cannot take the name of a built-in type (`int`, `float`, `string`, `bool`, `theme`, `list`, `option` or `action`), and a component cannot take the name of a built-in element (`Column`, `Row`, `Text`, `Button`, `TextInput`, `ScrollView`) or `slot`; each produces `name.duplicate` at its name. Field names belong to a separate namespace in each component, so a field may share the name of its component, a context, a record, a style, a theme or `slot`.
 
@@ -1868,7 +1868,7 @@ order.wf:2:24: error[name.undefined]: undefined identifier `base`
 
 If the entry file cannot be read, exceeds 1 MiB or is not valid UTF-8, text commands print ``error: failed to read `PATH`: ...`` and exit 1. JSON output reports `io.entry` instead.
 
-JSON output from `weft check --format json` and `weft snapshot` follows the schema in [Machine-readable debug output](architecture.md#machine-readable-debug-output).
+JSON output from `weft check --format json`, `weft snapshot` and `weft play` follows the schema in [Machine-readable debug output](architecture.md#machine-readable-debug-output).
 
 ### Recovery and Command Requirements
 
@@ -1884,7 +1884,7 @@ Each command places different requirements on the analyzed graph:
 
 - `weft check` analyzes the entire reachable graph and prints every diagnostic.
 - `weft ast` reads only the named file without imports or semantic validation. If the file cannot be read, it reports an entry I/O error; otherwise it prints the recovered syntax tree to stdout. If syntax diagnostics are present, it prints them and exits 1; otherwise it exits 0 even when `weft check` would report semantic errors.
-- `weft ir`, `weft run`, `weft dev` and `weft snapshot` require an error-free reachable graph. On any diagnostic, `weft ir` exits 1 with empty stdout; `weft run` and startup `weft dev` print the diagnostics and exit 1 (after startup, an invalid save in `weft dev` keeps the active generation); `weft snapshot` prints the diagnostics as JSON and exits 1.
+- `weft ir`, `weft run`, `weft dev`, `weft snapshot` and `weft play` require an error-free reachable graph. On any diagnostic, `weft ir` exits 1 with empty stdout; `weft run` and startup `weft dev` print the diagnostics and exit 1 (after startup, an invalid save in `weft dev` keeps the active generation); `weft snapshot` and `weft play` print the diagnostics as JSON and exit 1.
 - The `weft-lsp` analysis host returns diagnostics and completions for partial analysis. `analyze_module`, which inspects a selected dependency within a project, returns no executable program.
 
 ### Diagnostic Codes
@@ -1949,6 +1949,13 @@ Each command places different requirements on the analyzed graph:
 | `snapshot.component` | The entry file has no component (`snapshot`) |
 | `snapshot.node` | A valid `--node` path that names no node (`snapshot`); a malformed path is a usage error |
 | `snapshot.frame` | Evaluation, layout or a frame budget failed while building the snapshot frame |
+| `play.component` | The entry file has no component (`play`) |
+| `play.io` | The script cannot be read or is not UTF-8 |
+| `play.syntax` | A script line that is not a step (scripts are UTF-8 without a BOM) |
+| `play.node` | A pointer or `wheel` target that does not exist, has no visible part, or whose center a rounded corner of a `ScrollView` clips away |
+| `play.expect` | An `expect` step that does not hold, including `expect error` after a step that reported no runtime error |
+| `play.runtime` | A runtime error that the next step does not answer with a matching `expect error`, or a failure to start the program |
+| `play.limit` | A script over 1 MiB, more than 10,000 steps after repetition, or more than 100 frames for one step or for the start |
 
 ### Messages from `run` and `dev`
 

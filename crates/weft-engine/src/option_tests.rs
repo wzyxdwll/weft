@@ -289,7 +289,7 @@ fn some_counts_toward_value_size_and_retained_cell_budgets_and_rebind() {
             true,
             viewport(),
             DEFAULT_MAX_FRAME_TEXT_BYTES,
-            measure,
+            &mut measure,
         )
         .expect("migrate some([1, 2, 3])");
     assert_eq!(cells(&migrated), 4);

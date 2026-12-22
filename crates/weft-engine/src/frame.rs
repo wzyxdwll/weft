@@ -160,6 +160,122 @@ pub(crate) struct PaintedFrame {
     pub(crate) staged_cursor_area: Option<Rect>,
     pub(crate) scroll_views: Vec<CommittedScrollView>,
     pub(crate) scroll_offsets: ScrollOffsetMap,
+    /// The elements in preorder, or nothing when nobody asked for them.
+    pub(crate) nodes: Vec<NodeRecord>,
+}
+
+/// One painted element of a frame, kept for [`crate::FrameCoordinator::node_at`].
+pub(crate) struct NodeRecord {
+    tag: &'static str,
+    /// The painted border box, with the scroll shift.
+    pub(crate) rect: Rect,
+    clips: Option<Arc<[ClipViewport]>>,
+    text: Option<Arc<str>>,
+    pub(crate) focus_index: Option<usize>,
+    children: usize,
+    /// The index after the last descendant.
+    end: usize,
+}
+
+/// Fill in [`NodeRecord::end`]. In reverse preorder, the children of a node are done before it.
+fn close_subtrees(nodes: &mut [NodeRecord]) {
+    for index in (0..nodes.len()).rev() {
+        let mut end = index + 1;
+        for _ in 0..nodes[index].children {
+            end = nodes[end].end;
+        }
+        nodes[index].end = end;
+    }
+}
+
+/// The node at a path of [`PreparedFrame::node_at`] in a preorder list.
+pub(crate) fn record_at<'a>(nodes: &'a [NodeRecord], indices: &[usize]) -> Option<&'a NodeRecord> {
+    let (&last, parents) = indices.split_last()?;
+    // The siblings to search are `first..limit`.
+    let (mut first, mut limit) = (0, nodes.len());
+    let sibling = |mut at: usize, limit: usize, skip: usize| {
+        for _ in 0..skip {
+            if at >= limit {
+                break;
+            }
+            at = nodes[at].end;
+        }
+        (at < limit).then_some(at)
+    };
+    for &index in parents {
+        let at = sibling(first, limit, index)?;
+        (first, limit) = (at + 1, nodes[at].end);
+    }
+    sibling(first, limit, last).map(|at| &nodes[at])
+}
+
+/// The path of the node at `target` of a preorder list.
+pub(crate) fn path_of(nodes: &[NodeRecord], target: usize) -> Option<Vec<usize>> {
+    let mut path = Vec::new();
+    let (mut at, mut sibling) = (0, 0);
+    while at < nodes.len() {
+        if at == target {
+            path.push(sibling);
+            return Some(path);
+        }
+        if target < nodes[at].end {
+            // Descend.
+            path.push(sibling);
+            (at, sibling) = (at + 1, 0);
+        } else {
+            (at, sibling) = (nodes[at].end, sibling + 1);
+        }
+    }
+    None
+}
+
+/// Borrowed read-only view of a node of the last submitted frame, for tools.
+///
+/// Nodes are kept only after [`crate::FrameCoordinator::retain_nodes`].
+#[derive(Clone, Copy)]
+pub struct CommittedNode<'a> {
+    pub(crate) record: &'a NodeRecord,
+}
+
+impl<'a> CommittedNode<'a> {
+    pub(crate) fn new(record: &'a NodeRecord) -> Self {
+        Self { record }
+    }
+
+    /// Element name, such as `Button`.
+    pub fn tag(&self) -> &'static str {
+        self.record.tag
+    }
+
+    /// The label, or the value of an input: what [`PreparedNode::label_text`] returns.
+    pub fn text(&self) -> Option<&'a str> {
+        self.record.text.as_deref()
+    }
+
+    /// The painted rectangle inside a window of size `viewport` and inside the rectangle of every
+    /// enclosing `ScrollView`, or `None` when that part is empty. Rounded corners are not cut off
+    /// here; see [`clips_contain`](Self::clips_contain).
+    pub fn visible_rect(&self, viewport: Size) -> Option<Rect> {
+        let window = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: viewport.width,
+            height: viewport.height,
+        };
+        intersect_with_clips(
+            intersect_rects(self.record.rect, window),
+            self.record.clips.as_deref().unwrap_or(&[]),
+        )
+    }
+
+    /// Whether the point lies inside every enclosing `ScrollView` viewport, with its rounded
+    /// corners: the test that hit testing uses.
+    pub fn clips_contain(&self, x: f32, y: f32) -> bool {
+        self.record
+            .clips
+            .as_deref()
+            .is_none_or(|clips| clips.iter().all(|clip| clip.contains(x, y)))
+    }
 }
 
 /// Logical-pixel outset of the focus ring on every side of the focused border box (RFC 0011).
@@ -1001,6 +1117,8 @@ pub struct PreparedFrame {
     window_background: Rgba8,
     text_bytes: usize,
     text_limit: usize,
+    /// Whether painting records the elements in [`PaintedFrame::nodes`].
+    pub(crate) retain_nodes: bool,
 }
 
 /// Plain-rectangle clip accumulated from enclosing `ScrollView` viewports for a [`PreparedNode`].
@@ -1296,6 +1414,7 @@ impl PreparedFrame {
             scroll_offsets: ScrollOffsetMap::new(),
             text_bytes: self.text_bytes,
             text_limit: self.text_limit,
+            nodes: self.retain_nodes.then(Vec::new),
         };
         let mut stack: Vec<(RenderElement, &LayoutNodeResult)> = self
             .elements
@@ -1336,7 +1455,10 @@ impl PreparedFrame {
                 &mut pop_clips_at,
             )?;
         }
+        let mut nodes = paint_state.nodes.unwrap_or_default();
+        close_subtrees(&mut nodes);
         Ok(PaintedFrame {
+            nodes,
             display_list: paint_state.display_list,
             hit_buttons: paint_state.hit_buttons,
             focus_order: paint_state.focus_order,
@@ -1602,30 +1724,56 @@ where
     }
 }
 
+/// An engine stage of a frame (RFC 0013 Stages). The engine reads no clock: it only tells the
+/// redraw host when a stage begins, see [`crate::RedrawHost::stage_started`].
+///
+/// Text measurement is no engine stage: every text call goes through the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStage {
+    /// Reload migration, evaluation, the instance tree and the element tree.
+    Prepare,
+    /// Flexbox computation.
+    Layout,
+    /// Everything from the end of layout to the finished paint list, including hover lookup, the
+    /// hit map and the focus order.
+    Paint,
+}
+
+/// What frame preparation needs from its host: text measurement and the stage notices.
+///
+/// A measurement closure is a host that ignores the notices.
+pub(crate) trait PrepareHost {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        max_width: Option<f32>,
+    ) -> Size;
+
+    fn stage_started(&mut self, _stage: FrameStage) {}
+}
+
+impl<M> PrepareHost for M
+where
+    M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
+{
+    fn measure_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        weight: FontWeight,
+        max_width: Option<f32>,
+    ) -> Size {
+        self(text, font_size, weight, max_width)
+    }
+}
+
 pub fn prepare_frame<M>(
     component: &mut LiveComponent,
     viewport: Size,
     max_frame_text_bytes: usize,
-    measure_text: M,
-) -> Result<PreparedFrame, String>
-where
-    M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
-{
-    prepare_frame_with_migration(
-        component,
-        viewport,
-        max_frame_text_bytes,
-        measure_text,
-        None,
-    )
-}
-
-pub(crate) fn prepare_frame_with_migration<M>(
-    component: &mut LiveComponent,
-    viewport: Size,
-    max_frame_text_bytes: usize,
     mut measure_text: M,
-    migration: Option<&mut MigrationContext<'_>>,
 ) -> Result<PreparedFrame, String>
 where
     M: FnMut(&str, f32, FontWeight, Option<f32>) -> Size,
@@ -1635,15 +1783,15 @@ where
         viewport,
         max_frame_text_bytes,
         &mut measure_text,
-        migration,
+        None,
     )
 }
 
-fn prepare_frame_dyn(
+pub(crate) fn prepare_frame_dyn(
     component: &mut LiveComponent,
     viewport: Size,
     max_frame_text_bytes: usize,
-    measure_text: &mut MeasureTextFn<'_>,
+    host: &mut dyn PrepareHost,
     migration: Option<&mut MigrationContext<'_>>,
 ) -> Result<PreparedFrame, String> {
     component.open_preparation();
@@ -1664,6 +1812,9 @@ fn prepare_frame_dyn(
         let window_background = root_theme_values.window_bg;
         let mut active_themes = HashMap::new();
         active_themes.insert(InstanceId::ROOT, (window_theme.clone(), root_theme_values));
+        let mut measure = |text: &str, size: f32, weight: FontWeight, max_width: Option<f32>| {
+            host.measure_text(text, size, weight, max_width)
+        };
         let mut builder = FrameBuilder {
             live: component,
             migration,
@@ -1675,7 +1826,7 @@ fn prepare_frame_dyn(
             text_bytes: 0,
             text_limit: max_frame_text_bytes,
             labels: Vec::new(),
-            measure: measure_text,
+            measure: &mut measure,
         };
         let (root_children_specs, root_children_elems) = builder.build(&program)?;
         let text_bytes = builder.text_bytes;
@@ -1695,12 +1846,18 @@ fn prepare_frame_dyn(
             children: root_children_specs,
         };
 
+        host.stage_started(FrameStage::Layout);
+        let mut measure = |text: &str, size: f32, weight: FontWeight, max_width: Option<f32>| {
+            host.measure_text(text, size, weight, max_width)
+        };
         let layout_result = compute_layout(&viewport_spec, viewport, |id, width| {
-            height_cache.measure_height(id, width, measure_text)
+            height_cache.measure_height(id, width, &mut measure)
         })?;
         height_cache.finish()?;
+        host.stage_started(FrameStage::Paint);
 
         Ok(PreparedFrame {
+            retain_nodes: false,
             elements: root_children_elems,
             spec: viewport_spec,
             layout: layout_result,
@@ -2633,6 +2790,8 @@ struct PaintState {
     scroll_offsets: ScrollOffsetMap,
     text_bytes: usize,
     text_limit: usize,
+    /// `Some` when the elements are recorded.
+    nodes: Option<Vec<NodeRecord>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2673,6 +2832,30 @@ fn emit_element<'a>(
     let label_color = elem.label_color();
     let node = elem.node_id;
     let scroll_view = elem.scroll_view;
+    if let Some(nodes) = state.nodes.as_mut() {
+        // An interactive element is the next entry of the focus order.
+        let next_focus = state.focus_order.len();
+        let (text, focus_index, children) = match &elem.content {
+            RenderContent::Children(children) => (None, None, children.len()),
+            RenderContent::Label { text, button, .. } => (
+                Some(Arc::clone(text)),
+                button.as_ref().map(|_| next_focus),
+                0,
+            ),
+            RenderContent::TextInput { value, .. } => {
+                (Some(Arc::clone(value)), Some(next_focus), 0)
+            }
+        };
+        nodes.push(NodeRecord {
+            tag: elem.tag,
+            rect,
+            clips: state.current_clips.clone(),
+            text,
+            focus_index,
+            children,
+            end: 0,
+        });
+    }
     match elem.content {
         RenderContent::Children(children) => {
             state.display_list.paint_box(rect, radius, bg, border);

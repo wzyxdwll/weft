@@ -97,11 +97,11 @@ All five items are implemented and pass the local validation matrix on Windows x
 
 ### M4 — 2D Visual Pipeline, Media, Animation & Early Frame Telemetry
 - [x] **Conditional Expressions & Styles**: `if` expressions and conditional `.use(...)`, so one element can change its label and style with state and keep focus ([RFC 0012](docs/rfcs/0012-conditional-expressions.md))
-- [ ] **Visual Effects**: `clip` / `overflow: hidden`, `opacity` layers, linear/radial `Gradient`, Gaussian box shadows (`draw_blurred_rounded_rect`), and Backdrop Blur
+- [ ] **Visual Effects**: `clip` / `overflow: hidden`, `opacity` layers, linear/radial `Gradient`, and Gaussian box shadows (`draw_blurred_rounded_rect`)
 - [ ] **Media & Vector Assets**: Async PNG / JPEG / WebP decoding with GPU texture caching and SVG vector icons
 - [ ] **Custom `Canvas` Escape Hatch**: Direct 2D vector drawing API into `DisplayList` / Vello paths for charts and node graphs
 - [ ] **Animation**: VSync-driven `.animate(duration, easing)` transitions and spring physics
-- [ ] **Early Telemetry & Headless Harness**: Lightweight frame-timing instrumentation (Layout / Text / Paint / GPU submit timings) and an expandable headless interaction test runner so frame-rate claims can actually be measured from M4 onward
+- [x] **Early Telemetry & Headless Harness**: Lightweight frame-timing instrumentation (CPU time on the window thread per stage, including layout, text, paint and queue submission; GPU time is not measured) and an expandable headless interaction test runner so frame-rate claims can actually be measured from M4 onward ([RFC 0013](docs/rfcs/0013-frame-timing-and-headless-scripts.md))
 - [ ] **Definition of Done**: Showcase with images, shadows/gradients, SVG icons, transitions, and a real-time `Canvas` line chart with recorded frame-time percentiles
 
 ### M5 — Complete Event System, Native CJK IME & Desktop Integration
@@ -172,3 +172,9 @@ All five items are implemented and pass the local validation matrix on Windows x
 - [ ] **Native Platform Views**: Inline embedding of Android `View` / iOS `UIView` inside Weft scenes
 - [ ] **Mobile Build & Device Hot Reload**: `weft build android / ios` (`.apk`/`.aab` and `.ipa`) plus LAN `weft dev` hot reload
 - [ ] **Definition of Done**: A single `.wf` + Rust sample app builds, launches, and passes end-to-end touch/IME/lifecycle checks across Windows, macOS, Linux, Android, and iOS
+
+---
+
+## Unscheduled
+
+- [ ] **Backdrop Blur**: moved out of M4 because it needs an extra GPU pass between two Vello renders

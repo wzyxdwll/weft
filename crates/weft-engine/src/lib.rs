@@ -43,11 +43,15 @@ mod host_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
+mod node_tests;
+#[cfg(test)]
 mod option_tests;
 #[cfg(test)]
 mod reload_tests;
 #[cfg(test)]
 mod scroll_view_tests;
+#[cfg(test)]
+mod stage_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -62,13 +66,14 @@ mod theme_tests;
 use std::io::{self, Write};
 
 pub use coordinator::{
-    drive_window_redraw, AppExit, FrameCoordinator, RedrawHost, RenderStepOutcome,
+    drive_viewport_redraw, drive_window_redraw, AppExit, FrameCoordinator, RedrawHost,
+    RenderStepOutcome,
 };
 #[cfg(feature = "test-support")]
 pub use frame::{build_frame, HitButton};
 pub use frame::{
-    prepare_frame, PreparedFrame, PreparedNode, ResolvedBorder, ResolvedNodeStyle,
-    DEFAULT_MAX_FRAME_TEXT_BYTES,
+    prepare_frame, CommittedNode, FrameStage, PreparedFrame, PreparedNode, ResolvedBorder,
+    ResolvedNodeStyle, DEFAULT_MAX_FRAME_TEXT_BYTES,
 };
 pub use host::{
     check_host_binding, check_host_write, release_host_value, release_host_write, HostError,

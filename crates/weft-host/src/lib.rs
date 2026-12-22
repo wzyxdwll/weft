@@ -89,8 +89,11 @@ mod core;
 mod dev;
 mod diagnostics;
 mod queue;
+mod timing;
 mod window;
 
+#[cfg(test)]
+mod frame_tests;
 #[cfg(test)]
 mod host_tests;
 #[cfg(test)]
@@ -123,12 +126,15 @@ pub use crate::queue::{
     AppHandle, Context, MAX_QUEUED_CALLS, MAX_QUEUED_ENTRIES, MAX_QUEUED_STRING_BYTES,
 };
 #[doc(hidden)]
+pub use crate::timing::FrameRecorder;
+pub use crate::timing::{FrameStage, FrameStats, FrameTiming};
+#[doc(hidden)]
 pub use crate::window::run_guarded_startup_sequence;
 pub use crate::window::DEFAULT_INNER_SIZE;
 
 #[cfg(test)]
 use crate::core::HostCore;
-use crate::core::{ErrorHandler, EventHandler};
+use crate::core::{ErrorHandler, EventHandler, FrameHandler};
 use crate::dev::ProjectWatch;
 use crate::queue::{EndOnDrop, InitialValues, SharedState};
 use crate::window::run_app_window;
@@ -319,6 +325,7 @@ pub struct App {
     event_handlers: HashMap<String, EventHandler>,
     bound_callbacks: Vec<String>,
     error_handler: Option<ErrorHandler>,
+    frame_handler: Option<FrameHandler>,
     watch_sources: bool,
     exit_on_escape: bool,
     custom_title: Option<String>,
@@ -342,6 +349,7 @@ impl App {
             event_handlers: HashMap::new(),
             bound_callbacks: Vec::new(),
             error_handler: None,
+            frame_handler: None,
             watch_sources: false,
             exit_on_escape: false,
             custom_title: None,
@@ -404,6 +412,20 @@ impl App {
         self.error_handler = Some(Box::new(handler));
     }
 
+    /// Install a handler that receives the timing of every submitted frame (RFC 0013).
+    ///
+    /// The handler runs on the window thread after the frame is presented and its events and
+    /// errors are delivered, and not when one of those ends the app. Its own time belongs to no
+    /// record. It receives no [`Context`], so it cannot write props directly; it can use an
+    /// [`AppHandle`]. A second call replaces the first handler. A panic in it ends the app like a
+    /// panic in an event handler.
+    ///
+    /// The times are CPU time on the window thread, not GPU time. Without a handler no clock is
+    /// read.
+    pub fn on_frame(&mut self, handler: impl FnMut(&FrameTiming) + 'static) {
+        self.frame_handler = Some(Box::new(handler));
+    }
+
     /// Enable the development file watcher so edits to the entry file or its imports reload live.
     pub fn watch_sources(&mut self) {
         self.watch_sources = true;
@@ -448,6 +470,7 @@ impl App {
             self.end_guard,
             self.event_handlers,
             self.error_handler,
+            self.frame_handler,
             self.custom_title,
             self.inner_size,
             self.exit_on_escape,
@@ -468,7 +491,7 @@ impl App {
             values: self.initial_values.take_all(),
             bindings: self.bound_callbacks,
         };
-        let core = HostCore::start(
+        let mut core = HostCore::start(
             self.program,
             setup,
             self.watch_sources,
@@ -478,6 +501,9 @@ impl App {
             self.error_handler,
             default_error_sink,
         )?;
+        if let Some(handler) = self.frame_handler {
+            core.set_frame_handler(handler);
+        }
         Ok((core, watch))
     }
 }

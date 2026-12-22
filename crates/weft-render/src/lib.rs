@@ -1503,6 +1503,28 @@ impl ReconfigureBackend for WgpuSurfaceReconfigureBackend<'_> {
     }
 }
 
+/// A stage of [`GpuWindowRenderer::render_frame`], reported to its observer as it begins
+/// (RFC 0013 Stages). The renderer reads no clock.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderStage {
+    /// Reconfiguring the surface and acquiring its texture.
+    Acquire,
+    /// Turning the paint list into a Vello scene.
+    Encode,
+    /// `render_to_texture`, the blit and the queue submission.
+    Submit,
+    /// Presenting the texture.
+    Present,
+}
+
+#[cfg(feature = "gpu")]
+fn notify_stage(observer: &mut Option<&mut dyn FnMut(RenderStage)>, stage: RenderStage) {
+    if let Some(observer) = observer {
+        observer(stage);
+    }
+}
+
 /// Native GPU window renderer backed by `wgpu` + `vello` compute shaders.
 #[cfg(feature = "gpu")]
 pub struct GpuWindowRenderer {
@@ -1986,12 +2008,15 @@ impl GpuWindowRenderer {
         Ok(())
     }
 
+    /// Render and present `display_list`. `observer` is told when each [`RenderStage`] begins;
+    /// an early return just stops calling it.
     pub fn render_frame(
         &mut self,
         display_list: &DisplayList,
         text_engine: &mut TextEngine,
         background: Color,
         scale_factor: f64,
+        mut observer: Option<&mut dyn FnMut(RenderStage)>,
     ) -> Result<FrameStatus, String> {
         let size = self.window.inner_size();
         let (device_lost, uncaptured) = self.check_health_snapshot()?;
@@ -2023,6 +2048,7 @@ impl GpuWindowRenderer {
                 gpu: &self.gpu,
                 surface,
             };
+            notify_stage(&mut observer, RenderStage::Acquire);
             drive_surface_reconfigure(
                 &mut backend,
                 size.width,
@@ -2119,8 +2145,10 @@ impl GpuWindowRenderer {
             }
         };
 
+        notify_stage(&mut observer, RenderStage::Encode);
         self.scene.reset();
         encode_display_list(&mut self.scene, text_engine, display_list, scale_factor);
+        notify_stage(&mut observer, RenderStage::Submit);
 
         let surface = self.surface.as_ref().expect("surface present");
         let width = surface.config.width;
@@ -2157,6 +2185,7 @@ impl GpuWindowRenderer {
             &frame_view,
         );
         self.gpu.queue.submit([encoder.finish()]);
+        notify_stage(&mut observer, RenderStage::Present);
         self.window.pre_present_notify();
         self.gpu.queue.present(surface_texture);
 
