@@ -15,7 +15,10 @@ use weft_syntax::{BinOp, CompareOp, FieldKind, LogicOp, Rgba8, Span, UnaryOp};
 
 use crate::theme::{ThemeToken, ThemeTokenValue, ThemeValues};
 use crate::types::{RecordId, TypeTable};
-use crate::{Border, BuiltinElement, StyleColor, StyleNumber, StyleWeight, ValueType};
+use crate::{
+    Border, BuiltinElement, ResolvedStyle, StyleColor, StyleLength, StyleNumber, StyleWeight,
+    ValueType,
+};
 
 /// Dense identifier for a context declaration, valid only within the one [`ExecutableProgram`]
 /// that issued it.
@@ -510,7 +513,7 @@ pub enum NodeLength {
 }
 
 /// Final resolved style slots for one [`ViewNode`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct NodeStyle {
     padding_x: Option<NodeLength>,
     padding_y: Option<NodeLength>,
@@ -571,6 +574,136 @@ impl NodeStyle {
             min_height,
             max_height,
         }
+    }
+
+    pub(crate) fn from_static(style: ResolvedStyle) -> Self {
+        let map = |slot: Option<StyleLength>| match slot {
+            None => None,
+            Some(StyleLength::Px(px)) => Some(NodeLength::Px(px)),
+            Some(StyleLength::Token(token)) => Some(NodeLength::Token(token)),
+            Some(StyleLength::Argument(_)) => {
+                unreachable!("static style layers cannot carry named argument lengths")
+            }
+        };
+        let ResolvedStyle {
+            padding_x,
+            padding_y,
+            width,
+            height,
+            bg,
+            hover_bg,
+            radius,
+            border,
+            size,
+            weight,
+            color,
+            grow,
+            shrink,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
+        } = style;
+        Self::new(
+            map(padding_x),
+            map(padding_y),
+            map(width),
+            map(height),
+            bg,
+            hover_bg,
+            radius,
+            border,
+            map(size),
+            weight,
+            color,
+            grow,
+            shrink,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
+        )
+    }
+
+    /// Overlay every `Some` slot of `next` onto `self`, matching `ResolvedStyle::overlay` slot
+    /// for slot.
+    pub fn overlay(&mut self, next: Self) {
+        let Self {
+            padding_x,
+            padding_y,
+            width,
+            height,
+            bg,
+            hover_bg,
+            radius,
+            border,
+            size,
+            weight,
+            color,
+            grow,
+            shrink,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
+        } = next;
+        self.padding_x = padding_x.or(self.padding_x);
+        self.padding_y = padding_y.or(self.padding_y);
+        self.width = width.or(self.width);
+        self.height = height.or(self.height);
+        self.bg = bg.or(self.bg);
+        self.hover_bg = hover_bg.or(self.hover_bg);
+        self.radius = radius.or(self.radius);
+        self.border = border.or(self.border);
+        self.size = size.or(self.size);
+        self.weight = weight.or(self.weight);
+        self.color = color.or(self.color);
+        self.grow = grow.or(self.grow);
+        self.shrink = shrink.or(self.shrink);
+        self.min_width = min_width.or(self.min_width);
+        self.max_width = max_width.or(self.max_width);
+        self.min_height = min_height.or(self.min_height);
+        self.max_height = max_height.or(self.max_height);
+    }
+
+    /// Returns `true` when every style slot is `None`.
+    pub const fn is_empty(&self) -> bool {
+        let Self {
+            padding_x,
+            padding_y,
+            width,
+            height,
+            bg,
+            hover_bg,
+            radius,
+            border,
+            size,
+            weight,
+            color,
+            grow,
+            shrink,
+            min_width,
+            max_width,
+            min_height,
+            max_height,
+        } = *self;
+        padding_x.is_none()
+            && padding_y.is_none()
+            && width.is_none()
+            && height.is_none()
+            && bg.is_none()
+            && hover_bg.is_none()
+            && radius.is_none()
+            && border.is_none()
+            && size.is_none()
+            && weight.is_none()
+            && color.is_none()
+            && grow.is_none()
+            && shrink.is_none()
+            && min_width.is_none()
+            && max_width.is_none()
+            && min_height.is_none()
+            && max_height.is_none()
     }
 
     pub const fn padding_x(&self) -> Option<NodeLength> {
@@ -728,6 +861,51 @@ impl TypedExpr {
     }
 }
 
+/// One `if` or `else if` branch of a conditional expression ([`TypedIfExpr`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedIfBranch {
+    condition: TypedExpr,
+    value: TypedExpr,
+}
+
+impl TypedIfBranch {
+    pub(crate) const fn new(condition: TypedExpr, value: TypedExpr) -> Self {
+        Self { condition, value }
+    }
+
+    pub const fn condition(&self) -> &TypedExpr {
+        &self.condition
+    }
+
+    pub const fn value(&self) -> &TypedExpr {
+        &self.value
+    }
+}
+
+/// Flat representation of a conditional expression, boxed in [`TypedExprKind`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedIfExpr {
+    branches: Vec<TypedIfBranch>,
+    else_value: TypedExpr,
+}
+
+impl TypedIfExpr {
+    pub(crate) const fn new(branches: Vec<TypedIfBranch>, else_value: TypedExpr) -> Self {
+        Self {
+            branches,
+            else_value,
+        }
+    }
+
+    pub fn branches(&self) -> &[TypedIfBranch] {
+        &self.branches
+    }
+
+    pub const fn else_value(&self) -> &TypedExpr {
+        &self.else_value
+    }
+}
+
 /// Kind of a resolved [`TypedExpr`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedExprKind {
@@ -815,6 +993,10 @@ pub enum TypedExprKind {
         option: Box<TypedExpr>,
         default: Box<TypedExpr>,
     },
+    /// `if cond { value } { else if cond { value } } else { value }`.
+    /// Every value already has the conditional's result type; `int` values in a `float`
+    /// conditional are wrapped in [`TypedExprKind::IntToFloat`].
+    If(Box<TypedIfExpr>),
 }
 
 /// One state-field assignment inside an [`Action`].
@@ -989,12 +1171,71 @@ impl Action {
     }
 }
 
+/// One `if` or `else if` branch of a conditional [`StyleLayer`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleBranch {
+    condition: TypedExpr,
+    style: NodeStyle,
+}
+
+impl StyleBranch {
+    pub(crate) const fn new(condition: TypedExpr, style: NodeStyle) -> Self {
+        Self { condition, style }
+    }
+
+    pub const fn condition(&self) -> &TypedExpr {
+        &self.condition
+    }
+
+    pub const fn style(&self) -> &NodeStyle {
+        &self.style
+    }
+}
+
+/// One conditional `.use(if ...)` modifier on an [`ElementViewNode`], paired with the flattened
+/// slots of the unconditional modifiers that follow it up to the next conditional modifier.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleLayer {
+    branches: Vec<StyleBranch>,
+    else_style: Option<NodeStyle>,
+    after: NodeStyle,
+}
+
+impl StyleLayer {
+    pub(crate) const fn new(
+        branches: Vec<StyleBranch>,
+        else_style: Option<NodeStyle>,
+        after: NodeStyle,
+    ) -> Self {
+        Self {
+            branches,
+            else_style,
+            after,
+        }
+    }
+
+    pub fn branches(&self) -> &[StyleBranch] {
+        &self.branches
+    }
+
+    pub const fn else_style(&self) -> Option<&NodeStyle> {
+        self.else_style.as_ref()
+    }
+
+    /// Flattened slots of unconditional modifiers between this conditional modifier and the next
+    /// (or the end of the element's modifier list).
+    pub const fn after(&self) -> &NodeStyle {
+        &self.after
+    }
+}
+
 /// Lowered built-in UI element node (`Column`, `Row`, `Text`, `Button`, `TextInput`, or `ScrollView`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElementViewNode {
     element: BuiltinElement,
     selector: String,
     style: NodeStyle,
+    style_layers: Vec<StyleLayer>,
     align: Option<Align>,
     gap: Option<TypedExpr>,
     label: Option<TypedExpr>,
@@ -1013,6 +1254,7 @@ impl ElementViewNode {
         element: BuiltinElement,
         selector: String,
         style: NodeStyle,
+        style_layers: Vec<StyleLayer>,
         align: Option<Align>,
         gap: Option<TypedExpr>,
         label: Option<TypedExpr>,
@@ -1028,6 +1270,7 @@ impl ElementViewNode {
             element,
             selector,
             style,
+            style_layers,
             align,
             gap,
             label,
@@ -1052,6 +1295,11 @@ impl ElementViewNode {
 
     pub const fn style(&self) -> &NodeStyle {
         &self.style
+    }
+
+    /// Ordered conditional `.use(...)` layers applied on top of [`Self::style`].
+    pub fn style_layers(&self) -> &[StyleLayer] {
+        &self.style_layers
     }
 
     pub const fn align(&self) -> Option<Align> {
@@ -2116,6 +2364,21 @@ fn write_typed_expr(
             write_typed_expr(f, types, default)?;
             f.write_str(")")?;
         }
+        TypedExprKind::If(if_expr) => {
+            f.write_str("(if ")?;
+            for (idx, branch) in if_expr.branches().iter().enumerate() {
+                if idx > 0 {
+                    f.write_str(" else if ")?;
+                }
+                write_typed_expr(f, types, branch.condition())?;
+                f.write_str(" { ")?;
+                write_typed_expr(f, types, branch.value())?;
+                f.write_str(" }")?;
+            }
+            f.write_str(" else { ")?;
+            write_typed_expr(f, types, if_expr.else_value())?;
+            f.write_str(" })")?;
+        }
     }
     write!(f, ":{}", types.label(expr.ty()))?;
     write_span(f, expr.span())
@@ -2190,8 +2453,7 @@ fn write_number_slot(
     write_number_value(f, value)
 }
 
-fn write_node_style(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt::Result {
-    f.write_str("style={")?;
+fn write_node_style_slots(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt::Result {
     let mut first = true;
     write_length_slot(f, "padding_x", style.padding_x(), &mut first)?;
     write_length_slot(f, "padding_y", style.padding_y(), &mut first)?;
@@ -2247,7 +2509,41 @@ fn write_node_style(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt::Resul
     write_number_slot(f, "max_width", style.max_width(), &mut first)?;
     write_number_slot(f, "min_height", style.min_height(), &mut first)?;
     write_number_slot(f, "max_height", style.max_height(), &mut first)?;
+    Ok(())
+}
+
+fn write_node_style(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt::Result {
+    f.write_str("style={")?;
+    write_node_style_slots(f, style)?;
     f.write_str("}")
+}
+
+fn write_style_layer(
+    f: &mut fmt::Formatter<'_>,
+    types: &TypeTable,
+    layer: &StyleLayer,
+) -> fmt::Result {
+    f.write_str(" use=(if ")?;
+    for (idx, branch) in layer.branches().iter().enumerate() {
+        if idx > 0 {
+            f.write_str(" else if ")?;
+        }
+        write_typed_expr(f, types, branch.condition())?;
+        f.write_str(" {")?;
+        write_node_style_slots(f, branch.style())?;
+        f.write_str("}")?;
+    }
+    if let Some(else_style) = layer.else_style() {
+        f.write_str(" else {")?;
+        write_node_style_slots(f, else_style)?;
+        f.write_str("}")?;
+    }
+    f.write_str(")")?;
+    if !layer.after().is_empty() {
+        f.write_str(" ")?;
+        write_node_style(f, layer.after())?;
+    }
+    Ok(())
 }
 
 fn write_indent(f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
@@ -2308,6 +2604,9 @@ fn write_node_tree(
             }
             f.write_str(" ")?;
             write_node_style(f, el.style())?;
+            for layer in el.style_layers() {
+                write_style_layer(f, types, layer)?;
+            }
             if !el.bindings().is_empty() {
                 f.write_str(" bindings=[")?;
                 for (idx, &binding_id) in el.bindings().iter().enumerate() {
@@ -2671,5 +2970,192 @@ impl Display for ExecutableProgram {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_style_overlay_matches_resolved_style_overlay_slot_for_slot() {
+        let base_resolved = ResolvedStyle {
+            padding_x: Some(StyleLength::Px(1.0)),
+            padding_y: Some(StyleLength::Px(2.0)),
+            width: Some(StyleLength::Px(3.0)),
+            height: Some(StyleLength::Px(4.0)),
+            bg: Some(StyleColor::Literal(Rgba8([1, 2, 3, 255]))),
+            hover_bg: Some(StyleColor::Literal(Rgba8([4, 5, 6, 255]))),
+            radius: Some(StyleNumber::Literal(5.0)),
+            border: Some(Border {
+                width: StyleNumber::Literal(1.0),
+                color: StyleColor::Literal(Rgba8([7, 8, 9, 255])),
+            }),
+            size: Some(StyleLength::Px(12.0)),
+            weight: Some(StyleWeight::Regular),
+            color: Some(StyleColor::Literal(Rgba8([10, 11, 12, 255]))),
+            grow: Some(StyleNumber::Literal(1.0)),
+            shrink: Some(StyleNumber::Literal(0.0)),
+            min_width: Some(StyleNumber::Literal(10.0)),
+            max_width: Some(StyleNumber::Literal(20.0)),
+            min_height: Some(StyleNumber::Literal(30.0)),
+            max_height: Some(StyleNumber::Literal(40.0)),
+        };
+        let next_resolved = ResolvedStyle {
+            padding_x: Some(StyleLength::Token(ThemeToken::ButtonPadding)),
+            padding_y: Some(StyleLength::Px(22.0)),
+            width: Some(StyleLength::Px(33.0)),
+            height: Some(StyleLength::Px(44.0)),
+            bg: Some(StyleColor::Token(ThemeToken::Accent)),
+            hover_bg: Some(StyleColor::Token(ThemeToken::ButtonHoverBg)),
+            radius: Some(StyleNumber::Token(ThemeToken::ButtonRadius)),
+            border: Some(Border {
+                width: StyleNumber::Token(ThemeToken::Gap),
+                color: StyleColor::Token(ThemeToken::Border),
+            }),
+            size: Some(StyleLength::Token(ThemeToken::FontSize)),
+            weight: Some(StyleWeight::Bold),
+            color: Some(StyleColor::Token(ThemeToken::OnAccent)),
+            grow: Some(StyleNumber::Literal(2.0)),
+            shrink: Some(StyleNumber::Literal(3.0)),
+            min_width: Some(StyleNumber::Literal(110.0)),
+            max_width: Some(StyleNumber::Literal(220.0)),
+            min_height: Some(StyleNumber::Literal(330.0)),
+            max_height: Some(StyleNumber::Literal(440.0)),
+        };
+
+        let base_node = NodeStyle::from_static(base_resolved);
+        let next_node = NodeStyle::from_static(next_resolved);
+        assert!(!base_node.is_empty());
+        assert!(NodeStyle::default().is_empty());
+
+        // Overlaying onto empty populates every slot.
+        let mut onto_empty = NodeStyle::default();
+        onto_empty.overlay(base_node);
+        assert_eq!(onto_empty, base_node);
+
+        // Overlaying empty onto populated preserves every slot.
+        let mut keep_all = base_node;
+        keep_all.overlay(NodeStyle::default());
+        assert_eq!(keep_all, base_node);
+
+        // Overlaying a full patch replaces every slot and matches `ResolvedStyle::overlay`.
+        let mut full_node = base_node;
+        full_node.overlay(next_node);
+        let mut full_resolved = base_resolved;
+        full_resolved.overlay(next_resolved);
+        assert_eq!(full_node, next_node);
+        assert_eq!(full_node, NodeStyle::from_static(full_resolved));
+
+        // Overlaying each slot individually replaces only that slot and matches `ResolvedStyle`.
+        let singles: [ResolvedStyle; 17] = [
+            ResolvedStyle {
+                padding_x: next_resolved.padding_x,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                padding_y: next_resolved.padding_y,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                width: next_resolved.width,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                height: next_resolved.height,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                bg: next_resolved.bg,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                hover_bg: next_resolved.hover_bg,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                radius: next_resolved.radius,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                border: next_resolved.border,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                size: next_resolved.size,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                weight: next_resolved.weight,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                color: next_resolved.color,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                grow: next_resolved.grow,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                shrink: next_resolved.shrink,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                min_width: next_resolved.min_width,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                max_width: next_resolved.max_width,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                min_height: next_resolved.min_height,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                max_height: next_resolved.max_height,
+                ..ResolvedStyle::default()
+            },
+        ];
+        for (slot_idx, patch) in singles.into_iter().enumerate() {
+            let patch_node = NodeStyle::from_static(patch);
+            assert!(!patch_node.is_empty(), "slot {slot_idx} must not be empty");
+            let mut got_node = base_node;
+            got_node.overlay(patch_node);
+            assert_ne!(got_node, base_node, "slot {slot_idx} did not change");
+            let mut got_resolved = base_resolved;
+            got_resolved.overlay(patch);
+            assert_eq!(
+                got_node,
+                NodeStyle::from_static(got_resolved),
+                "slot {slot_idx} diverged from ResolvedStyle::overlay"
+            );
+        }
+
+        // Binding length slots in base are replaced by static length slots and preserved by None.
+        let b0 = BindingId::new(0);
+        let bound_base = NodeStyle::new(
+            Some(NodeLength::Binding(b0)),
+            Some(NodeLength::Binding(b0)),
+            Some(NodeLength::Binding(b0)),
+            Some(NodeLength::Binding(b0)),
+            None,
+            None,
+            None,
+            None,
+            Some(NodeLength::Binding(b0)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut bound_overlaid = bound_base;
+        bound_overlaid.overlay(next_node);
+        assert_eq!(bound_overlaid, next_node);
     }
 }

@@ -9,6 +9,7 @@ const LIFECYCLE_IR_GOLDEN: &str = include_str!("testdata/lifecycle_ir.golden");
 const THEMES_IR_GOLDEN: &str = include_str!("testdata/themes_ir.golden");
 const TEXT_INPUT_IR_GOLDEN: &str = include_str!("testdata/text_input_ir.golden");
 const SCROLL_VIEW_IR_GOLDEN: &str = include_str!("testdata/scroll_view_ir.golden");
+const CONDITIONALS_IR_GOLDEN: &str = include_str!("testdata/conditionals_ir.golden");
 
 fn counter_entry_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/app.wf")
@@ -966,4 +967,101 @@ fn cli_ir_output_for_scroll_view_matches_golden() {
     assert_eq!(&app_src[292..302], "\"Add item\"");
     assert_eq!(&app_src[384..385], "4");
     assert_eq!(&app_src[579..586], "on_edit");
+}
+
+#[test]
+fn cli_ir_output_for_conditionals_matches_golden() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("weft_ir_conditionals_test_{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let _guard = TempDirGuard(dir.clone());
+    let entry = dir.join("app.wf");
+    let app_src = concat!(
+        "theme light {\n",
+        "  window_bg: #ffffff\n",
+        "  text: #111111\n",
+        "}\n",
+        "theme dark {\n",
+        "  window_bg: #111111\n",
+        "  text: #eeeeee\n",
+        "}\n",
+        "style s_hi {\n",
+        "  color: theme.text\n",
+        "  bold: true\n",
+        "}\n",
+        "style s_mid {\n",
+        "  color: #475569\n",
+        "}\n",
+        "style btn_done {\n",
+        "  bg: theme.accent\n",
+        "  hover_bg: #38bdf8\n",
+        "}\n",
+        "style btn_compact {\n",
+        "  padding_x: 8\n",
+        "  padding_y: 4\n",
+        "}\n",
+        "record Item {\n",
+        "  id: int = if true { 1 } else { 2 },\n",
+        "}\n",
+        "context skin: theme = if true { dark } else { light }\n",
+        "component App {\n",
+        "  state flag: bool = true\n",
+        "  state n: int = 1\n",
+        "  derived level: string = if n > 90 { \"high\" } else if n > 50 { \"medium\" } else { \"low\" }\n",
+        "  derived ratio = if flag { 7 / 2 } else { 1.5 }\n",
+        "  derived picked = if flag { none } else { some(1) }\n",
+        "  theme = if flag { dark } else { light }\n",
+        "  view {\n",
+        "    Column(gap: if flag { 4 } else { 8 }, padding: if flag { 6 } else { 12 }) {\n",
+        "      Text(if n == 1 { \"1 item\" } else { \"{n} items\" })\n",
+        "        .size(14)\n",
+        "        .use(if n > 90 { s_hi } else if n > 50 { s_mid })\n",
+        "      Button(if flag { \"[x]\" } else { \"[ ]\" }, on_click: { flag = !flag })\n",
+        "        .use(if flag { btn_done } else { btn_compact })\n",
+        "        .shrink(0)\n",
+        "    }\n",
+        "  }\n",
+        "}\n",
+    );
+    std::fs::write(&entry, app_src).expect("write app.wf");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_weft"))
+        .arg("ir")
+        .arg(&entry)
+        .output()
+        .expect("spawn weft binary");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "weft ir failed with stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let actual = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
+    let expected = CONDITIONALS_IR_GOLDEN.replace("\r\n", "\n");
+    if actual != expected {
+        panic!(
+            "conditionals IR golden mismatch\n--- expected ---\n{expected}--- actual ---\n{actual}"
+        );
+    }
+    assert_eq!(&app_src[322..346], "if true { 1 } else { 2 }");
+    assert_eq!(&app_src[372..403], "if true { dark } else { light }");
+    assert_eq!(
+        &app_src[491..554],
+        "if n > 90 { \"high\" } else if n > 50 { \"medium\" } else { \"low\" }"
+    );
+    assert_eq!(&app_src[573..603], "if flag { 7 / 2 } else { 1.5 }");
+    assert_eq!(&app_src[623..656], "if flag { none } else { some(1) }");
+    assert_eq!(&app_src[667..698], "if flag { dark } else { light }");
+    assert_eq!(&app_src[724..748], "if flag { 4 } else { 8 }");
+    assert_eq!(&app_src[759..784], "if flag { 6 } else { 12 }");
+    assert_eq!(
+        &app_src[799..842],
+        "if n == 1 { \"1 item\" } else { \"{n} items\" }"
+    );
+    assert_eq!(&app_src[878..884], "n > 90");
+    assert_eq!(&app_src[902..908], "n > 50");
+    assert_eq!(&app_src[933..965], "if flag { \"[x]\" } else { \"[ ]\" }");
+    assert_eq!(&app_src[1011..1015], "flag");
 }

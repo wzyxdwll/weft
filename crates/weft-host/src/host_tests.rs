@@ -3629,3 +3629,115 @@ fn todo_example_add_toggle_and_wheel_scroll() {
 
     core.finish(Ok::<(), &str>(())).unwrap();
 }
+
+#[test]
+fn todo_example_toggles_task_by_enter_twice_without_tab_in_between() {
+    let program = Program::load(todo_example_entry()).expect("load examples/todo/app.wf");
+    let initial_tasks = vec![
+        HostValue::Record(vec![
+            ("id".into(), HostValue::Int(1)),
+            ("title".into(), HostValue::String("First task".into())),
+            ("done".into(), HostValue::Bool(false)),
+        ]),
+        HostValue::Record(vec![
+            ("id".into(), HostValue::Int(2)),
+            ("title".into(), HostValue::String("Second task".into())),
+            ("done".into(), HostValue::Bool(false)),
+        ]),
+    ];
+
+    let toggled = Arc::new(Mutex::new(Vec::<(i64, bool)>::new()));
+    let mut app = App::new(program);
+    app.set_prop("loading", HostValue::Bool(false)).unwrap();
+    app.set_prop("tasks", HostValue::List(initial_tasks))
+        .unwrap();
+    {
+        let toggled = Arc::clone(&toggled);
+        app.on_event("on_toggle", move |event, cx| {
+            let [HostValue::Int(id), HostValue::Bool(done)] = event.args() else {
+                panic!("unexpected on_toggle args");
+            };
+            toggled.lock().unwrap().push((*id, *done));
+            let index = (*id - 1) as usize;
+            let op = PatchOp::Set {
+                path: vec![PathStep::Index(index), PathStep::Field("done".into())],
+                value: HostValue::Bool(*done),
+            };
+            cx.patch("tasks", vec![op]).unwrap();
+        })
+        .unwrap();
+    }
+
+    let (mut core, _) = app.start_core_for_test(None).unwrap();
+    let mut host = RecordingHost::new();
+    assert!(matches!(
+        render_once(&mut core, &mut host),
+        RenderOutcome::Continue {
+            frame_submitted: true,
+            ..
+        }
+    ));
+
+    // Focus order: [0] theme button, [1] TextInput, [2] Add button, [3] task 1 toggle, [4] task 2 toggle.
+    let tab = KeyPress {
+        key: EngineKey::Tab,
+        text: None,
+        modifiers: EngineModifiers::default(),
+        repeat: false,
+    };
+    for _ in 0..4 {
+        let out = core.on_key_pressed(&tab);
+        assert_eq!(out.step, StepOutcome::Continue);
+        assert!(out.consumed);
+    }
+
+    let enter = KeyPress {
+        key: EngineKey::Enter,
+        text: None,
+        modifiers: EngineModifiers::default(),
+        repeat: false,
+    };
+
+    // First Enter toggles task 1 to done (`[x]`, `btn_done` accent background #0369a1).
+    let out1 = core.on_key_pressed(&enter);
+    assert_eq!(out1.step, StepOutcome::Continue);
+    assert!(out1.consumed);
+    assert_eq!(*toggled.lock().unwrap(), vec![(1, true)]);
+    assert!(matches!(
+        render_once(&mut core, &mut host),
+        RenderOutcome::Continue {
+            frame_submitted: true,
+            ..
+        }
+    ));
+    let texts1 = frame_texts(&host.presented);
+    assert!(texts1.iter().any(|t| t == "[x]"));
+    let task1_rect = core.coordinator().hit_button_rects()[3];
+    assert!(host.presented.commands().iter().any(|cmd| matches!(
+        cmd,
+        PaintCommand::FillRoundedRect { rect, color, .. }
+            if *rect == task1_rect && *color == Color::from_rgb8(0x03, 0x69, 0xa1)
+    )));
+
+    // Second Enter with NO Tab in between toggles task 1 right back to undone (`[ ]`, #e2e8f0).
+    let out2 = core.on_key_pressed(&enter);
+    assert_eq!(out2.step, StepOutcome::Continue);
+    assert!(out2.consumed);
+    assert_eq!(*toggled.lock().unwrap(), vec![(1, true), (1, false)]);
+    assert!(matches!(
+        render_once(&mut core, &mut host),
+        RenderOutcome::Continue {
+            frame_submitted: true,
+            ..
+        }
+    ));
+    let texts2 = frame_texts(&host.presented);
+    assert!(!texts2.iter().any(|t| t == "[x]"));
+    assert!(host.presented.commands().iter().any(|cmd| matches!(
+        cmd,
+        PaintCommand::FillRoundedRect { rect, color, .. }
+            if *rect == task1_rect && *color == Color::from_rgb8(0xe2, 0xe8, 0xf0)
+    )));
+
+    core.finish(Ok::<(), &str>(())).unwrap();
+}

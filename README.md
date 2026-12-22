@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **Experimental prototype · M0–M3c**. Desktop GPU examples include a two-file counter, a three-file checklist and a persistent two-file Todo app hosted via the experimental `weft-host` embedding crate. M3a adds components with props, callbacks and slots, `if`/`else` and keyed `for`, records and lists, contexts, lifecycle hooks, and expression operators; M3b adds `option<T>` values, flex sizing with width-aware text wrapping, and theme tokens with a reactive theme member; M3c adds focus and keyboard activation, single-line `TextInput` with IME preedit and commit, `ScrollView` with clipping and wheel scrolling, and the experimental `weft-host` embedding crate with host events and an asynchronous host data bridge. The compiler validates the module graph, resolves style inheritance and imports, and produces an executable program; a windowless engine evaluates it with scoped Signals and Taffy, and Vello paints the native window.
+> **Experimental prototype · M0–M3c**. Desktop GPU examples include a two-file counter, a three-file checklist and a persistent two-file Todo app hosted via the experimental `weft-host` embedding crate. M3a adds components with props, callbacks and slots, `if`/`else` and keyed `for`, records and lists, contexts, lifecycle hooks, and expression operators; M3b adds `option<T>` values, flex sizing with width-aware text wrapping, and theme tokens with a reactive theme member; M3c adds focus and keyboard activation, single-line `TextInput` with IME preedit and commit, `ScrollView` with clipping and wheel scrolling, and the experimental `weft-host` embedding crate with host events and an asynchronous host data bridge. The first M4 work package adds conditional expressions and conditional `.use(...)` styles. The compiler validates the module graph, resolves style inheritance and imports, and produces an executable program; a windowless engine evaluates it with scoped Signals and Taffy, and Vello paints the native window.
 
 **Weft** is an open-source (**MIT OR Apache-2.0**) effort to build a **GPU-first declarative UI framework** and dedicated **`.wf` UI language** in **Rust**, targeting desktop productivity tools, data-intensive software, and cross-platform apps.
 
@@ -85,7 +85,7 @@ Now that Rust has modular graphics and text primitives (`wgpu`, `vello`, `taffy`
 
 ## Counter styles and modules
 
-Named arguments supply the starting values. Each `use:`, `.use(...)` and modifier applies at its written position. The last write to each property wins. Reset inherits the standard button's font size, radius and hover color, then overrides its background. See [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md) for property signatures, bounds and import rules.
+Named arguments supply the starting values. Each `use:`, `.use(...)` and modifier applies at its written position. The last write to each property wins. `.use(if cond { a } else { b })` picks a named style from state ([RFC 0012](docs/rfcs/0012-conditional-expressions.md)). Reset inherits the standard button's font size, radius and hover color, then overrides its background. See [RFC 0002](docs/rfcs/0002-wf-style-and-modules.md) for property signatures, bounds and import rules.
 
 ```weft
 // styles.wf
@@ -164,7 +164,7 @@ weft/
 │   ├── language.md / language.zh-CN.md
 │   ├── threat-model.md / threat-model.zh-CN.md
 │   ├── benchmarks/      # Recorded hot-reload timing samples
-│   └── rfcs/            # README.md, 0000-template.md, RFCs 0001–0011
+│   └── rfcs/            # README.md, 0000-template.md, RFCs 0001–0012
 ├── AGENTS.md            # Shared engineering guidelines for AI/human contributors
 ├── README.md / README.zh-CN.md
 ├── ROADMAP.md / ROADMAP.zh-CN.md

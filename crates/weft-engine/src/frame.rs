@@ -8,8 +8,8 @@ use weft_compiler::program::{
     NodeLength, NodeStyle, TypedExpr, ViewNodeKind,
 };
 use weft_compiler::{
-    BuiltinElement, ExecutableProgram, PixelRange, StyleColor, StyleNumber, StyleWeight,
-    ThemeValues, MAX_LAYOUT_DIM,
+    BuiltinElement, ExecutableProgram, PixelRange, StyleBranchSelection, StyleColor, StyleNumber,
+    StyleWeight, ThemeValues, MAX_LAYOUT_DIM,
 };
 use weft_layout::{
     compute_layout, AlignItems, FlexDirection, JustifyContent, LayoutNodeResult, LayoutNodeSpec,
@@ -708,6 +708,7 @@ pub(crate) struct RenderElement {
     theme_values: ThemeValues,
     style: ResolvedNodeStyle,
     unresolved_style: NodeStyle,
+    style_selections: Box<[StyleBranchSelection]>,
     padding: (f32, f32),
     content: RenderContent,
 }
@@ -1482,6 +1483,11 @@ impl<'a> PreparedNode<'a> {
         self.element.unresolved_style
     }
 
+    /// Selected branch for each conditional `.use(...)` layer on this element, in source order.
+    pub fn style_selections(&self) -> &'a [StyleBranchSelection] {
+        &self.element.style_selections
+    }
+
     pub fn padding(&self) -> (f32, f32) {
         self.element.padding
     }
@@ -1770,6 +1776,7 @@ struct ContainerFrame {
     theme_values: ThemeValues,
     style: ResolvedNodeStyle,
     unresolved_style: NodeStyle,
+    style_selections: Box<[StyleBranchSelection]>,
     padding: (f32, f32),
     layout_style: LayoutStyle,
     child_layouts: Vec<LayoutNodeSpec>,
@@ -1871,6 +1878,7 @@ impl FrameBuilder<'_, '_> {
                         theme_values: done.theme_values,
                         style: done.style,
                         unresolved_style: done.unresolved_style,
+                        style_selections: done.style_selections,
                         padding: done.padding,
                         content: RenderContent::Children(done.child_elements),
                     };
@@ -1989,7 +1997,12 @@ impl FrameBuilder<'_, '_> {
 
                             let kind = el.element();
                             let tag = kind.name();
-                            let unresolved_style = *el.style();
+                            let (unresolved_style, style_selections) =
+                                if el.style_layers().is_empty() {
+                                    (*el.style(), Box::new([]) as Box<[StyleBranchSelection]>)
+                                } else {
+                                    self.eval_style_layers(owner, &env, tag, el)?
+                                };
                             let (theme_id, theme_values) = self.active_theme(rendering)?;
                             let style = resolve_node_style(unresolved_style, &theme_values)?;
                             let is_button = kind == BuiltinElement::Button;
@@ -2098,6 +2111,7 @@ impl FrameBuilder<'_, '_> {
                                         theme_values,
                                         style,
                                         unresolved_style,
+                                        style_selections,
                                         padding: (px, py),
                                         layout_style,
                                         child_layouts: Vec::new(),
@@ -2196,6 +2210,7 @@ impl FrameBuilder<'_, '_> {
                                         theme_values,
                                         style,
                                         unresolved_style,
+                                        style_selections,
                                         padding: (px, py),
                                         content: RenderContent::Label {
                                             text,
@@ -2309,6 +2324,7 @@ impl FrameBuilder<'_, '_> {
                                         theme_values,
                                         style,
                                         unresolved_style,
+                                        style_selections,
                                         padding: (px, py),
                                         content: RenderContent::TextInput {
                                             value,
@@ -2485,6 +2501,52 @@ impl FrameBuilder<'_, '_> {
             }
         }
         Ok((root_layouts, root_elements))
+    }
+
+    #[inline(never)]
+    fn eval_style_layers(
+        &mut self,
+        owner: InstanceId,
+        env: &LoopEnv,
+        tag: &str,
+        el: &ElementViewNode,
+    ) -> Result<(NodeStyle, Box<[StyleBranchSelection]>), String> {
+        let layers = el.style_layers();
+        let mut style = *el.style();
+        let mut selections = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let mut selected = StyleBranchSelection::None;
+            let mut matched_style: Option<&NodeStyle> = None;
+            for (branch_idx, branch) in layer.branches().iter().enumerate() {
+                let cond = match self.live.eval_in_env(owner, env, branch.condition()) {
+                    Ok(Value::Bool(b)) => b,
+                    Ok(other) => {
+                        return Err(format!(
+                            "element `{tag}` modifier `use`: condition expected `bool`, found `{other}`"
+                        ));
+                    }
+                    Err(err) => {
+                        return Err(format!("element `{tag}` modifier `use`: {err}"));
+                    }
+                };
+                if cond {
+                    selected = StyleBranchSelection::Branch(branch_idx);
+                    matched_style = Some(branch.style());
+                    break;
+                }
+            }
+            if let Some(branch_style) = matched_style {
+                style.overlay(*branch_style);
+            } else if let Some(else_style) = layer.else_style() {
+                selected = StyleBranchSelection::Else;
+                style.overlay(*else_style);
+            }
+            if !layer.after().is_empty() {
+                style.overlay(*layer.after());
+            }
+            selections.push(selected);
+        }
+        Ok((style, selections.into_boxed_slice()))
     }
 
     fn length(

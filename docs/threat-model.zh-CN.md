@@ -2,7 +2,7 @@
 
 [English](threat-model.md) | **简体中文**
 
-本文档描述当前已实现的资源预算与防护机制（M3c），不构成安全保证。疑似安全问题请通过 [SECURITY.md](../SECURITY.md) 报告。
+本文档描述当前已实现的资源预算与防护机制（M0–M3c 以及 M4 的首个工作包），不构成安全保证。疑似安全问题请通过 [SECURITY.md](../SECURITY.md) 报告。
 
 ## 一、范围
 
@@ -35,8 +35,8 @@
 当前实现的 `.wf` 程序可以：
 
 - 声明样式、主题、记录、上下文与组件，并跨文件导入公开（`pub`）样式、主题、记录、上下文与组件；
-- 使用静态样式属性、主题令牌引用（`theme.TOKEN`）以及六项弹性布局属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）设置元素样式，并通过 `theme = expr` 选择组件的响应式主题；
-- 执行 `int` 和 `float` 算术运算以及比较、逻辑和一元表达式；
+- 使用静态样式属性、主题令牌引用（`theme.TOKEN`）以及六项弹性布局属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）设置元素样式，并通过 `theme = expr` 选择组件的响应式主题，并用条件 `.use(...)` 在命名样式间选择；
+- 执行 `int` 和 `float` 算术运算以及比较、逻辑和一元表达式，以及条件表达式（结果可为除回调外的任何类型）；
 - 构造、读取和复制更新记录（`.with(...)`）、不可变列表（`len`、`append`、`remove_at`、`set_at`）以及 `option<T>` 可选值（`none`、`some(x)`、`is_some`、`is_none`、`unwrap_or`）；
 - 基于可显示的组件字段、回调参数、循环变量与可选值模式绑定构造字符串模板；
 - 渲染 `Column`、`Row`、`Text`、`Button`、受控单行 `TextInput`（含 `bind:` 语法糖、`placeholder`、`on_change` 与 `on_submit`）和垂直 `ScrollView`，并响应焦点、键盘激活、文本/IME 编辑与鼠标滚轮滚动；
@@ -70,8 +70,8 @@
 | 模块 | 单条依赖路径上的文件数（含入口） | 64 | `weft-compiler/src/modules.rs`（`MAX_DEPTH`、`analyze_reachable`、`compile_graph`） | `module.import`，或在共享路径上报 `module.limit` |
 | 模块 | 单次分析处理的导入子句数 | 4,096 | `weft-compiler/src/modules.rs`（`MAX_IMPORTS`、`analyze_reachable`） | `module.limit` |
 | 模块 | 单个导入路径字节数 | 1,024 | `weft-compiler/src/modules.rs`（`PATH_BYTES`、`import_path`） | `module.import` |
-| 样式值 | 尺寸、内边距、圆角、边框宽度、弹性系数（`grow`、`shrink`）与尺寸边界（`min_*`、`max_*`） | 有限数，`0..=1,000,000`（尺寸/边界为逻辑像素；`grow`/`shrink` 为系数） | `weft-compiler/src/style.rs`（`MAX_LAYOUT_DIM`、`PixelRange::check`）、`weft-compiler/src/theme.rs`（`lower_themes`、`check_token_ranges`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 静态字面量、主题令牌、令牌引用或编译器可折叠的常量：`style.value`；其他表达式（包括编译器不折叠的常量）：引擎求值时构帧错误，而引擎只求值未被样式条目或修饰符覆盖的参数 |
-| 样式值 | 字号 | 有限数，转为 `f32` 后 `> 0`，`<= 10,000` 逻辑像素 | `weft-compiler/src/style.rs`（`MAX_FONT_SIZE`、`PixelRange::check`）、`weft-compiler/src/theme.rs`（`lower_themes`、`check_token_ranges`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 静态字面量、主题令牌、令牌引用或编译器可折叠的常量：`style.value`；其他表达式（包括编译器不折叠的常量，如 `[1].len() - 1`）：引擎求值时构帧错误，而引擎只求值未被样式条目或修饰符覆盖的参数 |
+| 样式值 | 尺寸、内边距、圆角、边框宽度、弹性系数（`grow`、`shrink`）与尺寸边界（`min_*`、`max_*`） | 有限数，`0..=1,000,000`（尺寸/边界为逻辑像素；`grow`/`shrink` 为系数） | `weft-compiler/src/style.rs`（`MAX_LAYOUT_DIM`、`PixelRange::check`）、`weft-compiler/src/theme.rs`（`lower_themes`、`check_token_ranges`）、`weft-compiler/src/numeric.rs`（`Number::fold_conditional_values`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 静态字面量、主题令牌、令牌引用或编译器可折叠的常量（包括条件表达式参数的每个值）：`style.value`；其他表达式（包括编译器不折叠的常量）：引擎求值时构帧错误，而引擎只求值未被样式条目、修饰符或选中的条件样式覆盖的参数 |
+| 样式值 | 字号 | 有限数，转为 `f32` 后 `> 0`，`<= 10,000` 逻辑像素 | `weft-compiler/src/style.rs`（`MAX_FONT_SIZE`、`PixelRange::check`）、`weft-compiler/src/theme.rs`（`lower_themes`、`check_token_ranges`）、`weft-compiler/src/numeric.rs`（`Number::fold_conditional_values`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 静态字面量、主题令牌、令牌引用或编译器可折叠的常量（包括条件表达式参数的每个值）：`style.value`；其他表达式（包括编译器不折叠的常量，如 `[1].len() - 1`）：引擎求值时构帧错误，而引擎只求值未被样式条目、修饰符或选中的条件样式覆盖的参数 |
 | 类型 | 列表、可选值与记录相互嵌套的层数 | 32 层 | `weft-compiler/src/types.rs`（`MAX_TYPE_DEPTH`、`TypeTable::depth`）、`weft-compiler/src/records.rs`（`resolve_annotation`、`lower_records`）、`weft-compiler/src/data.rs`（`infer_list`、`check_some`） | 在首个超限的类型标注、记录声明或推导表达式处报 `type.depth` |
 | 值 | 单个列表的元素个数 | 65,536 | `weft-engine/src/value.rs`（`MAX_LIST_LEN`、`check_list_len`）、`weft-engine/src/live.rs`（`eval_expr`） | 求值错误，在构造列表前检查 |
 | 值 | 单个值在所有嵌套层级上的列表元素、记录字段与 `some` 值总数 | 65,536 | `weft-engine/src/value.rs`（`MAX_VALUE_SIZE`、`check_value_size`）、`weft-engine/src/live.rs`（`eval_expr`、`default_value`） | 求值错误；列表字面量逐个元素检查，记录构造、记录默认值、`.with` 与 `some(...)` 在其字段或参数求值后检查 |
@@ -142,7 +142,7 @@
 
 当前没有挂钟超时限制，也没有全局内存预算：
 
-- **渲染元素数量。** 单帧元素数量现已由渲染元素上限（`MAX_RENDERED_ELEMENTS`，20,000 个元素、最大深度 256 层）直接约束，不再仅受源码字节上限间接约束。布局与文本塑形开销仍随元素数量增长直至达到该上限。
+- **渲染元素数量。** 单帧元素数量现已由渲染元素上限（`MAX_RENDERED_ELEMENTS`，20,000 个元素、最大深度 256 层）直接约束，不再仅受源码字节上限间接约束。布局与文本塑形开销仍随元素数量增长直至达到该上限。条件 `.use(...)` 的条件求值随元素数量和源码中的条件数量增长，与 `if` 节点的分支相同。
 - **瞬态分配。** 表达式求值中产生的瞬态列表、记录与 `some` 值以及仅用于重复检测的 `for` 循环键不计入保留值预算。列表长度（65,536）、单个值大小（65,536）、单次构帧循环迭代（100,000）与单个字符串（1 MiB）上限约束的是每个构造完成的值；临时存储的峰值可能更大，且有一类瞬态值的存活时间超过其所在表达式：
   - 构造记录时，会先为每个声明的字段分配槽位，并在检查单个值大小之前保存已求值的字段。因此其临时存储随记录声明的字段数增长，而字段数只受单文件 1 MiB 上限约束，可能超过 65,536；
   - 模式分支绑定的值会留在该分支内每个被调用组件的调用环境中，直到构帧结束，即使没有任何地方保留它。

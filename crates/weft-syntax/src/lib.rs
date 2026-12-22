@@ -5,11 +5,11 @@ pub mod parser;
 pub use ast::{
     parse_string_segments, ActionBlock, ActionParam, ActionStmt, AssignStmt, BinOp, CallArg,
     CallExpr, CallStmt, CompareOp, ComponentDecl, ContextDecl, Document, ElementNode, Expr,
-    ExprKind, FieldDecl, FieldKind, ForNode, HookDecl, HookKind, IfBranch, IfNode, ImportDecl,
-    LogicOp, MethodCallExpr, NamedArg, Node, ProvideDecl, RecordDecl, RecordFieldDecl, Rgba8,
-    SlotNode, SlotNodeKind, StringLiteral, StringSegment, StringSourceMap, StyleDecl, StyleEntry,
-    StyleValue, ThemeDecl, ThemeEntry, ThemeMemberDecl, TypeExpr, TypeExprKind, UnaryOp,
-    ViewBlockState,
+    ExprKind, FieldDecl, FieldKind, ForNode, HookDecl, HookKind, IfBranch, IfExpr, IfExprBranch,
+    IfNode, IfStyle, IfStyleBranch, ImportDecl, LogicOp, MethodCallExpr, NamedArg, Node,
+    ProvideDecl, RecordDecl, RecordFieldDecl, Rgba8, SlotNode, SlotNodeKind, StringLiteral,
+    StringSegment, StringSourceMap, StyleDecl, StyleEntry, StyleValue, ThemeDecl, ThemeEntry,
+    ThemeMemberDecl, TypeExpr, TypeExprKind, UnaryOp, ViewBlockState,
 };
 pub use lexer::{Lexer, Token, TokenKind};
 pub use parser::{

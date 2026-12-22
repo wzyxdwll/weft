@@ -1,10 +1,11 @@
 use crate::{
     ActionBlock, ActionParam, ActionStmt, AssignStmt, BinOp, CallArg, CallExpr, CallStmt,
     CompareOp, ComponentDecl, ContextDecl, Diagnostic, Document, ElementNode, Expr, ExprKind,
-    FieldDecl, FieldKind, ForNode, HookDecl, HookKind, IfBranch, IfNode, ImportDecl, Lexer,
-    LogicOp, MethodCallExpr, NamedArg, Node, ProvideDecl, RecordDecl, RecordFieldDecl, SlotNode,
-    SlotNodeKind, Span, StyleDecl, StyleEntry, StyleValue, ThemeDecl, ThemeEntry, ThemeMemberDecl,
-    Token, TokenKind, TypeExpr, TypeExprKind, UnaryOp, ViewBlockState,
+    FieldDecl, FieldKind, ForNode, HookDecl, HookKind, IfBranch, IfExpr, IfExprBranch, IfNode,
+    IfStyle, IfStyleBranch, ImportDecl, Lexer, LogicOp, MethodCallExpr, NamedArg, Node,
+    ProvideDecl, RecordDecl, RecordFieldDecl, SlotNode, SlotNodeKind, Span, StyleDecl, StyleEntry,
+    StyleValue, ThemeDecl, ThemeEntry, ThemeMemberDecl, Token, TokenKind, TypeExpr, TypeExprKind,
+    UnaryOp, ViewBlockState,
 };
 
 /// Default maximum syntactic nesting depth and AST expression height allowed by the parser.
@@ -121,6 +122,48 @@ struct PostfixStep {
 struct PostfixState {
     height: usize,
     offender: Option<Span>,
+}
+
+/// Stage of an iterative conditional expression parse.
+#[derive(Clone, Copy)]
+enum IfExprPhase {
+    StartBranch,
+    BranchBlock,
+    AfterBranch,
+    AfterElse,
+    Done,
+}
+
+/// Which subexpression slot `parse_if_expr` is currently parsing via `parse_expr`.
+#[derive(Clone, Copy)]
+enum IfExprSlot {
+    Cond,
+    BranchValue,
+    ElseValue,
+}
+
+/// Heap-allocated state for `parse_if_expr` so the recursive frame stays small.
+struct IfExprState {
+    start: Span,
+    end: Span,
+    prev_allow_brace: bool,
+    phase: IfExprPhase,
+    branches: Vec<IfExprBranch>,
+    pending_cond: Option<Expr>,
+    else_value: Option<Expr>,
+    max_child_h: usize,
+    failed: bool,
+    reported: bool,
+}
+
+/// Heap-allocated state for `parse_conditional_use_args`.
+struct IfStyleState {
+    start: Span,
+    end: Span,
+    branches: Vec<IfStyleBranch>,
+    else_style: Option<(String, Span)>,
+    failed: bool,
+    reported: bool,
 }
 
 struct Parser {
@@ -425,6 +468,7 @@ impl Parser {
                 TokenKind::LBracket => {
                     self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
                 }
+                TokenKind::If => self.skip_overdeep_if_expr_tokens(),
                 TokenKind::Ident(_)
                 | TokenKind::StringLit(_)
                 | TokenKind::IntLit(_)
@@ -969,6 +1013,7 @@ impl Parser {
         args
     }
 
+    #[inline(never)]
     fn parse_modifiers(&mut self) -> Vec<StyleEntry> {
         let mut modifiers = Vec::new();
         while self.current().kind == TokenKind::Dot {
@@ -980,7 +1025,11 @@ impl Parser {
                 self.expect(&TokenKind::LParen, "'('");
                 break;
             }
-            let args = self.style_args();
+            let args = if name == "use" && self.peek(1).kind == TokenKind::If {
+                self.parse_conditional_use_args()
+            } else {
+                self.style_args()
+            };
             modifiers.push(StyleEntry {
                 name,
                 args,
@@ -988,6 +1037,210 @@ impl Parser {
             });
         }
         modifiers
+    }
+
+    #[inline(never)]
+    fn parse_conditional_use_args(&mut self) -> Vec<StyleValue> {
+        self.bump(); // '('
+        let start = self.current().span;
+        if self.depth >= self.max_depth {
+            self.skip_overdeep_if_expr(start);
+            if self.current().kind == TokenKind::Comma {
+                self.bump();
+            }
+            if self.current().kind == TokenKind::RParen {
+                self.bump();
+            } else if !matches!(self.current().kind, TokenKind::LBrace | TokenKind::Dot) {
+                self.skip_to_matching_close(TokenKind::RParen);
+            }
+            return vec![StyleValue::Error];
+        }
+        self.depth += 1;
+        let prev_allow_brace = self.allow_brace_expr;
+        let mut state = Box::new(IfStyleState {
+            start,
+            end: start,
+            branches: Vec::new(),
+            else_style: None,
+            failed: false,
+            reported: false,
+        });
+
+        loop {
+            let should_parse_cond =
+                self.prepare_if_condition(&mut state.reported, &mut state.failed, &mut state.end);
+            let cond = if should_parse_cond {
+                let parsed = self.parse_expr();
+                self.allow_brace_expr = prev_allow_brace;
+                match parsed {
+                    Some((expr, _, span)) => {
+                        state.end = state.end.merge(span);
+                        (!state.failed).then_some(expr)
+                    }
+                    None => {
+                        state.failed = true;
+                        state.reported = true;
+                        state.end = state.end.merge(self.prev_span());
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let style_name = self.parse_if_style_block(&mut state, true);
+            if !state.failed {
+                if let (Some(condition), Some((style, style_span))) = (cond, style_name) {
+                    state.branches.push(IfStyleBranch {
+                        condition,
+                        style,
+                        style_span,
+                    });
+                } else {
+                    state.failed = true;
+                }
+            }
+
+            if self.current().kind != TokenKind::Else {
+                break;
+            }
+            let else_kw = self.bump().span; // `else`
+            state.end = state.end.merge(else_kw);
+            if self.current().kind == TokenKind::If {
+                continue;
+            }
+            let else_name = self.parse_if_style_block(&mut state, false);
+            if !state.failed {
+                if let Some(pair) = else_name {
+                    state.else_style = Some(pair);
+                } else {
+                    state.failed = true;
+                }
+            }
+            if self.current().kind == TokenKind::Else {
+                if !state.reported {
+                    self.parse_diagnostics.push(Diagnostic::new(
+                        "unexpected `else` after the final `else` block",
+                        self.current().span,
+                    ));
+                    state.reported = true;
+                }
+                state.failed = true;
+                let skip_end = self.skip_extra_else_branches();
+                state.end = state.end.merge(skip_end);
+            }
+            break;
+        }
+
+        self.allow_brace_expr = prev_allow_brace;
+        self.depth -= 1;
+
+        let saw_comma = if self.current().kind == TokenKind::Comma {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        if self.current().kind == TokenKind::RParen {
+            self.bump();
+        } else {
+            if !state.reported {
+                self.parse_diagnostics
+                    .push(Diagnostic::new("expected ')'", self.current().span));
+                state.reported = true;
+            }
+            state.failed = true;
+            if saw_comma || !matches!(self.current().kind, TokenKind::LBrace | TokenKind::Dot) {
+                self.skip_to_matching_close(TokenKind::RParen);
+            }
+        }
+
+        if state.failed {
+            vec![StyleValue::Error]
+        } else {
+            let span = state.start.merge(state.end);
+            vec![StyleValue::If(Box::new(IfStyle {
+                branches: state.branches,
+                else_style: state.else_style,
+                span,
+            }))]
+        }
+    }
+
+    #[inline(never)]
+    fn parse_if_style_block(
+        &mut self,
+        state: &mut IfStyleState,
+        is_if_branch: bool,
+    ) -> Option<(String, Span)> {
+        if self.current().kind != TokenKind::LBrace {
+            if !state.reported {
+                let message = if is_if_branch {
+                    "expected '{'"
+                } else {
+                    "expected `if` or '{' after `else`"
+                };
+                self.parse_diagnostics
+                    .push(Diagnostic::new(message, self.current().span));
+                state.reported = true;
+            }
+            state.failed = true;
+            self.skip_missing_if_expr_block(true);
+            state.end = state.end.merge(self.prev_span());
+            return None;
+        }
+        let open_span = self.bump().span; // '{'
+        state.end = state.end.merge(open_span);
+        if self.current().kind == TokenKind::RBrace {
+            if !state.reported {
+                self.parse_diagnostics
+                    .push(Diagnostic::new("expected style name", self.current().span));
+                state.reported = true;
+            }
+            state.failed = true;
+            let close_span = self.bump().span;
+            state.end = state.end.merge(close_span);
+            return None;
+        }
+        let ident =
+            if matches!(self.current().kind, TokenKind::Ident(_)) && !self.at_new_declaration() {
+                let tok = self.bump();
+                let TokenKind::Ident(name) = tok.kind else {
+                    unreachable!()
+                };
+                Some((name, tok.span))
+            } else {
+                None
+            };
+        match ident {
+            Some((name, name_span)) if self.current().kind == TokenKind::RBrace => {
+                let close_span = self.bump().span;
+                state.end = state.end.merge(close_span);
+                Some((name, name_span))
+            }
+            Some(_) => {
+                if !state.reported {
+                    self.parse_diagnostics
+                        .push(Diagnostic::new("expected '}'", self.current().span));
+                    state.reported = true;
+                }
+                state.failed = true;
+                let close_span = self.skip_to_matching_rbrace();
+                state.end = state.end.merge(close_span);
+                None
+            }
+            None => {
+                if !state.reported {
+                    self.parse_diagnostics
+                        .push(Diagnostic::new("expected style name", self.current().span));
+                    state.reported = true;
+                }
+                state.failed = true;
+                let close_span = self.skip_to_matching_rbrace();
+                state.end = state.end.merge(close_span);
+                None
+            }
+        }
     }
 
     fn parse_component(&mut self) -> Option<ComponentDecl> {
@@ -2062,6 +2315,7 @@ impl Parser {
             TokenKind::Pipe | TokenKind::OrOr => self.parse_action_block(),
             TokenKind::LBracket => self.parse_list_literal(),
             TokenKind::Some => self.parse_some_expr(),
+            TokenKind::If => self.parse_if_expr(),
             TokenKind::Ident(_)
                 if !self.at_new_declaration() && self.peek(1).kind == TokenKind::LParen =>
             {
@@ -2069,6 +2323,483 @@ impl Parser {
             }
             _ => self.parse_atom(),
         }
+    }
+
+    /// `if_expr = "if" expression "{" expression "}" { "else" "if" expression "{" expression "}" } "else" "{" expression "}"`.
+    /// Branches are read iteratively and chain state lives on the heap, so `parse_if_expr` is the
+    /// only small frame on the recursive expression path.
+    #[inline(never)]
+    fn parse_if_expr(&mut self) -> Option<(Expr, usize, Span)> {
+        let mut state = self.start_if_expr()?;
+        while let Some(slot) = self.next_if_expr_slot(&mut state) {
+            let parsed = self.parse_expr();
+            self.record_if_expr_slot(&mut state, slot, parsed);
+        }
+        Some(self.finish_if_expr(state))
+    }
+
+    #[inline(never)]
+    fn start_if_expr(&mut self) -> Option<Box<IfExprState>> {
+        let start = self.current().span;
+        if self.depth >= self.max_depth {
+            self.skip_overdeep_if_expr(start);
+            return None;
+        }
+        if !self.allow_brace_expr {
+            self.parse_diagnostics.push(Diagnostic::new(
+                "conditional expression in a header must be parenthesized",
+                start,
+            ));
+        }
+        self.depth += 1;
+        Some(Box::new(IfExprState {
+            start,
+            end: start,
+            prev_allow_brace: self.allow_brace_expr,
+            phase: IfExprPhase::StartBranch,
+            branches: Vec::new(),
+            pending_cond: None,
+            else_value: None,
+            max_child_h: 0,
+            failed: false,
+            reported: false,
+        }))
+    }
+
+    /// Consume `if` and prepare for parsing a conditional branch's header condition.
+    /// Returns `true` when the caller should parse a condition expression with
+    /// `allow_brace_expr = false`; returns `false` when the condition is immediately `{`.
+    #[inline(never)]
+    fn prepare_if_condition(
+        &mut self,
+        reported: &mut bool,
+        failed: &mut bool,
+        end: &mut Span,
+    ) -> bool {
+        self.bump(); // `if`
+        if self.at_some_pattern() || self.at_reserved_some_pattern() {
+            self.bump(); // `some`
+            self.bump(); // '('
+            self.bump(); // name
+            self.bump(); // ')'
+            let eq_span = self.bump().span; // '='
+            *end = end.merge(eq_span);
+            if !*reported {
+                self.parse_diagnostics.push(Diagnostic::new(
+                    "pattern branches are only allowed in view `if` nodes",
+                    eq_span,
+                ));
+                *reported = true;
+            }
+            *failed = true;
+            if self.current().kind == TokenKind::LBrace {
+                return false;
+            }
+            self.allow_brace_expr = false;
+            return true;
+        }
+        if self.current().kind == TokenKind::LBrace {
+            if !*reported {
+                self.parse_diagnostics
+                    .push(Diagnostic::new("expected expression", self.current().span));
+                *reported = true;
+            }
+            *failed = true;
+            *end = end.merge(self.prev_span());
+            return false;
+        }
+        self.allow_brace_expr = false;
+        true
+    }
+
+    #[inline(never)]
+    fn next_if_expr_slot(&mut self, state: &mut IfExprState) -> Option<IfExprSlot> {
+        loop {
+            match state.phase {
+                IfExprPhase::StartBranch => {
+                    state.phase = IfExprPhase::BranchBlock;
+                    if self.prepare_if_condition(
+                        &mut state.reported,
+                        &mut state.failed,
+                        &mut state.end,
+                    ) {
+                        return Some(IfExprSlot::Cond);
+                    }
+                    continue;
+                }
+                IfExprPhase::BranchBlock => {
+                    state.phase = IfExprPhase::AfterBranch;
+                    if let Some(slot) = self.open_if_expr_block(state, true) {
+                        return Some(slot);
+                    }
+                }
+                IfExprPhase::AfterBranch => {
+                    if self.current().kind != TokenKind::Else {
+                        if !state.reported {
+                            self.parse_diagnostics
+                                .push(Diagnostic::new("expected `else`", self.current().span));
+                            state.reported = true;
+                        }
+                        state.failed = true;
+                        state.phase = IfExprPhase::Done;
+                        return None;
+                    }
+                    let else_kw = self.bump().span; // `else`
+                    state.end = state.end.merge(else_kw);
+                    if self.current().kind == TokenKind::If {
+                        state.phase = IfExprPhase::StartBranch;
+                        continue;
+                    }
+                    state.phase = IfExprPhase::AfterElse;
+                    if let Some(slot) = self.open_if_expr_block(state, false) {
+                        return Some(slot);
+                    }
+                }
+                IfExprPhase::AfterElse => {
+                    if self.current().kind == TokenKind::Else {
+                        if !state.reported {
+                            self.parse_diagnostics.push(Diagnostic::new(
+                                "unexpected `else` after the final `else` block",
+                                self.current().span,
+                            ));
+                            state.reported = true;
+                        }
+                        state.failed = true;
+                        let skip_end = self.skip_extra_else_branches();
+                        state.end = state.end.merge(skip_end);
+                    }
+                    state.phase = IfExprPhase::Done;
+                    return None;
+                }
+                IfExprPhase::Done => return None,
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn open_if_expr_block(
+        &mut self,
+        state: &mut IfExprState,
+        is_if_branch: bool,
+    ) -> Option<IfExprSlot> {
+        if self.current().kind != TokenKind::LBrace {
+            if !state.reported {
+                let message = if is_if_branch {
+                    "expected '{'"
+                } else {
+                    "expected `if` or '{' after `else`"
+                };
+                self.parse_diagnostics
+                    .push(Diagnostic::new(message, self.current().span));
+                state.reported = true;
+            }
+            state.failed = true;
+            state.pending_cond = None;
+            self.skip_missing_if_expr_block(is_if_branch);
+            state.end = state.end.merge(self.prev_span());
+            return None;
+        }
+        let open_span = self.bump().span; // '{'
+        state.end = state.end.merge(open_span);
+        if self.current().kind == TokenKind::RBrace {
+            if !state.reported {
+                self.parse_diagnostics
+                    .push(Diagnostic::new("expected expression", self.current().span));
+                state.reported = true;
+            }
+            state.failed = true;
+            state.pending_cond = None;
+            let close_span = self.bump().span;
+            state.end = state.end.merge(close_span);
+            return None;
+        }
+        self.allow_brace_expr = true;
+        Some(if is_if_branch {
+            IfExprSlot::BranchValue
+        } else {
+            IfExprSlot::ElseValue
+        })
+    }
+
+    #[inline(never)]
+    fn record_if_expr_slot(
+        &mut self,
+        state: &mut IfExprState,
+        slot: IfExprSlot,
+        parsed: Option<(Expr, usize, Span)>,
+    ) {
+        self.allow_brace_expr = state.prev_allow_brace;
+        match slot {
+            IfExprSlot::Cond => {
+                if state.failed {
+                    if let Some((_, _, span)) = parsed {
+                        state.end = state.end.merge(span);
+                    }
+                    return;
+                }
+                match parsed {
+                    Some((expr, height, span)) => {
+                        state.max_child_h = state.max_child_h.max(height);
+                        state.end = state.end.merge(span);
+                        state.pending_cond = Some(expr);
+                    }
+                    None => {
+                        state.failed = true;
+                        state.reported = true;
+                        state.end = state.end.merge(self.prev_span());
+                    }
+                }
+            }
+            IfExprSlot::BranchValue | IfExprSlot::ElseValue => match parsed {
+                Some((expr, height, _)) if self.current().kind == TokenKind::RBrace => {
+                    let close_span = self.bump().span;
+                    state.end = state.end.merge(close_span);
+                    state.max_child_h = state.max_child_h.max(height);
+                    if !state.failed {
+                        if matches!(slot, IfExprSlot::BranchValue) {
+                            if let Some(condition) = state.pending_cond.take() {
+                                state.branches.push(IfExprBranch {
+                                    condition,
+                                    value: expr,
+                                });
+                            } else {
+                                state.failed = true;
+                            }
+                        } else {
+                            state.else_value = Some(expr);
+                        }
+                    } else {
+                        state.pending_cond = None;
+                    }
+                }
+                Some(_) => {
+                    if !state.reported {
+                        self.parse_diagnostics
+                            .push(Diagnostic::new("expected '}'", self.current().span));
+                        state.reported = true;
+                    }
+                    state.failed = true;
+                    state.pending_cond = None;
+                    let close_span = self.skip_to_matching_rbrace();
+                    state.end = state.end.merge(close_span);
+                }
+                None => {
+                    state.failed = true;
+                    state.reported = true;
+                    state.pending_cond = None;
+                    let close_span = if self.current().kind == TokenKind::RBrace {
+                        self.bump().span
+                    } else {
+                        self.skip_to_matching_rbrace()
+                    };
+                    state.end = state.end.merge(close_span);
+                }
+            },
+        }
+    }
+
+    #[inline(never)]
+    fn finish_if_expr(&mut self, state: Box<IfExprState>) -> (Expr, usize, Span) {
+        self.allow_brace_expr = state.prev_allow_brace;
+        self.depth -= 1;
+        let span = state.start.merge(state.end);
+        if state.failed {
+            return (Expr::new(ExprKind::Error, span), 1, span);
+        }
+        let Some(else_value) = state.else_value else {
+            return (Expr::new(ExprKind::Error, span), 1, span);
+        };
+        let height = state.max_child_h + 1;
+        if height > self.max_depth {
+            self.parse_diagnostics.push(Diagnostic::coded(
+                "syntax.depth",
+                format!("expression depth exceeds maximum ({})", self.max_depth),
+                span,
+            ));
+            return (Expr::new(ExprKind::Error, span), 1, span);
+        }
+        let node = Box::new(IfExpr {
+            branches: state.branches,
+            else_value,
+        });
+        (Expr::new(ExprKind::If(node), span), height, span)
+    }
+
+    #[inline(never)]
+    fn skip_overdeep_if_expr(&mut self, start: Span) {
+        self.parse_diagnostics.push(Diagnostic::coded(
+            "syntax.depth",
+            format!("maximum nesting depth ({}) exceeded", self.max_depth),
+            start,
+        ));
+        self.skip_overdeep_if_expr_tokens();
+    }
+
+    #[inline(never)]
+    fn skip_overdeep_if_expr_tokens(&mut self) {
+        loop {
+            if self.current().kind != TokenKind::If {
+                break;
+            }
+            self.bump(); // `if`
+            self.skip_until_if_expr_block_or_boundary();
+            if self.current().kind == TokenKind::LBrace {
+                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            }
+            if self.current().kind != TokenKind::Else {
+                break;
+            }
+            self.bump(); // `else`
+            if self.current().kind == TokenKind::If {
+                continue;
+            }
+            if self.current().kind == TokenKind::LBrace {
+                self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+            }
+            break;
+        }
+    }
+
+    fn skip_until_if_expr_block_or_boundary(&mut self) {
+        while !matches!(
+            self.current().kind,
+            TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::Component
+                | TokenKind::Prop
+                | TokenKind::State
+                | TokenKind::Derived
+                | TokenKind::View
+                | TokenKind::Eof
+        ) && !self.at_new_declaration()
+        {
+            match self.current().kind {
+                TokenKind::LParen => self.skip_balanced(TokenKind::LParen, TokenKind::RParen),
+                TokenKind::LBracket => {
+                    self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    fn at_component_member_boundary(&self) -> bool {
+        matches!(
+            self.current().kind,
+            TokenKind::Prop | TokenKind::State | TokenKind::Derived | TokenKind::View
+        ) || (self.keyword(0, "provide")
+            && matches!(self.peek(1).kind, TokenKind::Ident(_))
+            && self.peek(2).kind == TokenKind::Eq)
+            || (self.keyword(0, "inject") && matches!(self.peek(1).kind, TokenKind::Ident(_)))
+            || ((self.keyword(0, "on_mount") || self.keyword(0, "on_unmount"))
+                && matches!(
+                    self.peek(1).kind,
+                    TokenKind::LBrace | TokenKind::Pipe | TokenKind::OrOr
+                ))
+            || (self.keyword(0, "theme") && self.peek(1).kind == TokenKind::Eq)
+    }
+
+    /// Skip every `else { ... }` and `else if cond { ... }` after a conditional's final `else`.
+    #[inline(never)]
+    fn skip_extra_else_branches(&mut self) -> Span {
+        while self.current().kind == TokenKind::Else {
+            self.bump(); // `else`
+            if self.current().kind == TokenKind::If {
+                self.bump();
+            }
+            self.skip_missing_if_expr_block(true);
+        }
+        self.prev_span()
+    }
+
+    #[inline(never)]
+    fn skip_missing_if_expr_block(&mut self, stop_at_else: bool) {
+        while !matches!(
+            self.current().kind,
+            TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::RParen
+                | TokenKind::RBracket
+                | TokenKind::Comma
+                | TokenKind::Component
+                | TokenKind::Eof
+        ) && !(stop_at_else && self.current().kind == TokenKind::Else)
+            && !self.at_new_declaration()
+            && !self.at_component_member_boundary()
+            && !(matches!(self.current().kind, TokenKind::Ident(_))
+                && self.peek(1).kind == TokenKind::Eq)
+        {
+            match self.current().kind {
+                TokenKind::LParen => self.skip_balanced(TokenKind::LParen, TokenKind::RParen),
+                TokenKind::LBracket => {
+                    self.skip_balanced(TokenKind::LBracket, TokenKind::RBracket);
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+        // After a final `else`, a `{` in a header may open the node's body, so it is left alone there.
+        if (stop_at_else || self.allow_brace_expr) && self.current().kind == TokenKind::LBrace {
+            self.skip_balanced(TokenKind::LBrace, TokenKind::RBrace);
+        }
+    }
+
+    #[inline(never)]
+    fn skip_to_matching_rbrace(&mut self) -> Span {
+        self.skip_to_matching_close(TokenKind::RBrace)
+    }
+
+    #[inline(never)]
+    fn skip_to_matching_close(&mut self, close: TokenKind) -> Span {
+        let mut stack = vec![close];
+        while !stack.is_empty()
+            && !self.at_new_declaration()
+            && !matches!(
+                self.current().kind,
+                TokenKind::Eof
+                    | TokenKind::Component
+                    | TokenKind::Prop
+                    | TokenKind::State
+                    | TokenKind::Derived
+                    | TokenKind::View
+            )
+        {
+            match self.current().kind {
+                TokenKind::LParen => {
+                    stack.push(TokenKind::RParen);
+                    self.bump();
+                }
+                TokenKind::LBrace => {
+                    stack.push(TokenKind::RBrace);
+                    self.bump();
+                }
+                TokenKind::LBracket => {
+                    stack.push(TokenKind::RBracket);
+                    self.bump();
+                }
+                TokenKind::RParen | TokenKind::RBrace | TokenKind::RBracket => {
+                    if stack.last() == Some(&self.current().kind) {
+                        stack.pop();
+                        self.bump();
+                    } else if let Some(pos) = stack.iter().rposition(|k| k == &self.current().kind)
+                    {
+                        stack.truncate(pos);
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    self.bump();
+                }
+            }
+        }
+        self.prev_span()
     }
 
     /// `some(args)`. Kept small because it sits on the recursive path through nested argument lists.
@@ -2919,6 +3650,14 @@ mod tests {
                         stack.extend(call.args.iter().rev().map(|a| Task::Enter(&a.value)));
                         stack.push(Task::Enter(&call.target));
                     }
+                    ExprKind::If(cond_expr) => {
+                        stack.push(Task::Finish(cond_expr.branches.len() * 2 + 1));
+                        stack.push(Task::Enter(&cond_expr.else_value));
+                        for branch in cond_expr.branches.iter().rev() {
+                            stack.push(Task::Enter(&branch.value));
+                            stack.push(Task::Enter(&branch.condition));
+                        }
+                    }
                 },
                 Task::Finish(count) => {
                     let mut max_c = 0usize;
@@ -3111,6 +3850,22 @@ mod tests {
                 };
                 format!("({sym}{})", render(operand))
             }
+            ExprKind::If(cond_expr) => {
+                let mut out = String::from("(if ");
+                for (idx, branch) in cond_expr.branches.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(" else if ");
+                    }
+                    out.push_str(&render(&branch.condition));
+                    out.push_str(" { ");
+                    out.push_str(&render(&branch.value));
+                    out.push_str(" }");
+                }
+                out.push_str(" else { ");
+                out.push_str(&render(&cond_expr.else_value));
+                out.push_str(" })");
+                out
+            }
         }
     }
 
@@ -3177,6 +3932,50 @@ mod tests {
             ("a<=b", "(a <= b)"),
             ("a>=-b", "(a >= (-b))"),
             ("a!=!b", "(a != (!b))"),
+            // Conditional expressions have primary precedence.
+            ("-if a { 1 } else { 2 }", "(-(if a { 1 } else { 2 }))"),
+            ("!if a { b } else { c }", "(!(if a { b } else { c }))"),
+            ("if a { 1 } else { 2 } + 3", "((if a { 1 } else { 2 }) + 3)"),
+            (
+                "if a { xs } else { ys }.len()",
+                "(if a { xs } else { ys }).len()",
+            ),
+            (
+                "if a { r1 } else { r2 }.title",
+                "(if a { r1 } else { r2 }).title",
+            ),
+            (
+                "1 + if a { 1 } else { 2 } * 3",
+                "(1 + ((if a { 1 } else { 2 }) * 3))",
+            ),
+            (
+                "if a || b { 1 } else { 2 }",
+                "(if (a || b) { 1 } else { 2 })",
+            ),
+            (
+                "if a { 1 } else if b { 2 } else { 3 } + 4",
+                "((if a { 1 } else if b { 2 } else { 3 }) + 4)",
+            ),
+            (
+                "if a { 1 + 2 } else { 3 * 4 }",
+                "(if a { (1 + 2) } else { (3 * 4) })",
+            ),
+            (
+                "if a { if b { 1 } else { 2 } } else { 3 }",
+                "(if a { (if b { 1 } else { 2 }) } else { 3 })",
+            ),
+            (
+                "if (if a { b } else { c }) { 1 } else { 2 }",
+                "(if (if a { b } else { c }) { 1 } else { 2 })",
+            ),
+            (
+                "if a { 1 } else { 2 } == 1 && ok",
+                "(((if a { 1 } else { 2 }) == 1) && ok)",
+            ),
+            (
+                "-if a { xs } else { ys }.len()",
+                "(-(if a { xs } else { ys }).len())",
+            ),
         ] {
             assert_eq!(shape(source), expected, "{source}");
         }

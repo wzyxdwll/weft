@@ -2905,3 +2905,136 @@ fn cli_snapshot_supports_scroll_view_and_text_input_clipped_hit_rects() {
         "button below viewport must have null hit_rect: {below_node}"
     );
 }
+
+#[test]
+fn cli_snapshot_explain_bg_follows_conditional_style_selection_and_later_modifier() {
+    let dir = TempDir::new();
+    let styles_src = concat!(
+        "pub style s_done { bg: #11aa33 }\n",
+        "pub style s_todo { bg: theme.accent }\n",
+    );
+    fs::write(dir.path.join("styles.wf"), styles_src).unwrap();
+    let entry = dir.path.join("app.wf");
+
+    let run = |done_lit: &str| {
+        let app_src = format!(
+            concat!(
+                "import \"./styles.wf\" {{ s_done, s_todo }}\n",
+                "component App {{\n",
+                "  state done: bool = {done}\n",
+                "  view {{\n",
+                "    Column {{\n",
+                "      Button(\"pick\").use(if done {{ s_done }} else {{ s_todo }})\n",
+                "      Button(\"over\").use(if done {{ s_done }} else {{ s_todo }}).bg(#990000)\n",
+                "    }}\n",
+                "  }}\n",
+                "}}\n",
+            ),
+            done = done_lit
+        );
+        fs::write(&entry, &app_src).unwrap();
+        let entry_arg = entry.to_str().expect("temp path is UTF-8");
+        let pick = run_weft_json(&[
+            "snapshot",
+            entry_arg,
+            "--node",
+            "view[0].0",
+            "--explain",
+            "bg",
+        ]);
+        let over = run_weft_json(&[
+            "snapshot",
+            entry_arg,
+            "--node",
+            "view[0].1",
+            "--explain",
+            "bg",
+        ]);
+        (app_src, pick, over)
+    };
+
+    // State 1: done = true -> `s_done` definition in `styles.wf`.
+    let (app_true, pick_true, over_true) = run("true");
+    let exp_true = pick_true.get("explanation").expect("explanation");
+    let src_true = exp_true.get("source").expect("source");
+    assert_eq!(
+        src_true.get("kind").and_then(JsonValue::as_str),
+        Some("definition")
+    );
+    assert_eq!(
+        src_true.get("definition").and_then(JsonValue::as_str),
+        Some("s_done")
+    );
+    assert_eq!(
+        src_true.get("file").and_then(JsonValue::as_str),
+        Some("styles.wf")
+    );
+    assert_span_slices(
+        src_true.get("span").expect("source span"),
+        styles_src,
+        "bg: #11aa33",
+    );
+    assert!(matches!(exp_true.get("token"), Some(JsonValue::Null)));
+
+    // Later `.bg(#990000)` modifier wins in both states.
+    let over_src_true = over_true
+        .get("explanation")
+        .and_then(|e| e.get("source"))
+        .expect("override source");
+    assert_eq!(
+        over_src_true.get("kind").and_then(JsonValue::as_str),
+        Some("modifier")
+    );
+    assert!(matches!(
+        over_src_true.get("definition"),
+        Some(JsonValue::Null)
+    ));
+    assert_eq!(
+        over_src_true.get("file").and_then(JsonValue::as_str),
+        Some("app.wf")
+    );
+    assert_span_slices(
+        over_src_true.get("span").expect("modifier span"),
+        &app_true,
+        ".bg(#990000)",
+    );
+
+    // State 2: done = false -> `s_todo` definition in `styles.wf`, token `"accent"`.
+    let (_app_false, pick_false, over_false) = run("false");
+    let exp_false = pick_false.get("explanation").expect("explanation");
+    let src_false = exp_false.get("source").expect("source");
+    assert_eq!(
+        src_false.get("kind").and_then(JsonValue::as_str),
+        Some("definition")
+    );
+    assert_eq!(
+        src_false.get("definition").and_then(JsonValue::as_str),
+        Some("s_todo")
+    );
+    assert_eq!(
+        src_false.get("file").and_then(JsonValue::as_str),
+        Some("styles.wf")
+    );
+    assert_span_slices(
+        src_false.get("span").expect("source span"),
+        styles_src,
+        "bg: theme.accent",
+    );
+    assert_eq!(
+        exp_false.get("token").and_then(JsonValue::as_str),
+        Some("accent")
+    );
+
+    let over_src_false = over_false
+        .get("explanation")
+        .and_then(|e| e.get("source"))
+        .expect("override source");
+    assert_eq!(
+        over_src_false.get("kind").and_then(JsonValue::as_str),
+        Some("modifier")
+    );
+    assert!(matches!(
+        over_src_false.get("definition"),
+        Some(JsonValue::Null)
+    ));
+}

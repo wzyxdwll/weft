@@ -10,7 +10,7 @@ use std::sync::Arc;
 use weft_compiler::program::{
     Action, ActionId, ActionStmt, CallViewNode, Component, ComponentId, ContextId, FieldId,
     LoopVarId, NodeId, PropArgValue, Provide, TemplatePart, ThemeId, ThemeMember, TypedExpr,
-    TypedExprKind,
+    TypedExprKind, TypedIfExpr,
 };
 use weft_compiler::{ExecutableProgram, Number, RecordId, ThemeValues, ValueType};
 use weft_runtime::{Runtime, ScopeId, SignalId, UntypedSignalId};
@@ -725,6 +725,13 @@ fn collect_expr_fields(expr: &TypedExpr, out: &mut Vec<FieldId>) {
             collect_expr_fields(option, out);
             collect_expr_fields(default, out);
         }
+        TypedExprKind::If(if_expr) => {
+            for branch in if_expr.branches() {
+                collect_expr_fields(branch.condition(), out);
+                collect_expr_fields(branch.value(), out);
+            }
+            collect_expr_fields(if_expr.else_value(), out);
+        }
     }
 }
 
@@ -794,6 +801,13 @@ fn collect_expr_loop_vars(expr: &TypedExpr, out: &mut Vec<LoopVarId>) {
         TypedExprKind::OptionUnwrapOr { option, default } => {
             collect_expr_loop_vars(option, out);
             collect_expr_loop_vars(default, out);
+        }
+        TypedExprKind::If(if_expr) => {
+            for branch in if_expr.branches() {
+                collect_expr_loop_vars(branch.condition(), out);
+                collect_expr_loop_vars(branch.value(), out);
+            }
+            collect_expr_loop_vars(if_expr.else_value(), out);
         }
     }
 }
@@ -4101,7 +4115,72 @@ fn eval_expr(
                 defaults,
             ),
         },
+        TypedExprKind::If(if_expr) => eval_if_expr(
+            if_expr,
+            runtime,
+            signals,
+            params,
+            loops,
+            string_budget,
+            defaults,
+        ),
     }
+}
+
+/// Evaluate a conditional expression iteratively across both its branches and any nested
+/// conditional in the selected value position, so nested `if` values consume no extra stack
+/// frames and `eval_expr`'s own frame does not grow.
+#[inline(never)]
+fn eval_if_expr(
+    mut if_expr: &TypedIfExpr,
+    runtime: &mut Runtime,
+    signals: &(impl SignalLookup + ?Sized),
+    params: &[Value],
+    loops: &(impl LoopLookup + ?Sized),
+    string_budget: &StringMemoryBudget,
+    defaults: &RecordDefaults,
+) -> Result<Value, EvalError> {
+    loop {
+        let mut selected = if_expr.else_value();
+        for branch in if_expr.branches() {
+            match eval_expr(
+                branch.condition(),
+                runtime,
+                signals,
+                params,
+                loops,
+                string_budget,
+                defaults,
+            )? {
+                Value::Bool(true) => {
+                    selected = branch.value();
+                    break;
+                }
+                Value::Bool(false) => {}
+                other => return Err(non_bool_condition_error(&other)),
+            }
+        }
+        if let TypedExprKind::If(nested) = selected.kind() {
+            if_expr = nested;
+            continue;
+        }
+        return eval_expr(
+            selected,
+            runtime,
+            signals,
+            params,
+            loops,
+            string_budget,
+            defaults,
+        );
+    }
+}
+
+#[inline(never)]
+fn non_bool_condition_error(other: &Value) -> EvalError {
+    EvalError::Runtime(format!(
+        "conditional expression condition must be `bool`, found `{other}`"
+    ))
 }
 
 /// Evaluate an operand that the compiler has typed as an option.

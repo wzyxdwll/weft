@@ -96,6 +96,7 @@ M2b 实现提交 `b35aeb7` 已通过上述四项 CI。[M2b CI](https://github.co
 ## 第二阶段：视觉管线、帧剖析、桌面原生集成与数据基建（M4 ~ M6）
 
 ### M4 — 完整 2D 视觉管线、媒体、动画与早期帧剖析
+- [x] **条件表达式与条件样式**：`if` 表达式与条件 `.use(...)`，使同一个元素可随状态改变标签与样式并保留焦点（[RFC 0012](docs/rfcs/0012-conditional-expressions.md)）
 - [ ] **视觉特效**：`clip`/`overflow: hidden`、`opacity` 层、线性/径向 `Gradient`、高斯模糊阴影（`draw_blurred_rounded_rect`）与毛玻璃模糊
 - [ ] **媒体与矢量**：PNG / JPEG / WebP 异步解码与 GPU 纹理缓存、SVG 矢量图标
 - [ ] **自定义 `Canvas` 逃生舱**：直接向 `DisplayList` / Vello 路径绘图的 2D 接口（用于图表与节点连线）

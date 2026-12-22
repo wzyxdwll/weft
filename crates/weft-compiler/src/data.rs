@@ -3,9 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use weft_syntax::{CallArg, CallExpr, Diagnostic, Expr, MethodCallExpr, Span};
+use weft_syntax::{CallArg, CallExpr, Diagnostic, Expr, ExprKind, IfExpr, MethodCallExpr, Span};
 
-use crate::program::{TypedExpr, TypedExprKind};
+use crate::program::{TypedExpr, TypedExprKind, TypedIfBranch, TypedIfExpr};
 use crate::records::type_depth;
 use crate::types::{ListTypeId, OptionTypeId, RecordId, ValueType, MAX_TYPE_DEPTH};
 use crate::{check_expr, coerce_checked, CheckedExpr, Cx, Expected, Scope};
@@ -307,6 +307,432 @@ fn infer_list(
     CheckedExpr {
         ty: Some(ty),
         expr: lowered.map(|items| TypedExpr::new(ty, expr.span, TypedExprKind::List(items))),
+    }
+}
+
+fn is_conditional_literal(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::None | ExprKind::Some(_) | ExprKind::List(_)
+    )
+}
+
+fn is_untyped_conditional_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::None => true,
+        ExprKind::List(items) => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// Choose the anchor value index of an unannotated conditional purely from syntax,
+/// where `0..branches.len()` are branch values and `branches.len()` is `else_value`.
+fn choose_conditional_anchor(if_expr: &IfExpr) -> Option<usize> {
+    let values = if_expr
+        .branches
+        .iter()
+        .map(|branch| &branch.value)
+        .chain(std::iter::once(&if_expr.else_value));
+    if let Some((idx, _)) = values
+        .clone()
+        .enumerate()
+        .find(|(_, value)| !is_conditional_literal(value))
+    {
+        return Some(idx);
+    }
+    values
+        .enumerate()
+        .find(|(_, value)| !is_untyped_conditional_literal(value))
+        .map(|(idx, _)| idx)
+}
+
+fn conditional_value(if_expr: &IfExpr, idx: usize) -> &Expr {
+    if idx < if_expr.branches.len() {
+        &if_expr.branches[idx].value
+    } else {
+        &if_expr.else_value
+    }
+}
+
+fn build_typed_if(
+    ty: ValueType,
+    span: Span,
+    conds: Vec<TypedExpr>,
+    mut vals: Vec<TypedExpr>,
+) -> CheckedExpr {
+    let else_value = vals
+        .pop()
+        .expect("conditional expression always has an else value");
+    let branches = conds
+        .into_iter()
+        .zip(vals)
+        .map(|(condition, value)| TypedIfBranch::new(condition, value))
+        .collect();
+    CheckedExpr {
+        ty: Some(ty),
+        expr: Some(TypedExpr::new(
+            ty,
+            span,
+            TypedExprKind::If(Box::new(TypedIfExpr::new(branches, else_value))),
+        )),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IfCheckMode {
+    Expected(ValueType),
+    Poisoned,
+    InferNoAnchor,
+    InferWaitAnchor,
+    InferNumeric {
+        anchor: ValueType,
+        result: ValueType,
+    },
+    InferExact(ValueType),
+    InferAnchorFailed,
+}
+
+#[derive(Clone, Copy)]
+enum IfCheckStep {
+    Anchor,
+    Condition(usize),
+    Value(usize),
+}
+
+struct IfCheckState {
+    mode: IfCheckMode,
+    anchor_idx: Option<usize>,
+    anchor_diags: Option<Vec<Diagnostic>>,
+    anchor_checked: Option<CheckedExpr>,
+    cursor: usize,
+    lowered_conds: Option<Vec<TypedExpr>>,
+    lowered_vals: Option<Vec<TypedExpr>>,
+    numeric_vals: Option<Vec<CheckedExpr>>,
+}
+
+/// Validate a checked expression as a `bool` condition, emitting `type.mismatch` at `cond.span`
+/// when it has any other known type.
+pub(crate) fn finish_bool_condition(
+    cx: &Cx<'_>,
+    cond: &Expr,
+    checked: CheckedExpr,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<TypedExpr> {
+    match checked.ty {
+        Some(ValueType::Bool) => checked.expr,
+        Some(ty) => {
+            diagnostics.push(Diagnostic::coded(
+                "type.mismatch",
+                format!("condition expects `bool`, found `{}`", cx.types.label(ty)),
+                cond.span,
+            ));
+            None
+        }
+        None => None,
+    }
+}
+
+/// Check `cond` in `scope` and require it to have type `bool`.
+#[inline(never)]
+pub(crate) fn check_bool_condition(
+    cx: &mut Cx<'_>,
+    cond: &Expr,
+    scope: &Scope,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<TypedExpr> {
+    let checked = check_expr(cx, cond, Expected::Infer, scope, diagnostics);
+    finish_bool_condition(cx, cond, checked, diagnostics)
+}
+
+/// `if cond { value } { else if cond { value } } else { value }`.
+/// Chain state lives on the heap and all bookkeeping stays in non-recursive helpers so nested
+/// conditionals add one small frame per level.
+#[inline(never)]
+pub(crate) fn check_if(
+    cx: &mut Cx<'_>,
+    expr: &Expr,
+    if_expr: &IfExpr,
+    expected: Expected,
+    scope: &Scope,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> CheckedExpr {
+    let mut state = init_if_check(if_expr, expected);
+    while let Some((step, target_expr, step_expected)) =
+        next_if_check_step(&mut state, if_expr, diagnostics)
+    {
+        let out_diags = if matches!(step, IfCheckStep::Anchor) {
+            state.anchor_diags.as_mut().expect("anchor diagnostics")
+        } else {
+            &mut *diagnostics
+        };
+        let checked = check_expr(cx, target_expr, step_expected, scope, out_diags);
+        record_if_check_step(cx, &mut state, if_expr, step, checked, diagnostics);
+    }
+    finish_if_check(expr.span, state)
+}
+
+#[inline(never)]
+fn init_if_check(if_expr: &IfExpr, expected: Expected) -> Box<IfCheckState> {
+    let branch_count = if_expr.branches.len();
+    match expected {
+        Expected::Type(target) => Box::new(IfCheckState {
+            mode: IfCheckMode::Expected(target),
+            anchor_idx: None,
+            anchor_diags: None,
+            anchor_checked: None,
+            cursor: 0,
+            lowered_conds: Some(Vec::with_capacity(branch_count)),
+            lowered_vals: Some(Vec::with_capacity(branch_count + 1)),
+            numeric_vals: None,
+        }),
+        Expected::Poisoned => Box::new(IfCheckState {
+            mode: IfCheckMode::Poisoned,
+            anchor_idx: None,
+            anchor_diags: None,
+            anchor_checked: None,
+            cursor: 0,
+            lowered_conds: None,
+            lowered_vals: None,
+            numeric_vals: None,
+        }),
+        Expected::Infer => match choose_conditional_anchor(if_expr) {
+            Some(anchor_idx) => Box::new(IfCheckState {
+                mode: IfCheckMode::InferWaitAnchor,
+                anchor_idx: Some(anchor_idx),
+                anchor_diags: Some(Vec::new()),
+                anchor_checked: None,
+                cursor: 0,
+                lowered_conds: None,
+                lowered_vals: None,
+                numeric_vals: None,
+            }),
+            None => Box::new(IfCheckState {
+                mode: IfCheckMode::InferNoAnchor,
+                anchor_idx: None,
+                anchor_diags: None,
+                anchor_checked: None,
+                cursor: 0,
+                lowered_conds: None,
+                lowered_vals: None,
+                numeric_vals: None,
+            }),
+        },
+    }
+}
+
+#[inline(never)]
+fn next_if_check_step<'a>(
+    state: &mut IfCheckState,
+    if_expr: &'a IfExpr,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<(IfCheckStep, &'a Expr, Expected)> {
+    if matches!(state.mode, IfCheckMode::InferWaitAnchor) {
+        let idx = state.anchor_idx.expect("anchor index");
+        return Some((
+            IfCheckStep::Anchor,
+            conditional_value(if_expr, idx),
+            Expected::Infer,
+        ));
+    }
+    let branch_count = if_expr.branches.len();
+    let total_slots = branch_count * 2;
+    while state.cursor <= total_slots {
+        let pos = state.cursor;
+        state.cursor += 1;
+        if pos < total_slots && pos.is_multiple_of(2) {
+            let idx = pos / 2;
+            return Some((
+                IfCheckStep::Condition(idx),
+                &if_expr.branches[idx].condition,
+                Expected::Infer,
+            ));
+        }
+        let idx = if pos == total_slots {
+            branch_count
+        } else {
+            pos / 2
+        };
+        let val_expr = conditional_value(if_expr, idx);
+        if state.anchor_idx == Some(idx) {
+            diagnostics.extend(state.anchor_diags.take().expect("anchor diagnostics once"));
+            let checked = state.anchor_checked.take().expect("anchor value once");
+            match state.mode {
+                IfCheckMode::InferNumeric { .. } => {
+                    if checked.expr.is_none() {
+                        state.numeric_vals = None;
+                    } else if let Some(vals) = &mut state.numeric_vals {
+                        vals.push(checked);
+                    }
+                }
+                IfCheckMode::InferExact(_) => match checked.expr {
+                    Some(value) => {
+                        if let Some(vals) = &mut state.lowered_vals {
+                            vals.push(value);
+                        }
+                    }
+                    None => state.lowered_vals = None,
+                },
+                IfCheckMode::InferAnchorFailed => {}
+                _ => unreachable!("only inferred conditionals have an anchor"),
+            }
+            continue;
+        }
+        let step_expected = match state.mode {
+            IfCheckMode::Expected(target) | IfCheckMode::InferExact(target) => {
+                Expected::Type(target)
+            }
+            IfCheckMode::Poisoned | IfCheckMode::InferAnchorFailed => Expected::resolved(None),
+            IfCheckMode::InferNoAnchor => Expected::Infer,
+            IfCheckMode::InferNumeric { anchor, .. } => {
+                if is_conditional_literal(val_expr) {
+                    Expected::Type(anchor)
+                } else {
+                    Expected::Infer
+                }
+            }
+            IfCheckMode::InferWaitAnchor => unreachable!("anchor handled above"),
+        };
+        return Some((IfCheckStep::Value(idx), val_expr, step_expected));
+    }
+    None
+}
+
+#[inline(never)]
+fn record_if_check_step(
+    cx: &Cx<'_>,
+    state: &mut IfCheckState,
+    if_expr: &IfExpr,
+    step: IfCheckStep,
+    checked: CheckedExpr,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match step {
+        IfCheckStep::Anchor => {
+            let branch_count = if_expr.branches.len();
+            match checked.ty {
+                Some(ty) if ty.is_numeric() => {
+                    state.mode = IfCheckMode::InferNumeric {
+                        anchor: ty,
+                        result: ty,
+                    };
+                    state.lowered_conds = Some(Vec::with_capacity(branch_count));
+                    state.numeric_vals = Some(Vec::with_capacity(branch_count + 1));
+                }
+                Some(ty) => {
+                    state.mode = IfCheckMode::InferExact(ty);
+                    state.lowered_conds = Some(Vec::with_capacity(branch_count));
+                    state.lowered_vals = Some(Vec::with_capacity(branch_count + 1));
+                }
+                None => {
+                    state.mode = IfCheckMode::InferAnchorFailed;
+                }
+            }
+            state.anchor_checked = Some(checked);
+        }
+        IfCheckStep::Condition(idx) => {
+            let cond = &if_expr.branches[idx].condition;
+            match finish_bool_condition(cx, cond, checked, diagnostics) {
+                Some(expr) => {
+                    if let Some(conds) = &mut state.lowered_conds {
+                        conds.push(expr);
+                    }
+                }
+                None => state.lowered_conds = None,
+            }
+        }
+        IfCheckStep::Value(idx) => {
+            let val_expr = conditional_value(if_expr, idx);
+            match &mut state.mode {
+                IfCheckMode::Expected(target) | IfCheckMode::InferExact(target) => {
+                    let target = *target;
+                    match coerce_checked(target, checked) {
+                        Ok(Some(value)) => {
+                            if let Some(vals) = &mut state.lowered_vals {
+                                vals.push(value);
+                            }
+                        }
+                        Ok(None) => state.lowered_vals = None,
+                        Err(found) => {
+                            diagnostics.push(Diagnostic::coded(
+                                "type.mismatch",
+                                format!(
+                                    "conditional branch has type `{}`, expected `{}`",
+                                    cx.types.label(found),
+                                    cx.types.label(target)
+                                ),
+                                val_expr.span,
+                            ));
+                            state.lowered_vals = None;
+                        }
+                    }
+                }
+                IfCheckMode::InferNumeric { anchor, result } => {
+                    if is_conditional_literal(val_expr) {
+                        state.numeric_vals = None;
+                    } else {
+                        match checked.ty {
+                            Some(ty) if ty.is_numeric() => {
+                                if ty == ValueType::Float {
+                                    *result = ValueType::Float;
+                                }
+                                if checked.expr.is_none() {
+                                    state.numeric_vals = None;
+                                } else if let Some(vals) = &mut state.numeric_vals {
+                                    vals.push(checked);
+                                }
+                            }
+                            Some(found) => {
+                                diagnostics.push(Diagnostic::coded(
+                                    "type.mismatch",
+                                    format!(
+                                        "conditional branch has type `{}`, expected `{}`",
+                                        cx.types.label(found),
+                                        cx.types.label(*anchor)
+                                    ),
+                                    val_expr.span,
+                                ));
+                                state.numeric_vals = None;
+                            }
+                            None => state.numeric_vals = None,
+                        }
+                    }
+                }
+                IfCheckMode::Poisoned
+                | IfCheckMode::InferNoAnchor
+                | IfCheckMode::InferAnchorFailed => {}
+                IfCheckMode::InferWaitAnchor => unreachable!("anchor handled before values"),
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn finish_if_check(span: Span, state: Box<IfCheckState>) -> CheckedExpr {
+    match state.mode {
+        IfCheckMode::Expected(ty) | IfCheckMode::InferExact(ty) => {
+            match (state.lowered_conds, state.lowered_vals) {
+                (Some(conds), Some(vals)) => build_typed_if(ty, span, conds, vals),
+                _ => CheckedExpr::unknown(),
+            }
+        }
+        IfCheckMode::InferNumeric { result, .. } => {
+            let (Some(conds), Some(checked_vals)) = (state.lowered_conds, state.numeric_vals)
+            else {
+                return CheckedExpr::unknown();
+            };
+            let vals: Option<Vec<TypedExpr>> = checked_vals
+                .into_iter()
+                .map(|checked| coerce_checked(result, checked).ok().flatten())
+                .collect();
+            match vals {
+                Some(vals) => build_typed_if(result, span, conds, vals),
+                None => CheckedExpr::unknown(),
+            }
+        }
+        IfCheckMode::Poisoned
+        | IfCheckMode::InferNoAnchor
+        | IfCheckMode::InferAnchorFailed
+        | IfCheckMode::InferWaitAnchor => CheckedExpr::unknown(),
     }
 }
 

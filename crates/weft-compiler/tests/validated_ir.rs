@@ -79,6 +79,12 @@ fn expr_mentions_field(expr: &TypedExpr, target: FieldId) -> bool {
         TypedExprKind::OptionUnwrapOr { option, default } => {
             expr_mentions_field(option, target) || expr_mentions_field(default, target)
         }
+        TypedExprKind::If(if_expr) => {
+            if_expr.branches().iter().any(|branch| {
+                expr_mentions_field(branch.condition(), target)
+                    || expr_mentions_field(branch.value(), target)
+            }) || expr_mentions_field(if_expr.else_value(), target)
+        }
     }
 }
 
@@ -123,7 +129,8 @@ fn eval_numeric_ir(expr: &TypedExpr) -> Result<Number, &'static str> {
         | TypedExprKind::Some(_)
         | TypedExprKind::OptionIsSome(_)
         | TypedExprKind::OptionIsNone(_)
-        | TypedExprKind::OptionUnwrapOr { .. } => Err("non-numeric constant expression"),
+        | TypedExprKind::OptionUnwrapOr { .. }
+        | TypedExprKind::If(_) => Err("non-numeric constant expression"),
     }
 }
 
