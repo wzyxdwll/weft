@@ -1842,7 +1842,7 @@ fn cli_snapshot_style_includes_flex_fields_and_explain_grow() {
     let plain_raw = run_weft_raw(&["snapshot", entry_arg, "--node", "view[0].0"]);
     assert!(
         plain_raw.contains(
-            r##""color":"#ffffffff","grow":0,"shrink":1,"min_width":null,"max_width":null,"min_height":null,"max_height":null}"##
+            r##""color":"#ffffffff","grow":0,"shrink":1,"min_width":null,"max_width":null,"min_height":null,"max_height":null,"opacity":1,"clip":null,"shadow":null}"##
         ),
         "unexpected plain style JSON: {plain_raw}"
     );
@@ -1863,7 +1863,7 @@ fn cli_snapshot_style_includes_flex_fields_and_explain_grow() {
     ]);
     assert!(
         styled_raw.contains(
-            r##""color":"#ffffffff","grow":1.5,"shrink":0,"min_width":40,"max_width":240,"min_height":16,"max_height":120}"##
+            r##""color":"#ffffffff","grow":1.5,"shrink":0,"min_width":40,"max_width":240,"min_height":16,"max_height":120,"opacity":1,"clip":null,"shadow":null}"##
         ),
         "unexpected styled JSON: {styled_raw}"
     );

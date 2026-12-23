@@ -35,6 +35,8 @@ mod data_tests;
 #[cfg(test)]
 mod default_budget_tests;
 #[cfg(test)]
+mod effects_tests;
+#[cfg(test)]
 mod flex_tests;
 #[cfg(test)]
 mod focus_tests;
@@ -73,7 +75,8 @@ pub use coordinator::{
 pub use frame::{build_frame, HitButton};
 pub use frame::{
     prepare_frame, CommittedNode, FrameStage, PreparedFrame, PreparedNode, ResolvedBorder,
-    ResolvedNodeStyle, DEFAULT_MAX_FRAME_TEXT_BYTES,
+    ResolvedFill, ResolvedGradient, ResolvedNodeStyle, ResolvedShadow,
+    DEFAULT_MAX_FRAME_TEXT_BYTES,
 };
 pub use host::{
     check_host_binding, check_host_write, release_host_value, release_host_write, HostError,

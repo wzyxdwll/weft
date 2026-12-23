@@ -1,0 +1,38 @@
+pub theme dark {
+    window_bg: #0f172a
+    surface: #1e293b
+    text: #f8fafc
+    muted: #94a3b8
+    accent: #0ea5e9
+    button_bg: #334155
+    button_hover_bg: #475569
+    button_radius: 8
+}
+
+pub theme light {
+    window_bg: #f1f5f9
+    surface: #ffffff
+    text: #0f172a
+    muted: #475569
+    accent: #7c3aed
+    button_bg: #e2e8f0
+    button_hover_bg: #cbd5e1
+    button_radius: 8
+}
+
+// The size every sample shares, so that the labels line up.
+pub style sample {
+    width: 122
+    height: 72
+    radius: 14
+}
+
+pub style label {
+    width: 126
+    size: 11
+    color: theme.muted
+}
+
+pub style solid { opacity: 1 }
+
+pub style faded { opacity: 0.35 }

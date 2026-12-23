@@ -561,8 +561,12 @@ fn checklist_long_title_wraps_taller_at_narrow_viewport() {
             | PaintCommand::FillRoundedBorder { rect, .. }
             | PaintCommand::DrawText { rect, .. }
             | PaintCommand::DrawTextLine { rect, .. }
-            | PaintCommand::PushClip { rect, .. } => *rect,
-            PaintCommand::PopClip => continue,
+            | PaintCommand::PushClip { rect, .. }
+            | PaintCommand::FillGradient { rect, .. }
+            | PaintCommand::DrawShadow { rect, .. } => *rect,
+            PaintCommand::PopClip | PaintCommand::PushOpacity { .. } | PaintCommand::PopOpacity => {
+                continue
+            }
         };
         assert!(
             rect.x >= panel_rect.x

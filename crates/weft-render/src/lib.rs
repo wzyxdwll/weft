@@ -9,8 +9,11 @@ use std::num::NonZeroUsize;
 #[cfg(feature = "gpu")]
 use std::ops::Range;
 
+mod effects;
 #[cfg(feature = "gpu")]
 mod text_cache;
+
+pub use effects::{BoxFill, Gradient, GradientKind};
 
 #[cfg(feature = "gpu")]
 use parley::{
@@ -20,7 +23,7 @@ use parley::{
 #[cfg(feature = "gpu")]
 use vello::kurbo::{Affine, Diagonal2, RoundedRect, Shape, Stroke};
 #[cfg(feature = "gpu")]
-use vello::peniko::{Color as PenikoColor, Fill};
+use vello::peniko::{BlendMode, Color as PenikoColor, Fill};
 #[cfg(feature = "gpu")]
 use vello::wgpu;
 #[cfg(feature = "gpu")]
@@ -145,6 +148,39 @@ pub enum PaintCommand {
         weight: FontWeight,
         color: Color,
     },
+    /// Fill a rounded rectangle with a gradient; see [`Gradient`] for what paints nothing.
+    FillGradient {
+        rect: Rect,
+        radius: f32,
+        gradient: Gradient,
+    },
+    /// The shadow of a box, as CSS `box-shadow` without spread: the shape of the box, moved by the
+    /// offset and blurred by a Gaussian with a standard deviation of `blur / 2`, reaching
+    /// `1.5 * blur` beyond the moved shape. All values are logical pixels.
+    ///
+    /// `rect` and `radius` are those of the border box that casts the shadow, not of the shadow.
+    /// A radius above half the shorter side counts as that half. A blur of 0 or less has a sharp,
+    /// antialiased edge. Nothing is painted for a box without a positive width and height or for a
+    /// color with alpha 0.
+    DrawShadow {
+        rect: Rect,
+        radius: f32,
+        offset_x: f32,
+        offset_y: f32,
+        blur: f32,
+        color: Color,
+        /// Also paint the shadow beneath the box. Otherwise the box is cut out of it.
+        under_box: bool,
+    },
+    /// Start a group that is drawn as one picture and then blended once with `opacity`. It does
+    /// not clip.
+    ///
+    /// Every `PushOpacity` must be balanced by a [`PaintCommand::PopOpacity`], properly nested
+    /// with the clips. An opacity of 1 or more, or NaN, draws the group as it is; at 0 or less
+    /// nothing in it is drawn.
+    PushOpacity { opacity: f32 },
+    /// End the most recently started opacity group.
+    PopOpacity,
     /// Push a rounded-rectangle clip layer in logical coordinates.
     /// Every `PushClip` must be balanced by a matching [`PaintCommand::PopClip`].
     PushClip { rect: Rect, radius: f32 },
@@ -183,21 +219,30 @@ impl DisplayList {
     }
 
     /// Paint the fill first, then the border entirely inside the outer rounded rectangle.
+    ///
+    /// `radius` is limited to half the shorter side. A color fill becomes a
+    /// [`PaintCommand::FillRoundedRect`] and a gradient a [`PaintCommand::FillGradient`].
     pub fn paint_box(
         &mut self,
         rect: Rect,
         radius: f32,
-        fill: Option<Color>,
+        fill: Option<BoxFill>,
         border: Option<(f32, Color)>,
     ) {
         let half = rect.width.min(rect.height) * 0.5;
         let radius = radius.min(half);
-        if let Some(color) = fill {
-            self.push(PaintCommand::FillRoundedRect {
+        match fill {
+            Some(BoxFill::Color(color)) => self.push(PaintCommand::FillRoundedRect {
                 rect,
                 radius,
                 color,
-            });
+            }),
+            Some(BoxFill::Gradient(gradient)) => self.push(PaintCommand::FillGradient {
+                rect,
+                radius,
+                gradient,
+            }),
+            None => {}
         }
         if let Some((width, color)) = border.filter(|(w, _)| *w > 0.0 && half > 0.0) {
             if width >= half {
@@ -227,6 +272,23 @@ impl DisplayList {
 
     pub fn commands(&self) -> &[PaintCommand] {
         &self.commands
+    }
+
+    /// The number of commands.
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Whether there is no command.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// Keep the first `len` commands and drop the rest; a `len` at or beyond [`DisplayList::len`]
+    /// changes nothing. The caller keeps the clips and opacity groups balanced, for example by
+    /// truncating to a length taken before an element was painted.
+    pub fn truncate(&mut self, len: usize) {
+        self.commands.truncate(len);
     }
 
     pub fn clear(&mut self) {
@@ -2367,11 +2429,21 @@ impl Bounds {
     }
 }
 
-/// What a drawing command can touch; `None` for the clip commands, which are never culled.
+/// The bounds of a clip pushed inside `outer`. `margin` is one device pixel in logical units:
+/// antialiasing lets a clip and a shape that nearly touch share a pixel.
+#[cfg(feature = "gpu")]
+fn clip_bounds(rect: Rect, margin: f64, outer: Option<&Bounds>) -> Bounds {
+    let bounds = Bounds::of(rect).extended(margin);
+    outer.map_or(bounds, |outer| bounds.intersection(*outer))
+}
+
+/// What a drawing command can touch; `None` for the clip and opacity commands, which are never
+/// culled by bounds.
 #[cfg(feature = "gpu")]
 fn command_bounds(cmd: &PaintCommand) -> Option<Bounds> {
     let bounds = match cmd {
         PaintCommand::FillRoundedRect { rect, .. }
+        | PaintCommand::FillGradient { rect, .. }
         | PaintCommand::DrawText { rect, .. }
         | PaintCommand::DrawTextLine { rect, .. } => Bounds::of(*rect).sorted(),
         PaintCommand::StrokeRoundedRect {
@@ -2384,7 +2456,20 @@ fn command_bounds(cmd: &PaintCommand) -> Option<Bounds> {
             let outward = if *width >= 0.0 { 0.0 } else { -width };
             Bounds::of(*rect).sorted().extended(f64::from(outward))
         }
-        PaintCommand::PushClip { .. } | PaintCommand::PopClip => return None,
+        PaintCommand::DrawShadow { .. } => {
+            let area = effects::Shadow::of(cmd)?.area();
+            Bounds {
+                x0: area.x0,
+                y0: area.y0,
+                x1: area.x1,
+                y1: area.y1,
+            }
+            .sorted()
+        }
+        PaintCommand::PushClip { .. }
+        | PaintCommand::PopClip
+        | PaintCommand::PushOpacity { .. }
+        | PaintCommand::PopOpacity => return None,
     };
     Some(bounds)
 }
@@ -2397,14 +2482,17 @@ fn encode_display_list(
     scale_factor: f64,
 ) {
     let scale = Affine::scale(scale_factor);
-    // Antialiasing lets a clip and a shape that nearly touch share a pixel, so every clip
-    // counts as one device pixel larger on each side.
+    // Every clip counts as one device pixel larger on each side; see `clip_bounds`.
     let margin = 1.0 / scale_factor;
     let mut clips: Vec<Bounds> = Vec::new();
+    let mut layer_plans = effects::plan_layers(display_list.commands(), scale_factor).into_iter();
+    // The open opacity groups, and how many of them hide their content.
+    let mut groups: Vec<effects::LayerPlan> = Vec::new();
+    let mut hidden = 0_usize;
 
     for cmd in display_list.commands() {
-        if let (Some(clip), Some(bounds)) = (clips.last(), command_bounds(cmd)) {
-            if bounds.is_outside(*clip) {
+        if let Some(bounds) = command_bounds(cmd) {
+            if hidden > 0 || clips.last().is_some_and(|clip| bounds.is_outside(*clip)) {
                 continue;
             }
         }
@@ -2439,7 +2527,7 @@ fn encode_display_list(
                 width,
                 color,
             } => {
-                let tolerance = 0.1 / scale_factor.clamp(1.0, 16.0);
+                let tolerance = effects::path_tolerance(scale_factor);
                 let mut ring = rounded_shape(*rect, *radius).to_path(tolerance);
                 let inner = rect.inset(*width, *width);
                 ring.extend(
@@ -2447,6 +2535,36 @@ fn encode_display_list(
                 );
                 scene.fill(Fill::EvenOdd, scale, color.to_peniko(), None, &ring);
             }
+            PaintCommand::FillGradient {
+                rect,
+                radius,
+                gradient,
+            } => effects::encode_gradient(scene, scale, *rect, *radius, gradient),
+            cmd @ PaintCommand::DrawShadow { .. } => {
+                if let Some(shadow) = effects::Shadow::of(cmd) {
+                    shadow.encode(scene, scale_factor);
+                }
+            }
+            PaintCommand::PushOpacity { opacity } => {
+                let plan = layer_plans.next().unwrap_or(effects::LayerPlan::Hidden);
+                match plan {
+                    effects::LayerPlan::Layer(rect) => scene.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        *opacity,
+                        Affine::IDENTITY,
+                        &rect,
+                    ),
+                    effects::LayerPlan::Hidden => hidden += 1,
+                    effects::LayerPlan::Opaque => {}
+                }
+                groups.push(plan);
+            }
+            PaintCommand::PopOpacity => match groups.pop() {
+                Some(effects::LayerPlan::Layer(_)) => scene.pop_layer(),
+                Some(effects::LayerPlan::Hidden) => hidden -= 1,
+                Some(effects::LayerPlan::Opaque) | None => {}
+            },
             cmd @ PaintCommand::DrawText { .. } => {
                 text_engine.encode_text(scene, cmd, scale_factor);
             }
@@ -2454,8 +2572,8 @@ fn encode_display_list(
                 text_engine.encode_text_line(scene, cmd, scale_factor);
             }
             PaintCommand::PushClip { rect, radius } => {
-                let bounds = Bounds::of(*rect).extended(margin);
-                clips.push(clips.last().map_or(bounds, |top| bounds.intersection(*top)));
+                let bounds = clip_bounds(*rect, margin, clips.last());
+                clips.push(bounds);
                 if rect.width <= 0.0 || rect.height <= 0.0 {
                     let empty = vello::kurbo::Rect::new(
                         f64::from(rect.x),
@@ -2945,7 +3063,7 @@ mod tests {
         let color = Color::from_rgba8([128, 255, 0, 64]);
         assert_eq!(color, Color::rgba(128.0 / 255.0, 1.0, 0.0, 64.0 / 255.0));
         let mut dl = DisplayList::new();
-        dl.paint_box(rect, 30.0, Some(color), Some((4.0, Color::WHITE)));
+        dl.paint_box(rect, 30.0, Some(color.into()), Some((4.0, Color::WHITE)));
         assert_eq!(
             dl.commands(),
             &[
@@ -3184,6 +3302,13 @@ mod tests {
                 weight: FontWeight::Regular,
                 color: Color::WHITE,
             },
+            PaintCommand::FillGradient {
+                rect,
+                radius: 2.0,
+                gradient: gradient(GradientKind::Radial, &[Color::WHITE, Color::BLACK]),
+            },
+            // Without blur and offset it paints exactly `rect`.
+            shadow(rect, 0.0, 0.0, 0.0, true),
         ]
     }
 
@@ -3412,6 +3537,582 @@ mod tests {
                 &actual,
                 &encoded(&mut engine, &clipped(&[clip], &[]), 1.0)
             ));
+        }
+    }
+
+    fn gradient(kind: GradientKind, colors: &[Color]) -> Gradient {
+        Gradient {
+            kind,
+            colors: Arc::from(colors),
+        }
+    }
+
+    #[test]
+    fn paint_box_takes_a_color_or_a_gradient_under_the_border() {
+        let rect = Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 40.0,
+            height: 20.0,
+        };
+        let border = Some((2.0, Color::BLACK));
+        let mut list = DisplayList::new();
+        assert!(list.is_empty());
+        list.paint_box(rect, 30.0, Some(BoxFill::from(Color::WHITE)), border);
+        let border_command = list.commands()[1].clone();
+        assert_eq!(
+            list.commands()[0],
+            PaintCommand::FillRoundedRect {
+                rect,
+                radius: 10.0,
+                color: Color::WHITE,
+            }
+        );
+        assert_eq!(list.len(), 2);
+
+        let fill = gradient(GradientKind::Radial, &[Color::WHITE, Color::BLACK]);
+        let mut list = DisplayList::new();
+        list.paint_box(rect, 30.0, Some(BoxFill::Gradient(fill.clone())), border);
+        assert_eq!(
+            list.commands(),
+            &[
+                PaintCommand::FillGradient {
+                    rect,
+                    radius: 10.0,
+                    gradient: fill,
+                },
+                border_command,
+            ]
+        );
+        list.truncate(5);
+        assert_eq!(list.len(), 2);
+        list.truncate(1);
+        assert_eq!(list.len(), 1);
+        list.truncate(0);
+        assert!(list.is_empty());
+    }
+
+    #[cfg(feature = "gpu")]
+    fn shadow(rect: Rect, offset: f32, blur: f32, radius: f32, under_box: bool) -> PaintCommand {
+        PaintCommand::DrawShadow {
+            rect,
+            radius,
+            offset_x: offset,
+            offset_y: offset,
+            blur,
+            color: Color::BLACK,
+            under_box,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn linear_gradient_lines_follow_css_angles_and_reach_the_corners() {
+        use vello::kurbo::Point;
+        for rect in [
+            area(10.0, 20.0, 100.0, 100.0),
+            area(10.0, 20.0, 200.0, 50.0),
+            area(10.0, 20.0, 40.0, 160.0),
+        ] {
+            let (x, y) = (f64::from(rect.x), f64::from(rect.y));
+            let (w, h) = (f64::from(rect.width), f64::from(rect.height));
+            let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+            for (angle, start, end) in [
+                (0.0, (cx, y + h), (cx, y)),
+                (90.0, (x, cy), (x + w, cy)),
+                (180.0, (cx, y), (cx, y + h)),
+                (-90.0, (x + w, cy), (x, cy)),
+                (360.0, (cx, y + h), (cx, y)),
+            ] {
+                let line = effects::linear_gradient_line(rect, angle);
+                assert!(line.0.distance(Point::from(start)) < 1e-6, "start {angle}");
+                assert!(line.1.distance(Point::from(end)) < 1e-6, "end {angle}");
+            }
+            for angle in [0.0, 45.0, 90.0, 180.0, -90.0, 360.0] {
+                let (start, end) = effects::linear_gradient_line(rect, angle);
+                let line = end - start;
+                // Where the corners fall on the line: 0 is the first color, 1 the last.
+                let offsets = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+                    .map(|corner| (Point::from(corner) - start).dot(line) / line.hypot2());
+                let lowest = offsets.iter().copied().fold(f64::INFINITY, f64::min);
+                let highest = offsets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert!(lowest.abs() < 1e-6, "first color at {angle}: {lowest}");
+                assert!((highest - 1.0).abs() < 1e-6, "last color at {angle}");
+            }
+        }
+        // 45 degrees on a square runs from the bottom left to the top right corner.
+        let (start, end) = effects::linear_gradient_line(area(0.0, 0.0, 100.0, 100.0), 45.0);
+        assert!(start.distance(Point::new(0.0, 100.0)) < 1e-6);
+        assert!(end.distance(Point::new(100.0, 0.0)) < 1e-6);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn radial_gradients_reach_the_corners_and_colors_are_evenly_spaced() {
+        use vello::kurbo::Point;
+        for rect in [
+            area(10.0, 20.0, 100.0, 100.0),
+            area(10.0, 20.0, 200.0, 50.0),
+            area(10.0, 20.0, 40.0, 160.0),
+        ] {
+            let transform = effects::radial_gradient_transform(rect);
+            let (x, y) = (f64::from(rect.x), f64::from(rect.y));
+            let (w, h) = (f64::from(rect.width), f64::from(rect.height));
+            let center = transform * Point::ORIGIN;
+            assert!(center.distance(Point::new(x + w * 0.5, y + h * 0.5)) < 1e-6);
+            for corner in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+                let in_brush = transform.inverse() * Point::from(corner);
+                assert!((in_brush.distance(Point::ORIGIN) - 1.0).abs() < 1e-6);
+            }
+        }
+        for (count, expected) in [
+            (2, vec![0.0, 1.0]),
+            (3, vec![0.0, 0.5, 1.0]),
+            (8, (0..8).map(|i| i as f32 / 7.0).collect()),
+        ] {
+            let offsets: Vec<f32> = effects::color_stops(&vec![Color::WHITE; count])
+                .iter()
+                .map(|stop| stop.offset)
+                .collect();
+            assert_eq!(offsets, expected);
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gradients_encode_their_line_or_ellipse_and_nothing_when_empty() {
+        use vello::peniko::Gradient as PenikoGradient;
+        let mut engine = TextEngine::new();
+        let rect = area(10.0, 20.0, 80.0, 40.0);
+        let colors = [Color::WHITE, Color::BLACK];
+        let fill = |rect, gradient| PaintCommand::FillGradient {
+            rect,
+            radius: 6.0,
+            gradient,
+        };
+
+        for kind in [GradientKind::Linear { angle: 90.0 }, GradientKind::Radial] {
+            let actual = encoded(&mut engine, &[fill(rect, gradient(kind, &colors))], 2.0);
+            let (brush, transform) = match kind {
+                GradientKind::Linear { .. } => {
+                    (PenikoGradient::new_linear((10.0, 40.0), (90.0, 40.0)), None)
+                }
+                GradientKind::Radial => (
+                    PenikoGradient::new_radial((0.0, 0.0), 1.0),
+                    Some(effects::radial_gradient_transform(rect)),
+                ),
+            };
+            let brush = brush.with_stops(effects::color_stops(&colors).as_slice());
+            let mut expected = Scene::new();
+            expected.fill(
+                Fill::NonZero,
+                Affine::scale(2.0),
+                &brush,
+                transform,
+                &rounded_shape(rect, 6.0),
+            );
+            assert!(same_encoding(&actual, &expected));
+            assert_eq!(actual.encoding().resources.color_stops.len(), 2);
+        }
+
+        let radial = |colors: &[Color]| gradient(GradientKind::Radial, colors);
+        let clear = Color::rgba(1.0, 0.0, 0.0, 0.0);
+        for command in [
+            fill(Rect { width: 0.0, ..rect }, radial(&colors)),
+            fill(
+                Rect {
+                    height: 0.0,
+                    ..rect
+                },
+                radial(&colors),
+            ),
+            fill(
+                Rect {
+                    width: -5.0,
+                    ..rect
+                },
+                radial(&colors),
+            ),
+            fill(rect, radial(&[])),
+            fill(rect, radial(&[clear])),
+            fill(rect, radial(&[clear, clear])),
+            fill(
+                rect,
+                gradient(GradientKind::Linear { angle: f32::NAN }, &colors),
+            ),
+        ] {
+            let scene = encoded(&mut engine, &[command], 1.0);
+            assert!(scene.encoding().is_empty());
+        }
+
+        let one = encoded(&mut engine, &[fill(rect, radial(&[Color::WHITE]))], 1.25);
+        let plain = encoded(
+            &mut engine,
+            &[PaintCommand::FillRoundedRect {
+                rect,
+                radius: 6.0,
+                color: Color::WHITE,
+            }],
+            1.25,
+        );
+        assert!(same_encoding(&one, &plain));
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn shadow_bounds_cover_offset_and_blur_for_culling() {
+        let mut engine = TextEngine::new();
+        let clip = area(0.0, 0.0, 100.0, 100.0);
+        // Blur 8 reaches 12 beyond the moved box.
+        let bounds = command_bounds(&shadow(
+            area(200.0, 300.0, 20.0, 30.0),
+            5.0,
+            8.0,
+            0.0,
+            false,
+        ))
+        .expect("shadow bounds");
+        assert_eq!(
+            [bounds.x0, bounds.y0, bounds.x1, bounds.y1],
+            [193.0, 293.0, 237.0, 347.0]
+        );
+        for scale in [1.0_f64, 1.25, 2.0] {
+            let pixel = (1.0 / scale) as f32;
+            for offset in [-7.0_f32, 0.0, 7.0] {
+                // The place of the box whose painted area starts `gap` right of or below the
+                // clip, or ends `gap` left of or above it.
+                let around = |gap: f32| {
+                    let after = 100.0 + gap + 12.0 - offset;
+                    let before = -gap - 12.0 - offset - 20.0;
+                    let inside = 40.0 - offset;
+                    [
+                        area(after, inside, 20.0, 20.0),
+                        area(before, inside, 20.0, 20.0),
+                        area(inside, after, 20.0, 20.0),
+                        area(inside, before, 20.0, 20.0),
+                    ]
+                };
+                // Touching the clip, within its margin of one device pixel, and beyond it.
+                for gap in [0.0, pixel * 0.5] {
+                    for rect in around(gap) {
+                        let command = shadow(rect, offset, 8.0, 0.0, false);
+                        assert!(!is_culled(&mut engine, &[clip], &command, scale));
+                    }
+                }
+                for rect in around(pixel + 0.5) {
+                    let command = shadow(rect, offset, 8.0, 0.0, false);
+                    assert!(is_culled(&mut engine, &[clip], &command, scale));
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn shadows_encode_a_blur_or_a_fill_and_cut_out_their_box() {
+        use vello::kurbo::{Point, Shape, Vec2};
+        let mut engine = TextEngine::new();
+        let rect = area(20.0, 30.0, 60.0, 40.0);
+        let scale = 1.25_f64;
+        let affine = Affine::scale(scale);
+        let black = Color::BLACK.to_peniko();
+        let border_box = kurbo_rect(rect);
+        let moved = border_box + Vec2::new(4.0, 4.0);
+        let tolerance = effects::path_tolerance(scale);
+
+        // Blur 0 is a plain fill of the moved shape.
+        let hard = encoded(&mut engine, &[shadow(rect, 4.0, 0.0, 8.0, true)], scale);
+        let mut plain = Scene::new();
+        plain.fill(
+            Fill::NonZero,
+            affine,
+            black,
+            None,
+            &moved.to_rounded_rect(8.0),
+        );
+        assert!(same_encoding(&hard, &plain));
+
+        let cut = encoded(&mut engine, &[shadow(rect, 4.0, 0.0, 8.0, false)], scale);
+        let mut expected = Scene::new();
+        expected.push_clip_layer(
+            Fill::NonZero,
+            affine,
+            // One device pixel beyond the shape, so that only the shape's own edge is antialiased.
+            &effects::cutout_path(moved.inflate(0.8, 0.8), border_box, 8.0, tolerance),
+        );
+        expected.fill(
+            Fill::NonZero,
+            affine,
+            black,
+            None,
+            &moved.to_rounded_rect(8.0),
+        );
+        expected.pop_layer();
+        assert!(same_encoding(&cut, &expected));
+        assert_eq!(cut.encoding().n_open_clips, 0);
+
+        // The blurred rectangle moves half a device pixel up and left; its area does not. Vello's
+        // parameter is the standard deviation times the square root of 2.
+        let area_painted = moved.inflate(12.0, 12.0);
+        let parameter = 4.0 * std::f64::consts::SQRT_2;
+        let shifted = moved - Vec2::new(0.4, 0.4);
+        let under = encoded(&mut engine, &[shadow(rect, 4.0, 8.0, 8.0, true)], scale);
+        let mut expected = Scene::new();
+        expected.draw_blurred_rounded_rect_in(
+            &area_painted,
+            affine,
+            shifted,
+            black,
+            8.0,
+            parameter,
+            false,
+        );
+        assert!(same_encoding(&under, &expected));
+        let around = encoded(&mut engine, &[shadow(rect, 4.0, 8.0, 8.0, false)], scale);
+        let mut expected = Scene::new();
+        expected.draw_blurred_rounded_rect_in(
+            &effects::cutout_path(area_painted, border_box, 8.0, tolerance),
+            affine,
+            shifted,
+            black,
+            8.0,
+            parameter,
+            false,
+        );
+        assert!(same_encoding(&around, &expected));
+        assert!(!same_encoding(&around, &under));
+
+        for under_box in [true, false] {
+            for blur in [0.0, 8.0] {
+                let huge = encoded(
+                    &mut engine,
+                    &[shadow(rect, 4.0, blur, 9999.0, under_box)],
+                    scale,
+                );
+                let clamped = encoded(
+                    &mut engine,
+                    &[shadow(rect, 4.0, blur, 20.0, under_box)],
+                    scale,
+                );
+                assert!(same_encoding(&huge, &clamped));
+            }
+        }
+
+        // A box that sticks out of the shadow's area is cut, not filled.
+        let far = border_box + Vec2::new(45.0, 0.0);
+        let path = effects::cutout_path(far, border_box, 8.0, 0.01);
+        assert_eq!(path.winding(Point::new(25.0, 50.0)), 0);
+        assert_eq!(path.winding(Point::new(75.0, 50.0)), 0);
+        assert_ne!(path.winding(Point::new(95.0, 50.0)), 0);
+        let outer = path.bounding_box();
+        assert_eq!(outer.union(border_box), outer);
+        assert_eq!(outer.union(far), outer);
+        // The corner outside the rounded box keeps its shadow.
+        assert_ne!(path.winding(Point::new(20.5, 30.5)), 0);
+
+        let clear = PaintCommand::DrawShadow {
+            rect,
+            radius: 0.0,
+            offset_x: 4.0,
+            offset_y: 4.0,
+            blur: 8.0,
+            color: Color::rgba(0.0, 0.0, 0.0, 0.0),
+            under_box: false,
+        };
+        for command in [
+            clear,
+            shadow(Rect { width: 0.0, ..rect }, 4.0, 8.0, 0.0, false),
+            shadow(
+                Rect {
+                    height: -1.0,
+                    ..rect
+                },
+                4.0,
+                8.0,
+                0.0,
+                true,
+            ),
+        ] {
+            let scene = encoded(&mut engine, &[command], scale);
+            assert!(scene.encoding().is_empty());
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn white(rect: Rect) -> PaintCommand {
+        PaintCommand::FillRoundedRect {
+            rect,
+            radius: 0.0,
+            color: Color::WHITE,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn group(opacity: f32, inside: &[PaintCommand]) -> Vec<PaintCommand> {
+        let mut commands = vec![PaintCommand::PushOpacity { opacity }];
+        commands.extend_from_slice(inside);
+        commands.push(PaintCommand::PopOpacity);
+        commands
+    }
+
+    #[cfg(feature = "gpu")]
+    fn push_expected(scene: &mut Scene, opacity: f32, device: [f64; 4]) {
+        let [x0, y0, x1, y1] = device;
+        scene.push_layer(
+            Fill::NonZero,
+            BlendMode::default(),
+            opacity,
+            Affine::IDENTITY,
+            &vello::kurbo::Rect::new(x0, y0, x1, y1),
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    fn fill_expected(scene: &mut Scene, rect: Rect, scale: f64) {
+        scene.fill(
+            Fill::NonZero,
+            Affine::scale(scale),
+            Color::WHITE.to_peniko(),
+            None,
+            &rounded_shape(rect, 0.0),
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn opacity_layers_cover_their_content_on_whole_device_pixels() {
+        let mut engine = TextEngine::new();
+        let first = area(10.5, 20.0, 30.0, 10.0);
+        let second = area(100.0, 3.0, 10.5, 10.0);
+
+        let actual = encoded(&mut engine, &group(0.5, &[white(first)]), 1.25);
+        let mut expected = Scene::new();
+        // 13.125, 25.0, 50.625, 37.5 rounded outward.
+        push_expected(&mut expected, 0.5, [13.0, 25.0, 51.0, 38.0]);
+        fill_expected(&mut expected, first, 1.25);
+        expected.pop_layer();
+        assert!(same_encoding(&actual, &expected));
+        assert_eq!(actual.encoding().n_open_clips, 0);
+
+        let actual = encoded(
+            &mut engine,
+            &group(0.5, &[white(first), white(second)]),
+            1.0,
+        );
+        let mut expected = Scene::new();
+        push_expected(&mut expected, 0.5, [10.0, 3.0, 111.0, 30.0]);
+        fill_expected(&mut expected, first, 1.0);
+        fill_expected(&mut expected, second, 1.0);
+        expected.pop_layer();
+        assert!(same_encoding(&actual, &expected));
+
+        // A shadow counts with its whole area, and a NaN edge not at all.
+        let commands = [
+            shadow(first, 4.0, 8.0, 0.0, true),
+            white(area(f32::NAN, 0.0, 10.0, 10.0)),
+        ];
+        assert_eq!(
+            effects::plan_layers(&group(0.5, &commands), 1.0),
+            [effects::LayerPlan::Layer(vello::kurbo::Rect::new(
+                2.0, 0.0, 57.0, 46.0
+            ))]
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn opacity_layers_are_cut_by_clips_and_nest() {
+        let mut engine = TextEngine::new();
+        let clip = area(0.0, 0.0, 50.0, 50.0);
+        let big = area(20.0, 20.0, 100.0, 100.0);
+
+        // A clip outside cuts the layer, with its margin of one device pixel.
+        let actual = encoded(
+            &mut engine,
+            &clipped(&[clip], &group(0.5, &[white(big)])),
+            1.0,
+        );
+        let mut expected = Scene::new();
+        expected.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &rounded_shape(clip, 0.0));
+        push_expected(&mut expected, 0.5, [20.0, 20.0, 51.0, 51.0]);
+        fill_expected(&mut expected, big, 1.0);
+        expected.pop_layer();
+        expected.pop_layer();
+        assert!(same_encoding(&actual, &expected));
+        assert_eq!(actual.encoding().n_open_clips, 0);
+
+        // A clip inside stays inside, and cuts the layer just the same.
+        let actual = encoded(
+            &mut engine,
+            &group(0.5, &clipped(&[clip], &[white(big)])),
+            1.0,
+        );
+        let mut expected = Scene::new();
+        push_expected(&mut expected, 0.5, [20.0, 20.0, 51.0, 51.0]);
+        expected.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &rounded_shape(clip, 0.0));
+        fill_expected(&mut expected, big, 1.0);
+        expected.pop_layer();
+        expected.pop_layer();
+        assert!(same_encoding(&actual, &expected));
+        assert_eq!(actual.encoding().n_open_clips, 0);
+
+        // Nested layers: the outer one covers the inner content too.
+        let first = area(0.0, 0.0, 10.0, 10.0);
+        let second = area(40.0, 40.0, 10.0, 10.0);
+        let mut inside = vec![white(first)];
+        inside.extend(group(0.25, &[white(second)]));
+        let actual = encoded(&mut engine, &group(0.5, &inside), 1.0);
+        let mut expected = Scene::new();
+        push_expected(&mut expected, 0.5, [0.0, 0.0, 50.0, 50.0]);
+        fill_expected(&mut expected, first, 1.0);
+        push_expected(&mut expected, 0.25, [40.0, 40.0, 50.0, 50.0]);
+        fill_expected(&mut expected, second, 1.0);
+        expected.pop_layer();
+        expected.pop_layer();
+        assert!(same_encoding(&actual, &expected));
+        assert_eq!(actual.encoding().n_open_clips, 0);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn opacity_layers_without_visible_content_or_need_are_not_encoded() {
+        let mut engine = TextEngine::new();
+        let clip = area(0.0, 0.0, 50.0, 50.0);
+        let inside = area(10.0, 10.0, 10.0, 10.0);
+        let outside = area(500.0, 500.0, 10.0, 10.0);
+        let without = encoded(&mut engine, &clipped(&[clip], &[]), 1.0);
+
+        for content in [
+            vec![],
+            vec![white(outside)],
+            vec![white(area(10.0, 10.0, 0.0, 10.0))],
+            drawing_commands(outside),
+            group(0.5, &[white(outside)]),
+            group(0.0, &[white(inside)]),
+        ] {
+            let list = clipped(&[clip], &group(0.5, &content));
+            let scene = encoded(&mut engine, &list, 1.0);
+            assert!(same_encoding(&scene, &without));
+            assert_eq!(scene.encoding().n_open_clips, 0);
+        }
+        // Clips inside a hidden layer are still encoded and balanced.
+        let list = group(0.5, &clipped(&[clip], &[white(outside)]));
+        let scene = encoded(&mut engine, &list, 1.0);
+        assert!(same_encoding(&scene, &without));
+        assert_eq!(scene.encoding().n_open_clips, 0);
+        for opacity in [0.0, -1.0] {
+            let scene = encoded(&mut engine, &group(opacity, &[white(inside)]), 1.0);
+            assert!(scene.encoding().is_empty());
+        }
+        // A hidden layer does not hide what follows it.
+        let mut list = group(0.0, &[white(inside)]);
+        list.push(white(inside));
+        let mut expected = Scene::new();
+        fill_expected(&mut expected, inside, 1.0);
+        assert!(same_encoding(&encoded(&mut engine, &list, 1.0), &expected));
+        for opacity in [1.0, 2.0, f32::NAN] {
+            let scene = encoded(&mut engine, &group(opacity, &[white(inside)]), 1.0);
+            assert!(same_encoding(&scene, &expected));
         }
     }
 

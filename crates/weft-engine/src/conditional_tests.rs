@@ -567,16 +567,25 @@ fn conditional_style_overlay_order_missing_else_two_layers_and_loop_pattern_bind
     assert_eq!(layered.0, (20.0, 12.0));
     assert_eq!(
         layered.1,
-        Some(weft_syntax::Rgba8([0x11, 0x22, 0x33, 0xff]))
+        Some(weft_syntax::Rgba8([0x11, 0x22, 0x33, 0xff]).into())
     );
     assert_eq!(layered.2, 8.0);
     assert_eq!(
         layered.3,
         Some(weft_syntax::Rgba8([0x10, 0x10, 0x10, 0xff]))
     );
-    assert_eq!(item0.0, Some(weft_syntax::Rgba8([0x00, 0xaa, 0x00, 0xff])));
-    assert_eq!(item1.0, Some(weft_syntax::Rgba8([0x22, 0x22, 0x22, 0xff])));
-    assert_eq!(pat.0, Some(weft_syntax::Rgba8([0x00, 0xaa, 0x00, 0xff])));
+    assert_eq!(
+        item0.0,
+        Some(weft_syntax::Rgba8([0x00, 0xaa, 0x00, 0xff]).into())
+    );
+    assert_eq!(
+        item1.0,
+        Some(weft_syntax::Rgba8([0x22, 0x22, 0x22, 0xff]).into())
+    );
+    assert_eq!(
+        pat.0,
+        Some(weft_syntax::Rgba8([0x00, 0xaa, 0x00, 0xff]).into())
+    );
 
     // Flip c1 -> false (layer1_b sets only bg, so padding_x falls back to base 6.0).
     let mut coord = FrameCoordinator::new(live(src));
@@ -587,7 +596,7 @@ fn conditional_style_overlay_order_missing_else_two_layers_and_loop_pattern_bind
     assert_eq!(layered.0, (6.0, 12.0));
     assert_eq!(
         layered.1,
-        Some(weft_syntax::Rgba8([0x44, 0x55, 0x66, 0xff]))
+        Some(weft_syntax::Rgba8([0x44, 0x55, 0x66, 0xff]).into())
     );
     assert_eq!(layered.2, 8.0);
     assert_eq!(
@@ -602,7 +611,7 @@ fn conditional_style_overlay_order_missing_else_two_layers_and_loop_pattern_bind
     assert_eq!(layered.0, (6.0, 12.0));
     assert_eq!(
         layered.1,
-        Some(weft_syntax::Rgba8([0x44, 0x55, 0x66, 0xff]))
+        Some(weft_syntax::Rgba8([0x44, 0x55, 0x66, 0xff]).into())
     );
     assert_eq!(
         layered.3,
@@ -726,8 +735,14 @@ fn conditional_style_flips_colors_hover_layout_theme_tokens_and_handles_conditio
 
     // Initial: on=false, light theme -> s_off.
     let (bg, hover, fg, w) = inspect(&mut coord.component);
-    assert_eq!(bg, Some(weft_syntax::Rgba8([0xee, 0xee, 0xee, 0xff])));
-    assert_eq!(hover, Some(weft_syntax::Rgba8([0x00, 0xaa, 0xff, 0xff])));
+    assert_eq!(
+        bg,
+        Some(weft_syntax::Rgba8([0xee, 0xee, 0xee, 0xff]).into())
+    );
+    assert_eq!(
+        hover,
+        Some(weft_syntax::Rgba8([0x00, 0xaa, 0xff, 0xff]).into())
+    );
     assert_eq!(fg, Some(weft_syntax::Rgba8([0x11, 0x11, 0x11, 0xff])));
     assert_eq!(w, 60.0);
 
@@ -735,8 +750,14 @@ fn conditional_style_flips_colors_hover_layout_theme_tokens_and_handles_conditio
     click_ok(&mut coord, 0);
     let _ = render_ok(&mut coord);
     let (bg, hover, fg, w) = inspect(&mut coord.component);
-    assert_eq!(bg, Some(weft_syntax::Rgba8([0x00, 0x55, 0xaa, 0xff])));
-    assert_eq!(hover, Some(weft_syntax::Rgba8([0xff, 0xaa, 0x00, 0xff])));
+    assert_eq!(
+        bg,
+        Some(weft_syntax::Rgba8([0x00, 0x55, 0xaa, 0xff]).into())
+    );
+    assert_eq!(
+        hover,
+        Some(weft_syntax::Rgba8([0xff, 0xaa, 0x00, 0xff]).into())
+    );
     assert_eq!(fg, Some(weft_syntax::Rgba8([0xff, 0xff, 0xff, 0xff])));
     assert_eq!(w, 140.0);
 
@@ -744,8 +765,14 @@ fn conditional_style_flips_colors_hover_layout_theme_tokens_and_handles_conditio
     click_ok(&mut coord, 1);
     let _ = render_ok(&mut coord);
     let (bg, hover, fg, w) = inspect(&mut coord.component);
-    assert_eq!(bg, Some(weft_syntax::Rgba8([0x38, 0xbd, 0xf8, 0xff])));
-    assert_eq!(hover, Some(weft_syntax::Rgba8([0xff, 0xaa, 0x00, 0xff])));
+    assert_eq!(
+        bg,
+        Some(weft_syntax::Rgba8([0x38, 0xbd, 0xf8, 0xff]).into())
+    );
+    assert_eq!(
+        hover,
+        Some(weft_syntax::Rgba8([0xff, 0xaa, 0x00, 0xff]).into())
+    );
     assert_eq!(fg, Some(weft_syntax::Rgba8([0x00, 0x00, 0x00, 0xff])));
     assert_eq!(w, 140.0);
 
@@ -821,7 +848,10 @@ fn conditional_style_preserves_button_focus_press_and_text_input_composition() {
     let bg1 = inspect_frame(&mut coord.component, |frame| {
         frame.node_at(&[0, 1]).unwrap().background()
     });
-    assert_eq!(bg1, Some(weft_syntax::Rgba8([0x11, 0xaa, 0x33, 0xff])));
+    assert_eq!(
+        bg1,
+        Some(weft_syntax::Rgba8([0x11, 0xaa, 0x33, 0xff]).into())
+    );
 
     // Second Enter (no Tab): flips back to `[ ]` and s_todo, still keeps focus.
     let (out2, err2) = press_key(&mut coord, &key_press(Key::Enter));
@@ -832,7 +862,10 @@ fn conditional_style_preserves_button_focus_press_and_text_input_composition() {
     let bg2 = inspect_frame(&mut coord.component, |frame| {
         frame.node_at(&[0, 1]).unwrap().background()
     });
-    assert_eq!(bg2, Some(weft_syntax::Rgba8([0x33, 0x33, 0x33, 0xff])));
+    assert_eq!(
+        bg2,
+        Some(weft_syntax::Rgba8([0x33, 0x33, 0x33, 0xff]).into())
+    );
 
     // 2. TextInput whose style flips keeps focus, edit text, caret, and an open IME composition.
     let input_src = r#"

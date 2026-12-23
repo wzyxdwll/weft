@@ -18,9 +18,9 @@ pub use modules::{
     MemoryResolver, SourceResolver,
 };
 pub use style::{
-    Border, PixelRange, ResolvedStyle, StyleBranchSelection, StyleColor, StyleLength, StyleNumber,
-    StyleProperty, StyleSource, StyleSources, StyleTable, StyleWeight, MAX_FONT_SIZE,
-    MAX_LAYOUT_DIM,
+    Border, PixelRange, ResolvedStyle, StyleBranchSelection, StyleColor, StyleFill, StyleGradient,
+    StyleGradientKind, StyleLength, StyleNumber, StyleProperty, StyleShadow, StyleSource,
+    StyleSources, StyleTable, StyleWeight, MAX_FONT_SIZE, MAX_GRADIENT_COLORS, MAX_LAYOUT_DIM,
 };
 pub use theme::{
     ThemeToken, ThemeTokenKind, ThemeTokenSpec, ThemeTokenValue, ThemeValues, THEME_TOKENS,
@@ -4089,6 +4089,9 @@ fn validate_and_collect_element(
         style.max_width,
         style.min_height,
         style.max_height,
+        style.opacity,
+        style.clip,
+        style.shadow,
     );
 
     if is_text_input && value.is_none() {

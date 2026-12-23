@@ -539,27 +539,16 @@ pub(crate) fn check_token_ranges(
             .then_with(|| themes[a].source_order.cmp(&themes[b].source_order))
     });
 
-    const RANGES: [PixelRange; 3] = [
-        PixelRange::Dimension,
-        PixelRange::Factor,
-        PixelRange::FontSize,
-    ];
-    let range_index = |range: PixelRange| match range {
-        PixelRange::Dimension => 0,
-        PixelRange::Factor => 1,
-        PixelRange::FontSize => 2,
-    };
-
     struct RangeOffender {
         theme_label: String,
         raw: f64,
         range_err: &'static str,
     }
 
-    let mut offenders: [[Option<RangeOffender>; 3]; 4] = Default::default();
+    let mut offenders: [[Option<RangeOffender>; PixelRange::ALL.len()]; 4] = Default::default();
     for (t_idx, token) in ThemeToken::NUMBER_TOKENS.iter().enumerate() {
         let builtin_val = token.default_f64().expect("numeric token has f64 default");
-        for (r_idx, range) in RANGES.iter().enumerate() {
+        for (r_idx, range) in PixelRange::ALL.iter().enumerate() {
             if let Err(err) = range.check(builtin_val) {
                 offenders[t_idx][r_idx] = Some(RangeOffender {
                     theme_label: "built-in theme".to_string(),
@@ -593,7 +582,7 @@ pub(crate) fn check_token_ranges(
         let Some(t_idx) = token_ref.token.number_index() else {
             continue;
         };
-        let r_idx = range_index(token_ref.range);
+        let r_idx = token_ref.range as usize;
         if let Some(offender) = &offenders[t_idx][r_idx] {
             let shown = if offender.raw == 0.0 {
                 0.0

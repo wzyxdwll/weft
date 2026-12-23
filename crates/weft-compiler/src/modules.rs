@@ -194,8 +194,8 @@ struct Loaded {
 /// A name that a module declares at file level and that an `import` list can name.
 #[derive(Clone)]
 enum Export {
-    /// `None` for a private style.
-    Style(Option<ResolvedStyle>),
+    /// `None` for a private style. Boxed to keep the other variants small.
+    Style(Option<Box<ResolvedStyle>>),
     /// `id` is `None` until the declaring module is compiled, which an import sees only
     /// across a module cycle, and uses of the name then stay silent.
     Record { id: Option<RecordId>, public: bool },
@@ -409,7 +409,7 @@ fn compile_graph(
                 decls.push((
                     decl.span.start,
                     decl.name.as_str(),
-                    Export::Style(decl.public.then(ResolvedStyle::default)),
+                    Export::Style(decl.public.then(Box::default)),
                 ));
             }
             for decl in &document.themes {
@@ -518,7 +518,7 @@ fn compile_graph(
                         ("name.duplicate", format!("`{name}` is already imported"))
                     }
                     Some((key, Export::Style(Some(style)))) => {
-                        if imports.insert(key.clone(), *style).is_none() {
+                        if imports.insert(key.clone(), **style).is_none() {
                             if let (Some(trace), Some(origins)) = (&mut trace, &origins) {
                                 if let Some(writer) = origins[*target].get(key) {
                                     trace.names.insert(key.clone(), writer.clone());
@@ -633,7 +633,7 @@ fn compile_graph(
         }
         for (name, exported) in &mut exports[i] {
             if matches!(exported, Export::Style(Some(_))) {
-                *exported = Export::Style(module.visible_styles.get(name).copied());
+                *exported = Export::Style(module.visible_styles.get(name).copied().map(Box::new));
             }
         }
         for (name, record, _) in &compiled.records {

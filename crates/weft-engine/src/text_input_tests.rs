@@ -284,7 +284,10 @@ fn text_input_defaults_come_from_active_theme_and_style_overrides_each_one() {
     assert_eq!(n0.font_size(), Some(20.0));
     assert_eq!(n0.font_weight(), Some(FontWeight::Regular));
     assert_eq!(n0.label_color().unwrap().0, [0xdd, 0xee, 0xff, 0xff]);
-    assert_eq!(n0.background().unwrap().0, [0x11, 0x22, 0x33, 0xff]);
+    assert_eq!(
+        n0.background(),
+        Some(weft_syntax::Rgba8([0x11, 0x22, 0x33, 0xff]).into())
+    );
     assert_eq!(n0.hover_background(), None);
     let r0 = n0.validated_rect().unwrap();
     // 10 * 20 + 2 * 12 = 224; ceil(1.25 * 20) + 2 * 12 = 25 + 24 = 49
@@ -297,7 +300,10 @@ fn text_input_defaults_come_from_active_theme_and_style_overrides_each_one() {
     assert_eq!(n2.font_size(), Some(14.0));
     assert_eq!(n2.font_weight(), Some(FontWeight::Bold));
     assert_eq!(n2.label_color().unwrap().0, [0x33, 0x44, 0xcc, 0xff]);
-    assert_eq!(n2.background().unwrap().0, [0xaa, 0x11, 0x22, 0xff]);
+    assert_eq!(
+        n2.background(),
+        Some(weft_syntax::Rgba8([0xaa, 0x11, 0x22, 0xff]).into())
+    );
     let r2 = n2.validated_rect().unwrap();
     // 10 * 14 + 2 * 4 = 148; ceil(1.25 * 14) + 2 * 4 = 18 + 8 = 26
     assert_eq!((r2.width, r2.height), (148.0, 26.0));

@@ -2,11 +2,11 @@
 
 [English](language.md) | **简体中文**
 
-本文档描述当前已实现的 `.wf` 语言：M0–M3c 以及 M4 的首个工作包，包含 [RFC 0004](rfcs/0004-expression-operators.md) 引入的 M3a 表达式运算符、[RFC 0006](rfcs/0006-data-types-and-host-contract.md) 引入的类型语法、记录、列表、回调、M3b `option<T>` 可选值与 M3c 宿主事件、[RFC 0007](rfcs/0007-components-and-control-flow.md) 引入的 M3a 组件调用、响应式 `prop`、回调绑定、插槽、控制流、上下文与生命周期钩子、[RFC 0008](rfcs/0008-theme-tokens.md) 引入的 M3b 主题令牌与响应式主题成员、[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md) 引入的 M3b 弹性尺寸与宽度感知文本测量、[RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md) 引入的 M3c 实验性 `weft-host` 嵌入 API 与宿主桥接，以及 [RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md) 引入的 M3c 焦点、键盘激活、`TextInput` 与 `ScrollView` 特性。M4 工作包新增 [RFC 0012](rfcs/0012-conditional-expressions.md) 引入的条件表达式与条件样式。规划中的能力列于[尚未实现](#十三尚未实现)及[路线图](../ROADMAP.zh-CN.md)。文档中的每个 `.wf` 示例均由 `crates/weft-compiler/tests/language_reference.rs` 针对编译器自动校验。
+本文档描述当前已实现的 `.wf` 语言：M0–M3c 以及 M4 的第一和第三个工作包，包含 [RFC 0004](rfcs/0004-expression-operators.md) 引入的 M3a 表达式运算符、[RFC 0006](rfcs/0006-data-types-and-host-contract.md) 引入的类型语法、记录、列表、回调、M3b `option<T>` 可选值与 M3c 宿主事件、[RFC 0007](rfcs/0007-components-and-control-flow.md) 引入的 M3a 组件调用、响应式 `prop`、回调绑定、插槽、控制流、上下文与生命周期钩子、[RFC 0008](rfcs/0008-theme-tokens.md) 引入的 M3b 主题令牌与响应式主题成员、[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md) 引入的 M3b 弹性尺寸与宽度感知文本测量、[RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md) 引入的 M3c 实验性 `weft-host` 嵌入 API 与宿主桥接，以及 [RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md) 引入的 M3c 焦点、键盘激活、`TextInput` 与 `ScrollView` 特性。这两个 M4 工作包新增 [RFC 0012](rfcs/0012-conditional-expressions.md) 引入的条件表达式与条件样式，以及 [RFC 0014](rfcs/0014-static-visual-effects.md) 引入的静态视觉效果。规划中的能力列于[尚未实现](#十三尚未实现)及[路线图](../ROADMAP.zh-CN.md)。文档中的每个 `.wf` 示例均由 `crates/weft-compiler/tests/language_reference.rs` 针对编译器自动校验。
 
 ## 一、状态与范围
 
-当前实现的 `.wf` 语言（M0–M3c 以及 M4 的首个工作包）支持文件级样式、主题、记录、上下文与 `pub component` 声明、跨文件样式、主题、记录、上下文与组件导入、带 `prop`/`state`/`derived`/`inject` 字段及 `provide` 成员、响应式 `theme = expr` 成员和 `on_mount`/`on_unmount` 生命周期钩子的组件声明、带命名 `prop` 参数、响应式 `prop` 传递、回调绑定及默认/命名/转发插槽的组件调用、`if`/`else`（含 `if some(x) = expr` 模式分支）和带键 `for` 控制流、响应式上下文以及生命周期钩子（组件、插槽、控制流、上下文与生命周期钩子见 [RFC 0007](rfcs/0007-components-and-control-flow.md)）、包含列表、`option<T>`、`theme`、记录与回调（`action`）类型的类型语法、记录值、列表值与可选值及其操作、带类型化参数列表的动作块、回调调用语句以及回调转发（类型、记录、列表、可选值、回调与宿主事件见 [RFC 0006](rfcs/0006-data-types-and-host-contract.md) 与 [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)）、算术、比较、逻辑与一元表达式（运算符见 [RFC 0004](rfcs/0004-expression-operators.md)）、条件表达式与条件 `.use(...)` 修饰符（[RFC 0012](rfcs/0012-conditional-expressions.md)）、字符串模板、六个内置视图元素（`Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView`）、含六项弹性尺寸属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）的前置样式修饰符与单遍宽度感知文本测量（[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)）、主题令牌引用（`theme.TOKEN`）与活跃主题视觉默认值（[RFC 0008](rfcs/0008-theme-tokens.md)），以及焦点、键盘激活、受控单行 `TextInput`（含 `bind:` 语法糖与行内 IME preedit/commit）与垂直 `ScrollView`（含裁剪、滚轮滚动与滚入视口）（[RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)）。编译器校验整个可达模块图，并在模块图无错误时将其降级为可执行程序。
+当前实现的 `.wf` 语言（M0–M3c 以及 M4 的第一和第三个工作包）支持文件级样式、主题、记录、上下文与 `pub component` 声明、跨文件样式、主题、记录、上下文与组件导入、带 `prop`/`state`/`derived`/`inject` 字段及 `provide` 成员、响应式 `theme = expr` 成员和 `on_mount`/`on_unmount` 生命周期钩子的组件声明、带命名 `prop` 参数、响应式 `prop` 传递、回调绑定及默认/命名/转发插槽的组件调用、`if`/`else`（含 `if some(x) = expr` 模式分支）和带键 `for` 控制流、响应式上下文以及生命周期钩子（组件、插槽、控制流、上下文与生命周期钩子见 [RFC 0007](rfcs/0007-components-and-control-flow.md)）、包含列表、`option<T>`、`theme`、记录与回调（`action`）类型的类型语法、记录值、列表值与可选值及其操作、带类型化参数列表的动作块、回调调用语句以及回调转发（类型、记录、列表、可选值、回调与宿主事件见 [RFC 0006](rfcs/0006-data-types-and-host-contract.md) 与 [RFC 0010](rfcs/0010-embedding-api-and-host-bridge.md)）、算术、比较、逻辑与一元表达式（运算符见 [RFC 0004](rfcs/0004-expression-operators.md)）、条件表达式与条件 `.use(...)` 修饰符（[RFC 0012](rfcs/0012-conditional-expressions.md)）、静态[视觉效果](#视觉效果)（[RFC 0014](rfcs/0014-static-visual-effects.md)）、字符串模板、六个内置视图元素（`Column`、`Row`、`Text`、`Button`、`TextInput`、`ScrollView`）、含六项弹性尺寸属性（`grow`、`shrink`、`min_width`、`max_width`、`min_height`、`max_height`）的前置样式修饰符与单遍宽度感知文本测量（[RFC 0009](rfcs/0009-flex-sizing-and-text-measurement.md)）、主题令牌引用（`theme.TOKEN`）与活跃主题视觉默认值（[RFC 0008](rfcs/0008-theme-tokens.md)），以及焦点、键盘激活、受控单行 `TextInput`（含 `bind:` 语法糖与行内 IME preedit/commit）与垂直 `ScrollView`（含裁剪、滚轮滚动与滚入视口）（[RFC 0011](rfcs/0011-focus-keyboard-textinput-scrollview.md)）。编译器校验整个可达模块图，并在模块图无错误时将其降级为可执行程序。
 
 本文档中的每个 `weft` 代码块都是完整且不含导入的 `.wf` 文件，由 `weft_compiler::analyze_source` 检查。每个代码块正上方的标记注释标明了期望结果：`ok`，或编译器按升序排列产出的诊断码列表。
 
@@ -95,7 +95,9 @@ import      = "import" import_path "{" name { "," name } [ "," ] "}" ;
 style       = [ "pub" ] "style" name "{" { style_entry } "}" ;
 style_entry = name ":" ( style_value | style_args ) ;
 style_args  = "(" [ style_value { "," style_value } [ "," ] ] ")" ;
-style_value = [ "-" ] ( integer | float ) | color | boolean | name | token_ref ;
+style_value = style_atom | gradient ;
+style_atom  = [ "-" ] ( integer | float ) | color | boolean | name | token_ref ;
+gradient    = name "(" [ style_atom { "," style_atom } [ "," ] ] ")" ;
 token_ref   = "theme" "." name ;
 
 theme       = [ "pub" ] "theme" name "{" { theme_entry } "}" ;
@@ -171,6 +173,7 @@ hex         = digit | "A" | ... | "F" | "a" | ... | "f" ;
 以下规则位于 EBNF 记法之外：
 
 - **词法记号。** 语法产生式作用于词法记号流（第二节）。空白和注释可以出现在文件首尾以及任意两个记号之间。
+- **渐变值。** 语法允许在任何样式值出现的位置写 `gradient`，解析器接受任意名称。编译器只接受 `linear` 与 `radial`，且仅限 `bg` 与 `hover_bg`：出现在其他位置（如 `color`、`border`、`shadow` 或主题条目）的调用产生 `style.signature`。调用内再嵌套调用产生 `syntax.expected`。参见[视觉效果](#视觉效果)。
 - **声明边界。** 在文件顶层，`import`、`style`、`theme`、`record`、`context` 和 `pub` 开启新声明。在声明内部，引号路径之前的 `import`、`pub component`，以及 `style NAME {`、`record NAME {`、`pub style NAME {`、`pub record NAME {`、`theme NAME { NAME :`、`pub theme NAME { NAME :`、`context NAME :` 和 `pub context NAME :`，仍会开启新声明。其他产生式中的 `name` 不会以此类序列开头，因此 `view { style Row {} }` 会被解析为未闭合的 `view` 后接 `style` 声明，而不是两个元素，并报告 `syntax.expected`。`provide`、`inject`、`on_mount` 和 `on_unmount` 仅在组件 `member` 开头被识别，`theme =` 在 `member` 开头开启 `theme_member`，`theme .` 在 `style_value` 中开启 `token_ref`，在其余位置均保持为普通名称。
 - **插槽节点。** 在 `node` 位置，`slot` 总是开启 `slot_node` 而不作为 `element`：裸 `slot` 是默认插槽出口，`slot(name)` 是命名插槽出口，`slot(name) { ... }` 为 `name` 提供内容。书写 `slot { ... }` 会报 `syntax.expected`。
 - **控制流。** 在 `if` 之后，由 `some`、`(`、`name`、`)`、`=` 五个记号组成的序列开启可选值模式分支；其他任何 `some(` 都开启普通表达式（因此 `if some(1) == o { ... }` 解析为比较表达式）。`key` 仅在 `for_node` 的列表表达式之后被识别，在其余位置都是普通 `name`。在期望 `if` 条件、模式操作数、`for` 列表表达式或 `for` 键表达式的位置，前置 `{` 会开启主体块而非动作块，并在该处为缺失的表达式报 `syntax.expected`。
@@ -1162,7 +1165,7 @@ component BadControlFlow {
 ### 帧准备与输入
 
 - **暂存构帧与热重载。** 构帧会以暂存方式协调实例树并更新循环绑定，同时暂存焦点丢失（聚焦出现消失时）、编辑文本刷新（以及由此导致的组合输入取消）、水平文本偏移调整、滚动偏移钳制与滚入视口。只有成功提交帧（`FrameStatus::Rendered`）时才会连同新命中表和滚动视图一并提交。未提交或失败的帧（例如重复键）会销毁暂存实例，保持已有存活实例、循环绑定、命中表、焦点、编辑状态与滚动偏移不变（待执行的滚入视口请求会留待下一次提交帧），此前动作写入的状态保持生效。提交热重载会清除焦点、编辑状态、所有滚动偏移以及待执行的滚入视口请求；被拒绝的重载保留它们。
-- **焦点与顺序。** 已提交帧中渲染出的每一个 `Button` 和 `TextInput` 出现都可以获得焦点，包括被 `ScrollView` 裁剪到视口之外的出现；同一时刻最多只有一个出现持有焦点。焦点按出现标识记录（程序世代、所属实例句柄、词法元素节点及外层循环键），因此焦点会跟随移动的带键条目，并在不再包含该出现的已提交帧上清除。同一 `if`/`else` 节点两个分支中的两个按钮是不同的出现：用键盘激活其中一个并因此切换分支时，焦点会被清除，下一次 Tab 从第一个出现开始。若一个控件只改变标签或样式，请写成单个元素，配合条件表达式（第六节）与条件 `.use(...)`（第九节），就像 Todo 示例的任务切换按钮那样，这样焦点会保留。焦点顺序即绘制顺序（已渲染元素树的前序遍历，与快照索引顺序一致）。Tab 与 Shift+Tab 分别将焦点移向下一个或上一个出现并循环首尾（当前无焦点时，Tab 聚焦第一个、Shift+Tab 聚焦最后一个；无可聚焦出现时两者均无操作）。聚焦出现紧随自身绘制指令之后绘制一条宽 2 逻辑像素的 `StrokeRoundedRect` 焦点环：颜色取其活动主题的 `accent`，在边框盒四边各向外扩 3 逻辑像素，圆角半径为 `元素圆角 + 3`（元素圆角为 `0` 时为 `0`），并受外层滚动视图裁剪。窗口失焦或重获焦点不改变 Weft 的焦点。
+- **焦点与顺序。** 已提交帧中渲染出的每一个 `Button` 和 `TextInput` 出现都可以获得焦点，包括被 `ScrollView` 或带 `clip` 的元素裁剪到视野之外的出现；同一时刻最多只有一个出现持有焦点。焦点按出现标识记录（程序世代、所属实例句柄、词法元素节点及外层循环键），因此焦点会跟随移动的带键条目，并在不再包含该出现的已提交帧上清除。同一 `if`/`else` 节点两个分支中的两个按钮是不同的出现：用键盘激活其中一个并因此切换分支时，焦点会被清除，下一次 Tab 从第一个出现开始。若一个控件只改变标签或样式，请写成单个元素，配合条件表达式（第六节）与条件 `.use(...)`（第九节），就像 Todo 示例的任务切换按钮那样，这样焦点会保留。焦点顺序即绘制顺序（已渲染元素树的前序遍历，与快照索引顺序一致）。Tab 与 Shift+Tab 分别将焦点移向下一个或上一个出现并循环首尾（当前无焦点时，Tab 聚焦第一个、Shift+Tab 聚焦最后一个；无可聚焦出现时两者均无操作）。聚焦出现紧随自身绘制指令之后绘制一条宽 2 逻辑像素的 `StrokeRoundedRect` 焦点环：颜色取其活动主题的 `accent`，在边框盒四边各向外扩 3 逻辑像素，圆角半径为 `元素圆角 + 3`（元素圆角为 `0` 时为 `0`），并受外层滚动视图与带 `clip` 的元素裁剪。窗口失焦或重获焦点不改变 Weft 的焦点。
 - **键盘输入。** 宿主向引擎传递每次按键按下事件，包含逻辑键、文本、修饰键状态与重复标记（忽略按键释放及窗口获得焦点时的合成按键）。待提交 DPI 变化期间不会挂起按键。
   - **Tab / Shift+Tab：** 移动焦点（按住重复时持续触发）。
   - **Enter：** 激活聚焦的 `Button`（`on_click`）或提交聚焦的 `TextInput`（`on_submit`）；重复按键或缺少对应动作时无操作。
@@ -1174,14 +1177,14 @@ component BadControlFlow {
   - **IME 接管的按键：** 平台标记为由 IME 处理的按键（`NamedKey::Process`）以及存在可见 IME 预编辑文本期间的所有按键（包括 Escape）都会被消费且不执行其他操作。
   - **其他按键**（包括 Up、Down、Page Up、Page Down）无操作。键盘激活按与点击相同的方式作为外层动作执行聚焦出现的动作，携带已提交帧展示的循环绑定，并遵循相同的动作预算、错误报告与宿主事件投递规则。
 - **编辑与刷新。** 聚焦的 `TextInput` 维护一份编辑状态：编辑文本、位于 Unicode 标量值之间的光标位置（`0..=len`，不按字素簇切分）、可选的 IME 组合状态以及水平文本偏移。输入框的**当前值**是指在作者实例中结合已提交帧展示的循环与模式绑定即时求值其值表达式得到的结果（求值失败时作为动作错误报告，并回退到上一已提交帧求得的值）。**刷新**将目标值与编辑文本比较：若不同，则用目标值替换编辑文本、将光标移至末尾并取消未决的组合输入。获得焦点时以当前值初始化编辑文本（光标在末尾）；每次编辑、按压以及组合开始前都会先以当前值刷新；已提交帧以本帧求得的值刷新。插入操作先剔除 Unicode `Cc` 类控制字符（剔除后为空则不产生编辑）；位于开头时的 Backspace 与位于末尾时的 Delete 亦不产生编辑。每次编辑先在不复制文本的前提下计算提议字符串的 UTF-8 字节长度（超过 1 MiB 则忽略该编辑），然后以提议文本作为参数调用一次 `on_change` 外层动作，并将编辑文本与光标更新为提议结果，直至下一次刷新确认或覆盖它（未设置 `on_change` 时忽略编辑，但光标仍可移动）。强制换行符（U+000A–U+000D、U+0085、U+2028、U+2029）在单行显示文本中映射为空格，而回调与快照保留原始文本。每次构帧会调整水平文本偏移，使光标（或在无光标的组合输入期间取预编辑末尾）保持在 `[0, max(0, w - 2)]` 内，再将其钳制到 `[0, max(0, e + 2 - w)]`（`w` 为内容盒宽度，`e` 为显示行视觉宽度）。
-- **IME。** 宿主精确地在有 `TextInput` 获得焦点期间启用平台 IME（`set_ime_allowed`）。带文本的预编辑事件在组合开始前先刷新编辑文本，再开启或更新组合；预编辑文本在光标处行内显示，并在行盒底部以 `color` 绘制 1 逻辑像素高的下划线，不写入编辑文本。经校验的字节光标区间将光标绘于区间起点（无效或缺失光标时不绘制光标）。空预编辑清除预编辑文本但保持组合开启，以便随后的提交插入同一输入框；在预编辑为空时按普通键会结束组合并照常响应。`Commit` 先刷新，再将文本作为一次编辑插入并结束组合（组合之外的提交同样直接插入）。焦点变更、点击聚焦输入框、刷新替换编辑文本（包括提交前的刷新）或提交热重载都会取消未决组合，请求宿主结束平台组合（先关闭 IME，若仍有输入框聚焦再重新开启），并进入**排空（drain）**阶段丢弃后续提交，直到有带文本的预编辑到达，或在排空期间先收到 `Enabled` 再收到 `Disabled` 为止。`Enabled` 与 `Disabled` 结束组合。在平台 IME 处于启用状态期间，宿主会在收到 `Enabled` 时以及每次已提交帧的光标区域或已提交缩放因子变化后发送 IME 光标区域——一个宽 2 逻辑像素、与行盒同高的锚点矩形（显示占位符时位于内容盒左缘，无光标组合时位于预编辑末尾，否则位于绘制光标处），叠加文本与滚动偏移并按普通矩形与输入框内容盒及外层滚动视口求交裁剪。
+- **IME。** 宿主精确地在有 `TextInput` 获得焦点期间启用平台 IME（`set_ime_allowed`）。带文本的预编辑事件在组合开始前先刷新编辑文本，再开启或更新组合；预编辑文本在光标处行内显示，并在行盒底部以 `color` 绘制 1 逻辑像素高的下划线，不写入编辑文本。经校验的字节光标区间将光标绘于区间起点（无效或缺失光标时不绘制光标）。空预编辑清除预编辑文本但保持组合开启，以便随后的提交插入同一输入框；在预编辑为空时按普通键会结束组合并照常响应。`Commit` 先刷新，再将文本作为一次编辑插入并结束组合（组合之外的提交同样直接插入）。焦点变更、点击聚焦输入框、刷新替换编辑文本（包括提交前的刷新）或提交热重载都会取消未决组合，请求宿主结束平台组合（先关闭 IME，若仍有输入框聚焦再重新开启），并进入**排空（drain）**阶段丢弃后续提交，直到有带文本的预编辑到达，或在排空期间先收到 `Enabled` 再收到 `Disabled` 为止。`Enabled` 与 `Disabled` 结束组合。在平台 IME 处于启用状态期间，宿主会在收到 `Enabled` 时以及每次已提交帧的光标区域或已提交缩放因子变化后发送 IME 光标区域——一个宽 2 逻辑像素、与行盒同高的锚点矩形（显示占位符时位于内容盒左缘，无光标组合时位于预编辑末尾，否则位于绘制光标处），叠加文本与滚动偏移并按普通矩形与输入框内容盒、外层滚动视口及外层带 `clip` 的元素求交裁剪。
 - **循环动作。** 写在循环体内的元素动作（`on_click`、`on_change`、`on_submit`）读取已提交帧所展示的循环值，并在执行时读取当前状态。
-- **按压与指针光标。** 在未因待提交 DPI 变化而挂起点击期间，左键按下仅命中指针既在其命中矩形内又在所有外层 `ScrollView` 圆角视口内的目标：
+- **按压与指针光标。** 在未因待提交 DPI 变化而挂起点击期间，左键按下仅命中指针既在其命中矩形内又在所有外层 `ScrollView` 圆角视口以及所有外层带 `clip` 元素的圆角边框盒内的目标：
   - 命中 `TextInput` 时聚焦该输入框（若已聚焦则取消未决组合并刷新），并通过宿主的文本查询将光标置于最接近按压位置的标量边界（文本为空、超过 512 KiB 或查询无结果时跳过）；
   - 命中 `Button` 时保持当前焦点不变，并记录该按钮出现标识（程序世代、所属实例句柄、词法按钮节点及外层循环键），仅当释放时在当前帧中命中同一出现标识才触发 `on_click`（因此带键循环在按下与释放之间重排列表绝不会误触发其他项，而无键循环以索引为键）；
   - 未命中任何目标时清除焦点。
   指针悬停在 `TextInput` 上时显示文本光标，在 `Button` 上时显示手形指针光标，其余区域显示默认光标。
-- **滚轮与滚入视口。** 鼠标滚轮事件先投递给指针下方最顶层的 `ScrollView`（按绘制顺序最后一个，并经所有外层滚动视图的圆角视口测试）。若该视图无法沿滚轮方向继续移动，事件沿外层滚动视图链向外传递；第一个可移动的视图消费整个增量（按上一已提交帧的范围钳制），剩余部分丢弃。`LineDelta` 每行滚动 `48 × y` 逻辑像素，`PixelDelta` 滚动 `y / scale_factor` 逻辑像素；正 `y` 使内容下移（减小偏移）。水平增量、零或非有限 `y`、指针在窗口外以及待提交 DPI 变化期间均无操作。滚动触发重绘后，下一帧按指针位置重新计算悬停状态。通过 Tab 或 Shift+Tab 移动焦点会为该出现登记一次滚入视口请求（后续 Tab 覆盖之；被处理的左键按压无论命中何处都会取消之，清除焦点的 Escape 亦然，而 DPI 变更待定期间的按压、重复的 Escape 以及被显示中的预编辑消耗的 Escape 不影响之；下一次提交的帧消费之，且仅当该出现仍存在并持有焦点时才执行）。构帧时从最内层滚动视图向外依次调整，以最小位移将该出现的边框盒在竖直方向各外扩 4 逻辑像素（为焦点环留出空间）后移入视口（高于视口的盒与视口顶部对齐）。按压从不触发滚入视口。
+- **滚轮与滚入视口。** 鼠标滚轮事件先投递给指针下方最顶层的 `ScrollView`（按绘制顺序最后一个，并经其圆角视口以及所有外层滚动视图与 `clip` 测试）。若该视图无法沿滚轮方向继续移动，事件沿外层滚动视图链向外传递；第一个可移动的视图消费整个增量（按上一已提交帧的范围钳制），剩余部分丢弃。`LineDelta` 每行滚动 `48 × y` 逻辑像素，`PixelDelta` 滚动 `y / scale_factor` 逻辑像素；正 `y` 使内容下移（减小偏移）。水平增量、零或非有限 `y`、指针在窗口外以及待提交 DPI 变化期间均无操作。滚动触发重绘后，下一帧按指针位置重新计算悬停状态。通过 Tab 或 Shift+Tab 移动焦点会为该出现登记一次滚入视口请求（后续 Tab 覆盖之；被处理的左键按压无论命中何处都会取消之，清除焦点的 Escape 亦然，而 DPI 变更待定期间的按压、重复的 Escape 以及被显示中的预编辑消耗的 Escape 不影响之；下一次提交的帧消费之，且仅当该出现仍存在并持有焦点时才执行）。构帧时从最内层滚动视图向外依次调整，以最小位移将该出现的边框盒在竖直方向各外扩 4 逻辑像素（为焦点环留出空间）后移入视口（高于视口的盒与视口顶部对齐）。按压从不触发滚入视口。
 
 ### 上下文
 
@@ -1480,7 +1483,7 @@ component slot { view { Text("x") } }
   - 与 CSS 一样，按内容定高的父容器会随内容撑大；因此夹在窗口与 `ScrollView` 之间的任何 `Column` 都需要设置 `min_height(0)` 或有界高度，使 `ScrollView` 获得有限高度并可滚动，而非被内容撑开。
   - **视口**是 `ScrollView` 带圆角半径的边框盒。边框不占用布局空间且绘制在滚动内容之下，内边距随子元素一起滚动。
   - 最大垂直偏移（**滚动范围**）取取整后 Taffy 布局的 `Layout::scroll_height()`（含底部内边距）。绘制帧时检查每个滚动范围：范围非有限或为负时，该帧失败（`weft snapshot` 不绘制，也不报告滚动范围）。
-  - 每个 `ScrollView` 出现按出现标识保留位于 `[0, 范围]` 内的垂直偏移（每帧重新钳制；出现消失后遗忘；新出现从 `0` 开始）。绘制时先推入带圆角视口的 `PushClip`，将子元素向上平移取整到整逻辑像素的偏移量（嵌套偏移叠加），最后弹出 `PopClip`。命中测试按所有外层滚动视图的圆角视口裁剪。
+  - 每个 `ScrollView` 出现按出现标识保留位于 `[0, 范围]` 内的垂直偏移（每帧重新钳制；出现消失后遗忘；新出现从 `0` 开始）。绘制时先推入带圆角视口的 `PushClip`，将子元素向上平移取整到整逻辑像素的偏移量（嵌套偏移叠加），最后弹出 `PopClip`。命中测试按所有外层滚动视图的圆角视口以及带 [`clip`](#视觉效果) 的元素裁剪。
 
 下面的示例在有界 `Column` 和 `Row` 中组合使用弹性边界、`grow` 与 `shrink`，使标签填满剩余空间并在窄屏下换行，同时按钮保持自身尺寸（`weft check` 通过）：
 
@@ -1552,9 +1555,12 @@ component FlexWrap {
 | `padding`、`padding_x`、`padding_y`、`width`、`height`、`radius` | 数字（字面量或数值令牌） | 所有元素 |
 | `grow`、`shrink` | `[0, 1,000,000]` 内的数值系数（字面量或数值令牌） | 所有元素 |
 | `min_width`、`max_width`、`min_height`、`max_height` | `[0, 1,000,000]` 内的尺寸（字面量或数值令牌） | 所有元素 |
-| `bg` | 颜色（字面量或颜色令牌） | 所有元素 |
+| `bg` | 颜色或[渐变](#视觉效果) | 所有元素 |
 | `border` | `(width, color)`（字面量或匹配类别的令牌） | 所有元素 |
-| `hover_bg` | 颜色（字面量或颜色令牌） | `Button` |
+| `hover_bg` | 颜色或[渐变](#视觉效果) | `Button` |
+| `opacity` | `[0, 1]` 内的数值（字面量或数值令牌）；默认 `1` | 所有元素 |
+| `clip` | 样式块中为布尔值；修饰符 `.clip()` 不带参数并设为 `true`；默认 `false` | `Column`、`Row` |
+| `shadow` | `(x, y, blur, color)`（字面量或匹配类别的令牌） | 所有元素 |
 | `size` | 数字（字面量或数值令牌） | `Text`、`Button`、`TextInput` |
 | `color` | 颜色（字面量或颜色令牌） | `Text`、`Button`、`TextInput` |
 | `bold` | 布尔值；修饰符 `.bold()` 不带参数 | `Text`、`Button`、`TextInput` |
@@ -1562,7 +1568,7 @@ component FlexWrap {
 
 ### 取值范围、优先级与诊断
 
-尺寸、内边距、圆角半径、边框宽度和 `min_*`/`max_*` 边界必须为有限数，且位于 `[0, 1,000,000]` 逻辑像素区间内；`grow` 与 `shrink` 必须为有限数，且位于 `[0, 1,000,000]` 内。字号必须为有限数，转换为 `f32` 后大于 `0`，且不超过 `10,000` 逻辑像素。超出范围会报 `style.value`，包括未被使用的样式定义。
+尺寸、内边距、圆角半径、边框宽度和 `min_*`/`max_*` 边界必须为有限数，且位于 `[0, 1,000,000]` 逻辑像素区间内；`grow` 与 `shrink` 必须为有限数，且位于 `[0, 1,000,000]` 内。字号必须为有限数，转换为 `f32` 后大于 `0`，且不超过 `10,000` 逻辑像素。`opacity` 位于 `[0, 1]`，渐变角度位于 `[-360, 360]` 度，阴影的 `x` 与 `y` 位于 `[-1,000, 1,000]`、`blur` 位于 `[0, 200]` 逻辑像素。超出范围会报 `style.value`，包括未被使用的样式定义。
 
 元素以自身命名参数作为起点。样式条目、修饰符与多次 `use` 按源码顺序生效，同一属性以最后一次写入为准。`use` 会在书写位置叠加目标样式中已声明的属性。`padding` 同时写入水平和垂直内边距（`padding_x` 与 `padding_y`）。编译器会校验每一处参数与样式值（即使被后续写入覆盖）；`weft-engine` 构帧时仅求值最终生效的样式绑定，并在元素的活动主题下解析最终生效的令牌引用。
 
@@ -1600,13 +1606,79 @@ component Task {
 }
 ```
 
+### 视觉效果
+
+渐变背景、`opacity`、`clip` 与 `shadow` 是与其他属性一样的样式属性：值为字面量与主题令牌，随主题或[条件 `.use(...)`](#条件样式) 变化，不随组件字段变化。`bg` 是一个槽位，因此后写的颜色替换渐变，反之亦然；渐变与阴影各自整体写入。下面的示例用到了全部四种效果（`weft check` 通过）：
+
+<!-- check: ok -->
+```weft
+theme night {
+    surface: #1e293b
+    accent: #38bdf8
+}
+
+style card {
+    padding: 16
+    bg: linear(180, theme.surface, #0f172a)
+    radius: 16
+    clip: true
+    shadow: (0, 8, 24, #00000066)
+}
+
+style dimmed { opacity: 0.5 }
+
+component Panel {
+    state busy: bool = false
+    theme = night
+
+    view {
+        Column(gap: 8).use(card).use(if busy { dimmed }) {
+            Button(if busy { "Saving" } else { "Save" }, on_click: { busy = !busy })
+                .bg(linear(90, theme.accent, #6366f1))
+                .hover_bg(radial(#7dd3fc, theme.accent))
+                .shadow(0, 2, 6, theme.surface)
+        }
+    }
+}
+```
+
+**渐变**（`bg` 与 `hover_bg`）
+
+- `linear(angle, color, ...)` 即 CSS `linear-gradient(<angle>deg, ...)`：角度以度为单位，位于 `[-360, 360]`，0 指向上、90 指向右、180 指向下。渐变线穿过盒中心，长度恰使四角取得首色与末色。
+- `radial(color, ...)` 即 CSS `radial-gradient(...)`：以盒中心为圆心、与盒同比例的椭圆，在四角达到末色。
+- 渐变接受 2 到 8 个颜色（字面量或颜色令牌）；其他数量或未知名称产生 `style.signature`。颜色等距分布，在 sRGB 中按预乘 alpha 插值。
+- 渐变填充带圆角的边框盒，位于边框之下。没有面积的盒不绘制渐变。文字颜色与边框颜色仍是纯色。
+- 未设 `hover_bg` 的 `Button` 在悬停时保持其 `bg`，无论是否为渐变。
+
+**不透明度**
+
+- `opacity` 将元素及其内部的一切（阴影、背景、边框、文字、子元素与焦点环）画成一幅图，再将这幅图整体混合一次，因此重叠部分不会互相透出。嵌套的取值相乘。
+- 它只改变绘制：布局、命中、悬停、焦点、按键与滚动保持不变，取 0 时也一样。要禁用控件，请省略其动作。取 1 时元素的绘制与未设该属性相同；取 0 时完全不绘制。
+- 它不裁剪：伸出盒外的内容（如阴影）保持可见。
+- 不透明度大于 0 且小于 1 的元素最多 3 层相互嵌套（含元素自身），无论是否可见。第 4 层使该帧失败，报 ``element `Column` in component `Card`: more than 3 nested elements have an opacity between 0 and 1``，指明该元素与其所属组件。首帧失败的程序无法启动；之后失败的帧在窗口中保留上一幅画面并报告错误。`weft snapshot` 与 `weft play` 同样报告。原因是渲染器的一个固定上限（[威胁模型](threat-model.zh-CN.md#六假设与已知缺口)）。
+
+**裁剪**（`Column` 与 `Row`；`ScrollView` 总是裁剪，不接受该属性）
+
+- `clip` 将子元素（含其阴影与焦点环）的绘制裁剪到元素带圆角的边框盒内。元素自身的边框绘制在子元素之下，自身的阴影不被裁剪。
+- 命中与之一致：按钮、输入框或滚动视图的隐藏部分不接受点击、悬停或滚轮。隐藏的控件仍在焦点顺序中。
+- 它不改变布局。用 CSS 的说法是 `overflow: clip` 而非 `overflow: hidden`：自动最小尺寸保持不变，如需让子元素收缩，请添加 `min_width: 0` 或 `min_height: 0`。
+- 它不滚动。滚入视口只移动外层滚动视图。
+
+**阴影**
+
+- `shadow: (x, y, blur, color)` 即 CSS `box-shadow: x y blur color`：形状为带圆角的边框盒，按 `x`、`y` 偏移，再以标准差为 `blur` 一半的高斯模糊。渲染器对高斯做近似。
+- 阴影绘制在元素背景之前，且只在边框盒之外，因此半透明背景不会透出阴影。alpha 为 0 的颜色不绘制任何内容，可用来取消较早样式设置的阴影。没有面积的元素不投射阴影。
+- 阴影不占空间、不接受点击，也不扩展滚动范围。外层 `ScrollView`、外层 `clip` 与窗口会将其裁掉。
+
+**绘制顺序。** 单个元素自下而上为：阴影、背景、边框、自身文字或子元素（如有裁剪则在裁剪内）、焦点环。`opacity` 包住以上全部。
+
 ### 主题声明与令牌引用
 
 `theme name { token: value ... }` 声明模块私有主题；`pub theme` 使主题可被导入（第四节）。主题中省略的每个令牌均取自内置主题（第八节）。可达模块中的所有主题都会接受校验，无论是否有组件选用它。
 
 - **主题条目值与范围。** 颜色令牌接受任意 3、6 或 8 位十六进制颜色字面量。数值令牌接受该令牌合法范围内的数字字面量：`gap`、`button_padding` 与 `button_radius` 使用尺寸范围 `[0, 1,000,000]`；`font_size` 使用字号范围 `(0, 10,000]`（转换为 `f32` 后须为正数）。
 - **主题声明错误。** 未知令牌名报 `theme.token`；值类别错误（包括裸名称或 `theme.TOKEN` 引用）报 `style.signature`；越界或负数报 `style.value`；同一主题中重复设置同一令牌在第二个条目处报 `name.duplicate`。
-- **令牌引用。** 凡是样式条目或修饰符参数接受某类字面量的位置，都可以使用同类别的 `theme.TOKEN`（颜色令牌用于 `bg`、`hover_bg`、`color` 与边框颜色；数值令牌用于 `padding`、`padding_x`、`padding_y`、`width`、`height`、`radius`、`size`、边框宽度、`grow`、`shrink`、`min_width`、`max_width`、`min_height` 与 `max_height`）。令牌引用像字面量一样参与样式拍平（`use` 叠加，后者覆盖前者），并在构帧时按每个元素的活动主题解析。元素命名参数是表达式，不能引用令牌（`Column(gap: theme.gap)` 读取的是名为 `theme` 的字段）。
+- **令牌引用。** 凡是样式条目或修饰符参数接受某类字面量的位置，都可以使用同类别的 `theme.TOKEN`（颜色令牌用于 `bg`、`hover_bg`、`color`、边框颜色、阴影颜色与渐变颜色；数值令牌用于 `opacity`、渐变角度、阴影偏移与模糊、`padding`、`padding_x`、`padding_y`、`width`、`height`、`radius`、`size`、边框宽度、`grow`、`shrink`、`min_width`、`max_width`、`min_height` 与 `max_height`）。令牌引用像字面量一样参与样式拍平（`use` 叠加，后者覆盖前者），并在构帧时按每个元素的活动主题解析。元素命名参数是表达式，不能引用令牌（`Column(gap: theme.gap)` 读取的是名为 `theme` 的字段）。
 - **全图范围校验。** `theme.TOKEN` 中出现未知令牌报 `theme.token`，类别不匹配报 `style.signature`。对每一处数值令牌引用，编译器都会拿该令牌在内置主题以及整个可达模块图中所有已声明主题里的原始 `f64` 值（转换为 `f32` 之前）对照目标属性的范围进行检查，且不受导入顺序影响。只要任意主题越界，该引用即报告一条 `style.value`，并指明首个违规主题（`built-in theme` 优先，随后按诊断中显示的相对根 `/` 路径与源码顺序排列已声明主题；显示路径相同的文件（仅当路径不是合法 Unicode 时才会出现）保持编译器处理其模块的顺序，该顺序可能取决于导入顺序）。因此，即便文件中没有任何主题声明，`.size(theme.button_radius)` 也会报 `style.value`，因为 `button_radius` 在 `built-in theme` 中为 `0`。
 
 下面的示例声明了 `dark` 与 `light` 主题，在样式和修饰符中引用令牌，通过 `theme = skin` 选择响应式主题并在二者之间切换（`weft check` 通过）：
@@ -1952,7 +2024,7 @@ JSON 输出（来自 `weft check --format json`、`weft snapshot` 与 `weft play
 | `play.component` | 入口文件没有组件（`play`） |
 | `play.io` | 脚本无法读取或不是 UTF-8 |
 | `play.syntax` | 脚本中某行不是一个步骤（脚本是不带 BOM 的 UTF-8） |
-| `play.node` | 指针或 `wheel` 目标不存在、没有可见部分，或其中心被 `ScrollView` 的圆角裁掉 |
+| `play.node` | 指针或 `wheel` 目标不存在、没有可见部分，或其中心被外层 `ScrollView` 或 `clip` 的圆角裁掉 |
 | `play.expect` | `expect` 步骤不成立，包括在未报告运行时错误的步骤之后使用 `expect error` |
 | `play.runtime` | 下一步没有用匹配的 `expect error` 应答的运行时错误，或程序启动失败 |
 | `play.limit` | 脚本超过 1 MiB、重复后超过 10,000 个步骤，或单个步骤或启动阶段超过 100 帧 |
@@ -1978,6 +2050,10 @@ JSON 输出（来自 `weft check --format json`、`weft snapshot` 与 `weft play
 | 模块 | 单个导入路径字节数 | 1,024 |
 | 样式值 | 尺寸、内边距、圆角、边框宽度、弹性系数（`grow`、`shrink`）与边界（`min_*`、`max_*`） | 有限数，`0..=1,000,000`（尺寸/边界为逻辑像素；`grow`/`shrink` 为系数） |
 | 样式值 | 字号 | 有限数，转为 `f32` 后 `> 0`，`<= 10,000` 逻辑像素 |
+| 样式值 | 渐变颜色数 | 2 到 8 |
+| 样式值 | 渐变角度 | 有限数，`-360..=360` 度 |
+| 样式值 | `opacity` | `0..=1` |
+| 样式值 | 阴影 `x`、`y` / `blur` | `-1,000..=1,000` / `0..=200` 逻辑像素 |
 | 类型 | 列表、选项与记录相互嵌套的层数 | 32 层 |
 | 值 | 单个列表的元素个数 | 65,536 |
 | 值 | 单个值在所有嵌套层级上的列表元素、记录字段与 `some` 值总数 | 65,536 |
@@ -1995,6 +2071,7 @@ JSON 输出（来自 `weft check --format json`、`weft snapshot` 与 `weft play
 | 帧 | 单次构帧的循环迭代次数（包括不渲染任何内容的迭代） | 100,000 |
 | 帧 | 单帧渲染的内置元素数（同时约束焦点、编辑状态与滚动偏移数量） | 20,000 |
 | 帧 | 单帧渲染的内置元素嵌套深度（根元素深度为 1） | 256 |
+| 帧 | 相互嵌套的、不透明度大于 0 且小于 1 的元素数（含自身） | 3 |
 | 帧 | 单帧标签与 `TextInput` 显示文本总量 | 512 KiB（`Text` 与 `Button` 标签在求值之后、测量之前计费；`TextInput` 在构帧时按规范化后的值计费，值为空时按占位文字计费，聚焦输入框显示预编辑时改按组合后的行计费） |
 | 帧 | 测得的标签尺寸与 `TextInput` 文本查询几何 | 有限数，每轴/每项指标 `0..=1,000,000` 逻辑像素；预编辑区间须满足 `end >= start`（非法结果令当次构帧失败） |
 | 帧 | 每次构帧单个标签出现位置测量的不同正换行宽度 | 16（加上自然宽度和零宽度 2 次预测量，合计最多 18 次宿主调用） |
@@ -2007,6 +2084,7 @@ JSON 输出（来自 `weft check --format json`、`weft snapshot` 与 `weft play
   - **富文本编辑与 IME**：文本选区（含双击/三击选词选行）、剪贴板、撤销/重做、按词或字素簇移动光标、完整双向文本编辑、多行文本输入、闪烁光标、焦点样式以及原生 IME 候选框覆盖预编辑区间定位。
   - **滚动**：平滑滚动、按手势链式滚动、滚动条以及水平或键盘滚动。
   - **焦点、输入与组合**：带作用域或自定义顺序的焦点树、全局/局部快捷键、无障碍（`accesskit`）以及组件 `prop` 的双向绑定。
+- **RFC 0014 之外的视觉效果**：渐变颜色位置、多重阴影、阴影扩展、内阴影以及背景模糊。
 - **尚未排期**：块注释、指数形式与前导小数点浮点字面量、字符串 `+` 运算符，以及字面量 `{name}` 的转义语法。
 - **已知缺口**（当前行为，并非设计特性）：
   - 同一组件内的多个 `view` 块会被接受，其根元素会被拼接在一起；

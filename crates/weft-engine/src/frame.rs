@@ -8,14 +8,16 @@ use weft_compiler::program::{
     NodeLength, NodeStyle, TypedExpr, ViewNodeKind,
 };
 use weft_compiler::{
-    BuiltinElement, ExecutableProgram, PixelRange, StyleBranchSelection, StyleColor, StyleNumber,
-    StyleWeight, ThemeValues, MAX_LAYOUT_DIM,
+    BuiltinElement, ExecutableProgram, PixelRange, StyleBranchSelection, StyleColor, StyleFill,
+    StyleGradientKind, StyleNumber, StyleWeight, ThemeValues, MAX_GRADIENT_COLORS, MAX_LAYOUT_DIM,
 };
 use weft_layout::{
     compute_layout, AlignItems, FlexDirection, JustifyContent, LayoutNodeResult, LayoutNodeSpec,
     LayoutStyle, LeafContent, Rect, Size, TextLeaf,
 };
-use weft_render::{Color, DisplayList, FontWeight, PaintCommand, TextAlign};
+use weft_render::{
+    BoxFill, Color, DisplayList, FontWeight, Gradient, GradientKind, PaintCommand, TextAlign,
+};
 use weft_syntax::Rgba8;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -33,6 +35,11 @@ pub const DEFAULT_MAX_FRAME_TEXT_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_RENDERED_ELEMENTS: usize = 20_000;
 /// Maximum rendered built-in element nesting depth, with root elements at depth 1 (RFC 0007 Limits).
 pub(crate) const MAX_RENDERED_ELEMENT_DEPTH: usize = 256;
+/// Maximum number of elements with an opacity above 0 and below 1 that enclose each other,
+/// counting the element itself (RFC 0014). Each is a layer in the renderer, which keeps 4 layers per
+/// tile in fast memory and draws a blank frame when its buffers overflow (RFC 0014 section 2.6); 3
+/// leaves the fourth for the edge of a clip.
+pub(crate) const MAX_NESTED_TRANSLUCENT_ELEMENTS: u8 = 3;
 /// Maximum `for` loop iterations counted across one frame preparation, including iterations whose
 /// body renders nothing (RFC 0007 Limits).
 pub(crate) const MAX_LOOP_ITERATIONS_PER_FRAME: usize = 100_000;
@@ -253,8 +260,8 @@ impl<'a> CommittedNode<'a> {
     }
 
     /// The painted rectangle inside a window of size `viewport` and inside the rectangle of every
-    /// enclosing `ScrollView`, or `None` when that part is empty. Rounded corners are not cut off
-    /// here; see [`clips_contain`](Self::clips_contain).
+    /// enclosing `ScrollView` and element with `clip`, or `None` when that part is empty. Rounded
+    /// corners are not cut off here; see [`clips_contain`](Self::clips_contain).
     pub fn visible_rect(&self, viewport: Size) -> Option<Rect> {
         let window = Rect {
             x: 0.0,
@@ -268,8 +275,8 @@ impl<'a> CommittedNode<'a> {
         )
     }
 
-    /// Whether the point lies inside every enclosing `ScrollView` viewport, with its rounded
-    /// corners: the test that hit testing uses.
+    /// Whether the point lies inside every enclosing `ScrollView` viewport and element with
+    /// `clip`, with their rounded corners: the test that hit testing uses.
     pub fn clips_contain(&self, x: f32, y: f32) -> bool {
         self.record
             .clips
@@ -299,7 +306,8 @@ fn clamp_corner_radius(rect: Rect, radius: f32) -> f32 {
     radius.min(half)
 }
 
-/// Rounded viewport of an enclosing `ScrollView` used for painting clips and hit testing (RFC 0011).
+/// Rounded viewport of an enclosing `ScrollView` or element with `clip`, used for painting clips
+/// and hit testing (RFC 0011, RFC 0014).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ClipViewport {
     pub(crate) rect: Rect,
@@ -357,6 +365,9 @@ pub(crate) struct CommittedScrollView {
     pub(crate) offset: f32,
     pub(crate) range: f32,
     pub(crate) viewport: ClipViewport,
+    /// The clips in effect around this viewport: the enclosing scroll views and elements with
+    /// `clip`.
+    pub(crate) clips: Option<Arc<[ClipViewport]>>,
     pub(crate) parent: Option<usize>,
 }
 
@@ -622,6 +633,70 @@ pub struct ResolvedBorder {
     pub color: Rgba8,
 }
 
+/// A gradient with its angle and colors resolved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedGradient {
+    kind: GradientKind,
+    colors: [Rgba8; MAX_GRADIENT_COLORS],
+    len: u8,
+}
+
+impl ResolvedGradient {
+    pub const fn kind(&self) -> GradientKind {
+        self.kind
+    }
+
+    /// The colors from first to last.
+    pub fn colors(&self) -> &[Rgba8] {
+        &self.colors[..usize::from(self.len)]
+    }
+}
+
+/// What a background resolves to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResolvedFill {
+    Color(Rgba8),
+    Gradient(ResolvedGradient),
+}
+
+impl ResolvedFill {
+    fn is_opaque(&self) -> bool {
+        match self {
+            Self::Color(color) => color.0[3] == 255,
+            Self::Gradient(gradient) => gradient.colors().iter().all(|color| color.0[3] == 255),
+        }
+    }
+
+    fn to_box_fill(self) -> BoxFill {
+        match self {
+            Self::Color(color) => BoxFill::Color(Color::from_rgba8(color.0)),
+            Self::Gradient(gradient) => BoxFill::Gradient(Gradient {
+                kind: gradient.kind,
+                colors: gradient
+                    .colors()
+                    .iter()
+                    .map(|color| Color::from_rgba8(color.0))
+                    .collect(),
+            }),
+        }
+    }
+}
+
+impl From<Rgba8> for ResolvedFill {
+    fn from(color: Rgba8) -> Self {
+        Self::Color(color)
+    }
+}
+
+/// A `shadow` with its numbers and color resolved, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedShadow {
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub color: Rgba8,
+}
+
 /// Concrete style values for a rendered element after resolving theme token references against
 /// the element's active theme.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -630,8 +705,8 @@ pub struct ResolvedNodeStyle {
     padding_y: Option<NodeLength>,
     width: Option<NodeLength>,
     height: Option<NodeLength>,
-    bg: Option<Rgba8>,
-    hover_bg: Option<Rgba8>,
+    bg: Option<ResolvedFill>,
+    hover_bg: Option<ResolvedFill>,
     radius: Option<f32>,
     border: Option<ResolvedBorder>,
     size: Option<NodeLength>,
@@ -643,6 +718,9 @@ pub struct ResolvedNodeStyle {
     max_width: Option<f32>,
     min_height: Option<f32>,
     max_height: Option<f32>,
+    opacity: f32,
+    clip: bool,
+    shadow: Option<ResolvedShadow>,
 }
 
 impl ResolvedNodeStyle {
@@ -662,11 +740,11 @@ impl ResolvedNodeStyle {
         self.height
     }
 
-    pub const fn bg(&self) -> Option<Rgba8> {
+    pub const fn bg(&self) -> Option<ResolvedFill> {
         self.bg
     }
 
-    pub const fn hover_bg(&self) -> Option<Rgba8> {
+    pub const fn hover_bg(&self) -> Option<ResolvedFill> {
         self.hover_bg
     }
 
@@ -713,6 +791,21 @@ impl ResolvedNodeStyle {
     pub const fn max_height(&self) -> Option<f32> {
         self.max_height
     }
+
+    /// 1 when no style sets it.
+    pub const fn opacity(&self) -> f32 {
+        self.opacity
+    }
+
+    /// Whether a `Column` or `Row` clips its children.
+    pub const fn clip(&self) -> bool {
+        self.clip
+    }
+
+    /// The shadow as a style sets it, also with a color of alpha 0, which paints nothing.
+    pub const fn shadow(&self) -> Option<ResolvedShadow> {
+        self.shadow
+    }
 }
 
 fn resolve_color(value: StyleColor, theme: &ThemeValues) -> Result<Rgba8, String> {
@@ -744,6 +837,36 @@ fn resolve_length(value: NodeLength, theme: &ThemeValues) -> Result<NodeLength, 
     }
 }
 
+fn resolve_fill(
+    fill: Option<StyleFill>,
+    theme: &ThemeValues,
+) -> Result<Option<ResolvedFill>, String> {
+    let gradient = match fill {
+        None => return Ok(None),
+        Some(StyleFill::Color(color)) => {
+            return resolve_color(color, theme).map(|color| Some(ResolvedFill::Color(color)))
+        }
+        Some(StyleFill::Gradient(gradient)) => gradient,
+    };
+    let kind = match gradient.kind() {
+        StyleGradientKind::Linear { angle } => GradientKind::Linear {
+            angle: resolve_number(angle, theme)?,
+        },
+        StyleGradientKind::Radial => GradientKind::Radial,
+    };
+    let mut colors = [Rgba8([0; 4]); MAX_GRADIENT_COLORS];
+    let mut len = 0;
+    for (place, &color) in colors.iter_mut().zip(gradient.colors()) {
+        *place = resolve_color(color, theme)?;
+        len += 1;
+    }
+    Ok(Some(ResolvedFill::Gradient(ResolvedGradient {
+        kind,
+        colors,
+        len,
+    })))
+}
+
 /// Resolve every token reference in `style` against `theme`.
 pub(crate) fn resolve_node_style(
     style: NodeStyle,
@@ -773,11 +896,8 @@ pub(crate) fn resolve_node_style(
             .height()
             .map(|v| resolve_length(v, theme))
             .transpose()?,
-        bg: style.bg().map(|v| resolve_color(v, theme)).transpose()?,
-        hover_bg: style
-            .hover_bg()
-            .map(|v| resolve_color(v, theme))
-            .transpose()?,
+        bg: resolve_fill(style.bg(), theme)?,
+        hover_bg: resolve_fill(style.hover_bg(), theme)?,
         radius: style
             .radius()
             .map(|v| resolve_number(v, theme))
@@ -807,6 +927,21 @@ pub(crate) fn resolve_node_style(
             .max_height()
             .map(|v| resolve_number(v, theme))
             .transpose()?,
+        opacity: style
+            .opacity()
+            .map(|v| resolve_number(v, theme))
+            .transpose()?
+            .unwrap_or(1.0),
+        clip: style.clip().unwrap_or(false),
+        shadow: match style.shadow() {
+            Some(shadow) => Some(ResolvedShadow {
+                x: resolve_number(shadow.x, theme)?,
+                y: resolve_number(shadow.y, theme)?,
+                blur: resolve_number(shadow.blur, theme)?,
+                color: resolve_color(shadow.color, theme)?,
+            }),
+            None => None,
+        },
     })
 }
 
@@ -1014,11 +1149,16 @@ impl RenderElement {
         }
     }
 
+    /// Whether the element cuts its children to its border box.
+    fn clips_children(&self) -> bool {
+        self.is_scroll_view() || self.style.clip()
+    }
+
     fn background(
         &self,
         hovered_button: Option<usize>,
         pressed_button: Option<usize>,
-    ) -> Option<Rgba8> {
+    ) -> Option<ResolvedFill> {
         match &self.content {
             RenderContent::Label {
                 button: Some(btn), ..
@@ -1035,9 +1175,12 @@ impl RenderElement {
                     .hover_bg()
                     .filter(|_| hovered)
                     .or(self.style.bg())
-                    .or(Some(default_bg))
+                    .or(Some(ResolvedFill::Color(default_bg)))
             }
-            RenderContent::TextInput { .. } => self.style.bg().or(Some(self.theme_values.surface)),
+            RenderContent::TextInput { .. } => self
+                .style
+                .bg()
+                .or(Some(ResolvedFill::Color(self.theme_values.surface))),
             _ => self.style.bg(),
         }
     }
@@ -1121,7 +1264,8 @@ pub struct PreparedFrame {
     pub(crate) retain_nodes: bool,
 }
 
-/// Plain-rectangle clip accumulated from enclosing `ScrollView` viewports for a [`PreparedNode`].
+/// Plain-rectangle clip accumulated from enclosing `ScrollView` viewports and elements with `clip`
+/// for a [`PreparedNode`].
 #[derive(Clone, Copy)]
 enum NodeClip {
     Unclipped,
@@ -1200,7 +1344,7 @@ impl PreparedFrame {
             match &last_elem.content {
                 RenderContent::Children(children) => {
                     if !children.is_empty() {
-                        if last_elem.is_scroll_view()
+                        if last_elem.clips_children()
                             && !ClipViewport::new(last_layout.rect, last_elem.radius())
                                 .contains(x, y)
                         {
@@ -1422,19 +1566,10 @@ impl PreparedFrame {
             .zip(&self.layout.children)
             .rev()
             .collect();
-        let mut pop_clips_at: Vec<usize> = Vec::new();
+        let mut ends: Vec<SubtreeEnd> = Vec::new();
         loop {
-            while pop_clips_at.last().copied() == Some(stack.len()) {
-                pop_clips_at.pop();
-                paint_state.display_list.push(PaintCommand::PopClip);
-                paint_state.clip_stack.pop();
-                paint_state.scroll_parent_stack.pop();
-                paint_state.scroll_shift_stack.pop();
-                paint_state.current_clips = if paint_state.clip_stack.is_empty() {
-                    None
-                } else {
-                    Some(Arc::from(paint_state.clip_stack.as_slice()))
-                };
+            while let Some(end) = ends.pop_if(|end| end.at == stack.len()) {
+                paint_state.end_subtree(end.kind);
             }
             let Some((elem, layout)) = stack.pop() else {
                 break;
@@ -1452,7 +1587,7 @@ impl PreparedFrame {
                 text_query,
                 &mut paint_state,
                 &mut stack,
-                &mut pop_clips_at,
+                &mut ends,
             )?;
         }
         let mut nodes = paint_state.nodes.unwrap_or_default();
@@ -1474,7 +1609,7 @@ impl PreparedFrame {
 
 impl<'a> PreparedNode<'a> {
     fn child_clip(&self) -> NodeClip {
-        if !self.element.is_scroll_view() {
+        if !self.element.clips_children() {
             return self.clip;
         }
         let Ok(viewport) = validate_rect(self.element.tag, self.layout.rect) else {
@@ -1656,8 +1791,8 @@ impl<'a> PreparedNode<'a> {
     }
 
     /// Plain-rectangle hit rect for interactive nodes (`Button` and `TextInput`), intersected
-    /// with the viewports of all enclosing `ScrollView`s. Returns `Ok(None)` for non-interactive
-    /// nodes or when the intersection is empty (RFC 0011 Snapshot).
+    /// with the viewports of all enclosing `ScrollView`s and elements with `clip`. Returns
+    /// `Ok(None)` for non-interactive nodes or when the intersection is empty (RFC 0011 Snapshot).
     pub fn hit_rect(&self) -> Result<Option<Rect>, String> {
         if !(self.button_index().is_some() || self.is_text_input()) {
             return Ok(None);
@@ -1679,11 +1814,11 @@ impl<'a> PreparedNode<'a> {
         self.layout.scroll_height
     }
 
-    pub fn background(&self) -> Option<Rgba8> {
+    pub fn background(&self) -> Option<ResolvedFill> {
         self.element.background(None, None)
     }
 
-    pub fn hover_background(&self) -> Option<Rgba8> {
+    pub fn hover_background(&self) -> Option<ResolvedFill> {
         self.button_index()
             .and_then(|index| self.element.background(Some(index), None))
     }
@@ -1936,6 +2071,8 @@ struct ContainerFrame {
     style_selections: Box<[StyleBranchSelection]>,
     padding: (f32, f32),
     layout_style: LayoutStyle,
+    /// The elements with an opacity above 0 and below 1 on the path from the root, itself included.
+    translucent: u8,
     child_layouts: Vec<LayoutNodeSpec>,
     child_elements: Vec<RenderElement>,
 }
@@ -2162,6 +2299,14 @@ impl FrameBuilder<'_, '_> {
                                 };
                             let (theme_id, theme_values) = self.active_theme(rendering)?;
                             let style = resolve_node_style(unresolved_style, &theme_values)?;
+                            let translucent = containers.last().map_or(0, |c| c.translucent)
+                                + u8::from(is_translucent(style.opacity()));
+                            if translucent > MAX_NESTED_TRANSLUCENT_ELEMENTS {
+                                return Err(format!(
+                                    "element `{tag}` in component `{}`: more than {MAX_NESTED_TRANSLUCENT_ELEMENTS} nested elements have an opacity between 0 and 1",
+                                    owner_comp.name()
+                                ));
+                            }
                             let is_button = kind == BuiltinElement::Button;
                             let is_text_input = kind == BuiltinElement::TextInput;
                             let fallback_padding = if is_button || is_text_input {
@@ -2271,6 +2416,7 @@ impl FrameBuilder<'_, '_> {
                                         style_selections,
                                         padding: (px, py),
                                         layout_style,
+                                        translucent,
                                         child_layouts: Vec::new(),
                                         child_elements: Vec::new(),
                                     });
@@ -2774,6 +2920,83 @@ fn emit_focus_ring(display_list: &mut DisplayList, rect: Rect, radius: f32, acce
     });
 }
 
+fn is_translucent(opacity: f32) -> bool {
+    opacity > 0.0 && opacity < 1.0
+}
+
+/// Paint what lies below the content of an element: its shadow, background and border.
+fn paint_decoration(
+    display_list: &mut DisplayList,
+    rect: Rect,
+    radius: f32,
+    shadow: Option<ResolvedShadow>,
+    fill: Option<ResolvedFill>,
+    border: Option<(f32, Color)>,
+) {
+    if let Some(shadow) = shadow.filter(|shadow| shadow.color.0[3] != 0) {
+        display_list.push(PaintCommand::DrawShadow {
+            rect,
+            radius,
+            offset_x: shadow.x,
+            offset_y: shadow.y,
+            blur: shadow.blur,
+            color: Color::from_rgba8(shadow.color.0),
+            under_box: fill.is_some_and(|fill| fill.is_opaque()),
+        });
+    }
+    display_list.paint_box(rect, radius, fill.map(ResolvedFill::to_box_fill), border);
+}
+
+/// What ends with the subtree of a container, when the walk stack is back at `at`. The ends of one
+/// element are taken last first, so its clip ends before its opacity.
+struct SubtreeEnd {
+    at: usize,
+    kind: EndKind,
+}
+
+enum EndKind {
+    ScrollView,
+    Clip,
+    Opacity,
+    /// Opacity 0: drop what was painted from this length on.
+    Invisible(usize),
+}
+
+impl PaintState {
+    fn refresh_clips(&mut self) {
+        self.current_clips =
+            (!self.clip_stack.is_empty()).then(|| Arc::from(self.clip_stack.as_slice()));
+    }
+
+    fn push_clip(&mut self, clip: ClipViewport) {
+        self.display_list.push(PaintCommand::PushClip {
+            rect: clip.rect,
+            radius: clip.radius,
+        });
+        self.clip_stack.push(clip);
+        self.refresh_clips();
+    }
+
+    fn pop_clip(&mut self) {
+        self.display_list.push(PaintCommand::PopClip);
+        self.clip_stack.pop();
+        self.refresh_clips();
+    }
+
+    fn end_subtree(&mut self, kind: EndKind) {
+        match kind {
+            EndKind::ScrollView => {
+                self.pop_clip();
+                self.scroll_parent_stack.pop();
+                self.scroll_shift_stack.pop();
+            }
+            EndKind::Clip => self.pop_clip(),
+            EndKind::Opacity => self.display_list.push(PaintCommand::PopOpacity),
+            EndKind::Invisible(len) => self.display_list.truncate(len),
+        }
+    }
+}
+
 struct PaintState {
     display_list: DisplayList,
     hit_buttons: Vec<HitButton>,
@@ -2808,7 +3031,7 @@ fn emit_element<'a>(
     text_query: &mut dyn TextQuery,
     state: &mut PaintState,
     stack: &mut Vec<(RenderElement, &'a LayoutNodeResult)>,
-    pop_clips_at: &mut Vec<usize>,
+    ends: &mut Vec<SubtreeEnd>,
 ) -> Result<(), String> {
     let raw_rect = validate_rect(elem.tag, layout.rect)?;
     let scroll_shift = state.scroll_shift_stack.last().copied().unwrap_or(0.0);
@@ -2824,9 +3047,10 @@ fn emit_element<'a>(
     let border = elem
         .border()
         .map(|(width, color)| (width, Color::from_rgba8(color.0)));
-    let bg = elem
-        .background(hovered_button, pressed_button)
-        .map(|c| Color::from_rgba8(c.0));
+    let fill = elem.background(hovered_button, pressed_button);
+    let opacity = elem.style.opacity();
+    let shadow = elem.style.shadow();
+    let clips_children = elem.style.clip();
     let content_rect = elem.content_rect(rect);
     let radius = elem.radius();
     let label_color = elem.label_color();
@@ -2856,9 +3080,30 @@ fn emit_element<'a>(
             end: 0,
         });
     }
+    // Taken before anything of the element is painted, so that opacity 0 can drop all of it.
+    let start = state.display_list.len();
+    let translucent = is_translucent(opacity);
+    if translucent {
+        state
+            .display_list
+            .push(PaintCommand::PushOpacity { opacity });
+    }
     match elem.content {
         RenderContent::Children(children) => {
-            state.display_list.paint_box(rect, radius, bg, border);
+            paint_decoration(&mut state.display_list, rect, radius, shadow, fill, border);
+            // The ends lie below the children on the walk stack, in the order they are taken.
+            let at = stack.len();
+            if translucent {
+                ends.push(SubtreeEnd {
+                    at,
+                    kind: EndKind::Opacity,
+                });
+            } else if opacity <= 0.0 {
+                ends.push(SubtreeEnd {
+                    at,
+                    kind: EndKind::Invisible(start),
+                });
+            }
             if let Some(sv) = scroll_view {
                 let range = validate_scroll_range(elem.tag, layout.scroll_height)?;
                 let occ = OccurrenceId {
@@ -2880,20 +3125,26 @@ fn emit_element<'a>(
                     offset,
                     range,
                     viewport: clip,
+                    clips: state.current_clips.clone(),
                     parent,
                 });
                 state.scroll_offsets.insert(occ, offset);
-                state.display_list.push(PaintCommand::PushClip {
-                    rect: clip.rect,
-                    radius: clip.radius,
-                });
-                state.clip_stack.push(clip);
+                state.push_clip(clip);
                 state.scroll_parent_stack.push(sv_idx);
                 state.scroll_shift_stack.push(scroll_shift + offset.round());
-                state.current_clips = Some(Arc::from(state.clip_stack.as_slice()));
-                pop_clips_at.push(stack.len());
+                ends.push(SubtreeEnd {
+                    at,
+                    kind: EndKind::ScrollView,
+                });
+            } else if clips_children {
+                state.push_clip(ClipViewport::new(rect, radius));
+                ends.push(SubtreeEnd {
+                    at,
+                    kind: EndKind::Clip,
+                });
             }
             stack.extend(children.into_iter().zip(&layout.children).rev());
+            return Ok(());
         }
         RenderContent::TextInput {
             value,
@@ -3120,7 +3371,7 @@ fn emit_element<'a>(
             } else {
                 caret_color
             };
-            state.display_list.paint_box(rect, radius, bg, border);
+            paint_decoration(&mut state.display_list, rect, radius, shadow, fill, border);
             state.display_list.push(PaintCommand::DrawTextLine {
                 rect: content_rect,
                 offset_x,
@@ -3218,7 +3469,7 @@ fn emit_element<'a>(
                     elem.tag
                 ));
             }
-            state.display_list.paint_box(rect, radius, bg, border);
+            paint_decoration(&mut state.display_list, rect, radius, shadow, fill, border);
             state.display_list.push(PaintCommand::DrawText {
                 rect: content_rect,
                 wrap_width,
@@ -3238,10 +3489,17 @@ fn emit_element<'a>(
             }
         }
     }
+    // A label or an input ends here; a container ends after its children.
+    if translucent {
+        state.display_list.push(PaintCommand::PopOpacity);
+    } else if opacity <= 0.0 {
+        state.display_list.truncate(start);
+    }
     Ok(())
 }
 
-/// Top-most (reverse draw order) hit test over committed targets, honoring rounded scroll-view clips.
+/// Top-most (reverse draw order) hit test over committed targets, honoring rounded scroll-view and
+/// element clips.
 pub(crate) fn hit_test_button(buttons: &[HitButton], x: f32, y: f32) -> Option<&HitButton> {
     buttons.iter().rev().find(|b| b.contains(x, y))
 }

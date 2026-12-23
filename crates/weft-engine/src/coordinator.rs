@@ -421,16 +421,15 @@ impl FrameCoordinator {
         self.update_hover() || cleared
     }
 
+    /// The point lies in the viewport and in every clip around it, the enclosing scroll views among
+    /// them.
     fn scroll_view_contains(&self, idx: usize, px: f32, py: f32) -> bool {
-        let mut cur = Some(idx);
-        while let Some(i) = cur {
-            let sv = &self.scroll_views[i];
-            if !sv.viewport.contains(px, py) {
-                return false;
-            }
-            cur = sv.parent;
-        }
-        true
+        let sv = &self.scroll_views[idx];
+        sv.viewport.contains(px, py)
+            && sv
+                .clips
+                .as_deref()
+                .is_none_or(|clips| clips.iter().all(|clip| clip.contains(px, py)))
     }
 
     /// Handle a translated mouse-wheel event against the committed scroll viewports

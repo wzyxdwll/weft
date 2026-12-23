@@ -7,7 +7,7 @@ use std::path::Path;
 use weft_compiler::program::{NodeLength, TypedExpr, TypedExprKind};
 use weft_compiler::{
     analyze_entry_with_style_sources, analyze_source, AnalysisOutput, MemoryResolver,
-    StyleBranchSelection, StyleColor, StyleLength, StyleProperty, ValueType,
+    StyleBranchSelection, StyleColor, StyleFill, StyleLength, StyleProperty, ValueType,
 };
 use weft_syntax::Rgba8;
 
@@ -893,7 +893,9 @@ fn conditional_style_layers_preserve_order_linearity_and_named_argument_survival
     assert_eq!(layer0.branches().len(), 1);
     assert_eq!(
         layer0.branches()[0].style().bg(),
-        Some(StyleColor::Literal(Rgba8([0x11, 0x11, 0x11, 0xff])))
+        Some(StyleFill::Color(StyleColor::Literal(Rgba8([
+            0x11, 0x11, 0x11, 0xff
+        ]))))
     );
     assert_eq!(
         layer0.branches()[0].style().padding_x(),
@@ -901,7 +903,9 @@ fn conditional_style_layers_preserve_order_linearity_and_named_argument_survival
     );
     assert_eq!(
         layer0.else_style().unwrap().bg(),
-        Some(StyleColor::Literal(Rgba8([0x22, 0x22, 0x22, 0xff])))
+        Some(StyleFill::Color(StyleColor::Literal(Rgba8([
+            0x22, 0x22, 0x22, 0xff
+        ]))))
     );
     assert_eq!(layer0.else_style().unwrap().padding_x(), None);
     assert!(layer0.after().radius().is_some());
