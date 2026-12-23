@@ -661,9 +661,10 @@ mod tests {
 
     #[test]
     fn snapshot_reports_the_visible_part_of_a_control_inside_a_clip() {
-        let source = r#"component C { view { Row(width: 10, height: 10, padding: 0).clip() {
-            Button("aaaa").height(10).padding_x(0).padding_y(0).shrink(0)
-            Button("b").shrink(0)
+        // Every size is fixed, so that the result does not depend on the system font.
+        let source = r#"component C { view { Row(gap: 10, width: 10, height: 10, padding: 0).clip() {
+            Button("aaaa").width(36).height(10).padding_x(0).padding_y(0).shrink(0)
+            Button("b").width(24).shrink(0)
         } } }"#;
         let first = report(source, &[0, 0], None);
         for field in [
