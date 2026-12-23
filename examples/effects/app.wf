@@ -1,0 +1,78 @@
+import "./styles.wf" { dark, faded, label, light, sample, solid }
+
+// Gradients, shadows, clip and opacity (RFC 0014). Each sample is named below it.
+component Effects {
+    state skin: theme = dark
+    state dimmed: bool = false
+    state clicks: int = 0
+
+    theme = skin
+
+    view {
+        Column(gap: 18, align: center) {
+            Row(gap: 12, align: center) {
+                Text("Static effects").size(20).bold()
+                Button(
+                    if skin == dark { "Light theme" } else { "Dark theme" },
+                    on_click: { skin = if skin == dark { light } else { dark } },
+                )
+            }
+
+            Row(gap: 10, align: start) {
+                Column(gap: 8, align: center) {
+                    Column.use(sample).bg(linear(135, theme.accent, #ec4899)) {}
+                    Text("linear(135, accent, #ec4899)").use(label)
+                }
+                Column(gap: 8, align: center) {
+                    Column.use(sample).bg(radial(#fde047, theme.accent)) {}
+                    Text("radial(#fde047, accent)").use(label)
+                }
+                Column(gap: 8, align: center) {
+                    Button("Hover me", on_click: { clicks = clicks + 1 })
+                        .use(sample)
+                        .color(#ffffff)
+                        .bg(linear(90, #15803d, #0369a1))
+                        .hover_bg(#166534)
+                    Text("linear(90, #15803d, #0369a1), hover_bg #166534").use(label)
+                }
+                Column(gap: 8, align: center) {
+                    Column.use(sample).bg(theme.surface).shadow(0, 6, 18, theme.accent) {}
+                    Text("shadow (0, 6, 18, accent)").use(label)
+                }
+            }
+
+            Row(gap: 10, align: start) {
+                Column(gap: 8, align: center) {
+                    Column.use(sample).bg(#88888833).shadow(0, 6, 16, #000000aa) {}
+                    Text("bg #88888833, shadow #000000aa").use(label)
+                }
+                Column(gap: 8, align: center) {
+                    Row(gap: 4).use(sample).radius(28).bg(theme.surface).clip() {
+                        Button("Left", on_click: { clicks = clicks + 1 })
+                            .width(72).height(72).shrink(0).radius(0)
+                        Button("Right", on_click: { clicks = clicks + 1 })
+                            .width(72).height(72).shrink(0).radius(0)
+                    }
+                    Text("clip: true, radius: 28").use(label)
+                }
+                Column(gap: 8, align: center) {
+                    Column(gap: 0, align: center).use(sample).bg(theme.accent).opacity(0.5) {
+                        Button("Clicks: {clicks}", on_click: { clicks = clicks + 1 })
+                            .bg(#be123c)
+                            .color(#ffffff)
+                    }
+                    Text("opacity: 0.5, as one group").use(label)
+                }
+                Column(gap: 8, align: center) {
+                    Column(align: center)
+                        .use(sample)
+                        .bg(linear(180, theme.accent, theme.surface))
+                        .use(if dimmed { faded } else { solid }) {
+                        Button(if dimmed { "Dim: on" } else { "Dim: off" }, on_click: { dimmed = !dimmed })
+                    }
+                    Text("opacity: 0.35 when dimmed").use(label)
+                }
+            }
+        }
+    }
+}

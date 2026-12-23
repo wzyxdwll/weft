@@ -286,7 +286,7 @@ impl Player {
         let y = visible.y + visible.height / 2.0;
         if !found.clips_contain(x, y) {
             return Err(failure(format!(
-                "the center of {} lies in a rounded corner that a ScrollView clips away",
+                "the center of {} lies in a rounded corner that an enclosing element clips away",
                 node.label
             )));
         }
@@ -546,6 +546,19 @@ mod tests {
     }
 
     #[test]
+    fn a_fourth_translucent_element_fails_the_run() {
+        let source = "component App { view { Column.opacity(0.5) { Column.opacity(0.5) {\
+            Column.opacity(0.5) { Text(\"x\").opacity(0.5) } } } } }";
+        let (_, code, message) = fails(source, "key Tab");
+        assert_eq!(code, "play.runtime");
+        assert_eq!(
+            message,
+            "initial frame evaluation failed: element `Text` in component `App`: \
+             more than 3 nested elements have an opacity between 0 and 1"
+        );
+    }
+
+    #[test]
     fn the_counter_script_of_the_rfc_runs() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/counter/app.wf");
         let resolver = FileResolver::new(&path).unwrap();
@@ -688,7 +701,7 @@ mod tests {
             ("hover view[0].3", "no part of view[0].3 is visible"),
             (
                 "press view[0].0",
-                "the center of view[0].0 lies in a rounded corner that a ScrollView clips away",
+                "the center of view[0].0 lies in a rounded corner that an enclosing element clips away",
             ),
             ("wheel view[0].3 -1", "no part of view[0].3 is visible"),
             (

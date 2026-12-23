@@ -617,7 +617,10 @@ impl Parser {
             let args = if self.current().kind == TokenKind::LParen {
                 self.style_args()
             } else {
-                self.style_atom().into_iter().collect()
+                self.style_value()
+                    .map(|(value, _)| value)
+                    .into_iter()
+                    .collect()
             };
             entries.push(StyleEntry {
                 name: key,
@@ -666,7 +669,7 @@ impl Parser {
                 self.skip_balanced(TokenKind::LParen, TokenKind::RParen);
                 continue;
             }
-            let Some(value) = self.style_atom() else {
+            let Some((value, _)) = self.style_value() else {
                 continue;
             };
             entries.push(ThemeEntry {
@@ -998,12 +1001,154 @@ impl Parser {
         Some(value)
     }
 
+    /// An atom, or a call of atoms such as `linear(90, #000, #fff)`. The flag says that a call
+    /// was left without its `)`, which is already reported.
+    fn style_value(&mut self) -> Option<(StyleValue, bool)> {
+        if self.current().kind == TokenKind::Minus
+            && matches!(self.peek(1).kind, TokenKind::Ident(_))
+            && self.peek(2).kind == TokenKind::LParen
+        {
+            let start = self.bump().span; // '-'
+            self.bump(); // name
+            self.parse_diagnostics.push(Diagnostic::new(
+                "expected numeric literal after '-'",
+                start.merge(self.prev_span()),
+            ));
+            self.bump(); // '('
+            return Some((StyleValue::Error, !self.skip_style_call(false)));
+        }
+        let name_span = self.current().span;
+        match self.style_atom()? {
+            StyleValue::Name(name) if self.current().kind == TokenKind::LParen => {
+                Some(self.style_call(name, name_span))
+            }
+            value => Some((value, false)),
+        }
+    }
+
+    #[inline(never)]
+    fn style_call(&mut self, name: String, name_span: Span) -> (StyleValue, bool) {
+        self.bump(); // '('
+        let mut args = Vec::new();
+        let mut failed = false;
+        while self.current().kind != TokenKind::RParen {
+            if self.ends_style_call() {
+                self.expect(&TokenKind::RParen, "')'");
+                return (StyleValue::Error, true);
+            }
+            if self.current().kind == TokenKind::Comma {
+                self.parse_diagnostics.push(Diagnostic::new(
+                    "expected literal style value or style name",
+                    self.current().span,
+                ));
+                return (StyleValue::Error, !self.skip_style_call(false));
+            }
+            let minus = usize::from(self.current().kind == TokenKind::Minus);
+            if matches!(self.peek(minus).kind, TokenKind::Ident(_))
+                && self.peek(minus + 1).kind == TokenKind::LParen
+            {
+                for _ in 0..=minus {
+                    self.bump();
+                }
+                self.parse_diagnostics.push(Diagnostic::new(
+                    "a call in a style value cannot contain another call",
+                    self.current().span,
+                ));
+                return (StyleValue::Error, !self.skip_style_call(false));
+            }
+            let Some(arg) = self.style_atom() else {
+                return (StyleValue::Error, !self.skip_style_call(true));
+            };
+            failed |= arg == StyleValue::Error;
+            args.push(arg);
+            match self.current().kind {
+                TokenKind::Comma => {
+                    self.bump();
+                }
+                TokenKind::RParen => {}
+                _ => {
+                    self.expect(&TokenKind::RParen, "')'");
+                    return (StyleValue::Error, !self.skip_style_call(true));
+                }
+            }
+        }
+        let close = self.bump().span; // ')'
+        let value = if failed {
+            StyleValue::Error
+        } else {
+            StyleValue::Call {
+                name,
+                name_span,
+                args,
+                span: name_span.merge(close),
+            }
+        };
+        (value, false)
+    }
+
+    /// Whether the current token cannot belong to the arguments of a style call.
+    fn ends_style_call(&self) -> bool {
+        match self.current().kind {
+            TokenKind::Eof
+            | TokenKind::Component
+            | TokenKind::LBrace
+            | TokenKind::RBrace
+            | TokenKind::Dot => true,
+            TokenKind::Ident(_) if self.peek(1).kind == TokenKind::Colon => true,
+            _ => self.at_new_declaration(),
+        }
+    }
+
+    /// Skip the rest of a faulty style call, through its `)`. Returns `false` when there is none
+    /// before the next entry, modifier or declaration. `missing` says that the `)` or a comma
+    /// may be missing, so that what looks like a following element is kept too.
+    #[inline(never)]
+    fn skip_style_call(&mut self, missing: bool) -> bool {
+        let mut depth = 0_usize;
+        loop {
+            match self.current().kind {
+                TokenKind::LParen => depth += 1,
+                TokenKind::RParen => {
+                    self.bump();
+                    if depth == 0 {
+                        return true;
+                    }
+                    depth -= 1;
+                    continue;
+                }
+                // `theme.TOKEN` has no `(` after the name, a modifier has one.
+                TokenKind::Dot => {
+                    if self.peek(2).kind == TokenKind::LParen {
+                        return false;
+                    }
+                }
+                TokenKind::Ident(_)
+                    if missing && depth == 0 && self.peek(1).kind == TokenKind::LParen =>
+                {
+                    return false;
+                }
+                _ if self.ends_style_call() => return false,
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
     fn style_args(&mut self) -> Vec<StyleValue> {
         self.bump(); // '('
         let mut args = Vec::new();
         while self.current().kind != TokenKind::RParen {
-            let Some(arg) = self.style_atom() else { break };
+            let Some((arg, unclosed)) = self.style_value() else {
+                break;
+            };
             args.push(arg);
+            if unclosed {
+                // One mistake: the list's own `)` is not reported as well.
+                if self.current().kind == TokenKind::RParen {
+                    self.bump();
+                }
+                return args;
+            }
             if self.current().kind != TokenKind::Comma {
                 break;
             }

@@ -1,0 +1,27 @@
+# The effects: the two switches, and clicks on controls inside a translucent group and inside a
+# clip. A step cannot aim at a hidden part of a node, so no click that a clip refuses is here.
+# cargo run --locked -p weft-cli -- play examples/effects/app.wf examples/effects/app.play
+
+viewport 900 620
+
+# The theme.
+expect text view[0].0.1 "Light theme"
+click view[0].0.1
+expect text view[0].0.1 "Dark theme"
+click view[0].0.1
+expect text view[0].0.1 "Light theme"
+
+# The button under the group with opacity 0.5 takes clicks like any other.
+click view[0].2.2.0.0
+expect text view[0].2.2.0.0 "Clicks: 1"
+
+# The visible part of a button that the clip cuts.
+click view[0].2.1.0.0
+expect text view[0].2.2.0.0 "Clicks: 2"
+
+# The conditional style with an opacity, also in the small window.
+viewport 560 380
+click view[0].2.3.0.0
+expect text view[0].2.3.0.0 "Dim: on"
+click view[0].2.3.0.0
+expect text view[0].2.3.0.0 "Dim: off"

@@ -16,8 +16,8 @@ use weft_syntax::{BinOp, CompareOp, FieldKind, LogicOp, Rgba8, Span, UnaryOp};
 use crate::theme::{ThemeToken, ThemeTokenValue, ThemeValues};
 use crate::types::{RecordId, TypeTable};
 use crate::{
-    Border, BuiltinElement, ResolvedStyle, StyleColor, StyleLength, StyleNumber, StyleWeight,
-    ValueType,
+    Border, BuiltinElement, ResolvedStyle, StyleColor, StyleFill, StyleGradientKind, StyleLength,
+    StyleNumber, StyleShadow, StyleWeight, ValueType,
 };
 
 /// Dense identifier for a context declaration, valid only within the one [`ExecutableProgram`]
@@ -519,8 +519,8 @@ pub struct NodeStyle {
     padding_y: Option<NodeLength>,
     width: Option<NodeLength>,
     height: Option<NodeLength>,
-    bg: Option<StyleColor>,
-    hover_bg: Option<StyleColor>,
+    bg: Option<StyleFill>,
+    hover_bg: Option<StyleFill>,
     radius: Option<StyleNumber>,
     border: Option<Border>,
     size: Option<NodeLength>,
@@ -532,6 +532,9 @@ pub struct NodeStyle {
     max_width: Option<StyleNumber>,
     min_height: Option<StyleNumber>,
     max_height: Option<StyleNumber>,
+    opacity: Option<StyleNumber>,
+    clip: Option<bool>,
+    shadow: Option<StyleShadow>,
 }
 
 impl NodeStyle {
@@ -541,8 +544,8 @@ impl NodeStyle {
         padding_y: Option<NodeLength>,
         width: Option<NodeLength>,
         height: Option<NodeLength>,
-        bg: Option<StyleColor>,
-        hover_bg: Option<StyleColor>,
+        bg: Option<StyleFill>,
+        hover_bg: Option<StyleFill>,
         radius: Option<StyleNumber>,
         border: Option<Border>,
         size: Option<NodeLength>,
@@ -554,6 +557,9 @@ impl NodeStyle {
         max_width: Option<StyleNumber>,
         min_height: Option<StyleNumber>,
         max_height: Option<StyleNumber>,
+        opacity: Option<StyleNumber>,
+        clip: Option<bool>,
+        shadow: Option<StyleShadow>,
     ) -> Self {
         Self {
             padding_x,
@@ -573,6 +579,9 @@ impl NodeStyle {
             max_width,
             min_height,
             max_height,
+            opacity,
+            clip,
+            shadow,
         }
     }
 
@@ -603,6 +612,9 @@ impl NodeStyle {
             max_width,
             min_height,
             max_height,
+            opacity,
+            clip,
+            shadow,
         } = style;
         Self::new(
             map(padding_x),
@@ -622,6 +634,9 @@ impl NodeStyle {
             max_width,
             min_height,
             max_height,
+            opacity,
+            clip,
+            shadow,
         )
     }
 
@@ -646,6 +661,9 @@ impl NodeStyle {
             max_width,
             min_height,
             max_height,
+            opacity,
+            clip,
+            shadow,
         } = next;
         self.padding_x = padding_x.or(self.padding_x);
         self.padding_y = padding_y.or(self.padding_y);
@@ -664,6 +682,9 @@ impl NodeStyle {
         self.max_width = max_width.or(self.max_width);
         self.min_height = min_height.or(self.min_height);
         self.max_height = max_height.or(self.max_height);
+        self.opacity = opacity.or(self.opacity);
+        self.clip = clip.or(self.clip);
+        self.shadow = shadow.or(self.shadow);
     }
 
     /// Returns `true` when every style slot is `None`.
@@ -686,6 +707,9 @@ impl NodeStyle {
             max_width,
             min_height,
             max_height,
+            opacity,
+            clip,
+            shadow,
         } = *self;
         padding_x.is_none()
             && padding_y.is_none()
@@ -704,6 +728,9 @@ impl NodeStyle {
             && max_width.is_none()
             && min_height.is_none()
             && max_height.is_none()
+            && opacity.is_none()
+            && clip.is_none()
+            && shadow.is_none()
     }
 
     pub const fn padding_x(&self) -> Option<NodeLength> {
@@ -722,11 +749,11 @@ impl NodeStyle {
         self.height
     }
 
-    pub const fn bg(&self) -> Option<StyleColor> {
+    pub const fn bg(&self) -> Option<StyleFill> {
         self.bg
     }
 
-    pub const fn hover_bg(&self) -> Option<StyleColor> {
+    pub const fn hover_bg(&self) -> Option<StyleFill> {
         self.hover_bg
     }
 
@@ -772,6 +799,18 @@ impl NodeStyle {
 
     pub const fn max_height(&self) -> Option<StyleNumber> {
         self.max_height
+    }
+
+    pub const fn opacity(&self) -> Option<StyleNumber> {
+        self.opacity
+    }
+
+    pub const fn clip(&self) -> Option<bool> {
+        self.clip
+    }
+
+    pub const fn shadow(&self) -> Option<StyleShadow> {
+        self.shadow
     }
 }
 
@@ -2436,6 +2475,28 @@ fn write_number_value(f: &mut fmt::Formatter<'_>, value: StyleNumber) -> fmt::Re
     }
 }
 
+fn write_fill_value(f: &mut fmt::Formatter<'_>, value: StyleFill) -> fmt::Result {
+    let gradient = match value {
+        StyleFill::Color(color) => return write_color_value(f, color),
+        StyleFill::Gradient(gradient) => gradient,
+    };
+    match gradient.kind() {
+        StyleGradientKind::Linear { angle } => {
+            f.write_str("linear(")?;
+            write_number_value(f, angle)?;
+            f.write_str(", ")?;
+        }
+        StyleGradientKind::Radial => f.write_str("radial(")?,
+    }
+    for (idx, &color) in gradient.colors().iter().enumerate() {
+        if idx > 0 {
+            f.write_str(", ")?;
+        }
+        write_color_value(f, color)?;
+    }
+    f.write_str(")")
+}
+
 fn write_number_slot(
     f: &mut fmt::Formatter<'_>,
     name: &str,
@@ -2465,7 +2526,7 @@ fn write_node_style_slots(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt:
         }
         first = false;
         f.write_str("bg=")?;
-        write_color_value(f, bg)?;
+        write_fill_value(f, bg)?;
     }
     if let Some(hover_bg) = style.hover_bg() {
         if !first {
@@ -2473,7 +2534,7 @@ fn write_node_style_slots(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt:
         }
         first = false;
         f.write_str("hover_bg=")?;
-        write_color_value(f, hover_bg)?;
+        write_fill_value(f, hover_bg)?;
     }
     write_number_slot(f, "radius", style.radius(), &mut first)?;
     if let Some(border) = style.border() {
@@ -2509,6 +2570,26 @@ fn write_node_style_slots(f: &mut fmt::Formatter<'_>, style: &NodeStyle) -> fmt:
     write_number_slot(f, "max_width", style.max_width(), &mut first)?;
     write_number_slot(f, "min_height", style.min_height(), &mut first)?;
     write_number_slot(f, "max_height", style.max_height(), &mut first)?;
+    write_number_slot(f, "opacity", style.opacity(), &mut first)?;
+    if let Some(clip) = style.clip() {
+        if !first {
+            f.write_str(", ")?;
+        }
+        first = false;
+        write!(f, "clip={clip}")?;
+    }
+    if let Some(shadow) = style.shadow() {
+        if !first {
+            f.write_str(", ")?;
+        }
+        f.write_str("shadow=(")?;
+        for number in [shadow.x, shadow.y, shadow.blur] {
+            write_number_value(f, number)?;
+            f.write_str(", ")?;
+        }
+        write_color_value(f, shadow.color)?;
+        f.write_str(")")?;
+    }
     Ok(())
 }
 
@@ -2984,8 +3065,8 @@ mod tests {
             padding_y: Some(StyleLength::Px(2.0)),
             width: Some(StyleLength::Px(3.0)),
             height: Some(StyleLength::Px(4.0)),
-            bg: Some(StyleColor::Literal(Rgba8([1, 2, 3, 255]))),
-            hover_bg: Some(StyleColor::Literal(Rgba8([4, 5, 6, 255]))),
+            bg: Some(StyleFill::Color(StyleColor::Literal(Rgba8([1, 2, 3, 255])))),
+            hover_bg: Some(StyleFill::Color(StyleColor::Literal(Rgba8([4, 5, 6, 255])))),
             radius: Some(StyleNumber::Literal(5.0)),
             border: Some(Border {
                 width: StyleNumber::Literal(1.0),
@@ -3000,14 +3081,24 @@ mod tests {
             max_width: Some(StyleNumber::Literal(20.0)),
             min_height: Some(StyleNumber::Literal(30.0)),
             max_height: Some(StyleNumber::Literal(40.0)),
+            opacity: Some(StyleNumber::Literal(0.5)),
+            clip: Some(false),
+            shadow: Some(StyleShadow {
+                x: StyleNumber::Literal(1.0),
+                y: StyleNumber::Literal(2.0),
+                blur: StyleNumber::Literal(3.0),
+                color: StyleColor::Literal(Rgba8([13, 14, 15, 255])),
+            }),
         };
         let next_resolved = ResolvedStyle {
             padding_x: Some(StyleLength::Token(ThemeToken::ButtonPadding)),
             padding_y: Some(StyleLength::Px(22.0)),
             width: Some(StyleLength::Px(33.0)),
             height: Some(StyleLength::Px(44.0)),
-            bg: Some(StyleColor::Token(ThemeToken::Accent)),
-            hover_bg: Some(StyleColor::Token(ThemeToken::ButtonHoverBg)),
+            bg: Some(StyleFill::Color(StyleColor::Token(ThemeToken::Accent))),
+            hover_bg: Some(StyleFill::Color(StyleColor::Token(
+                ThemeToken::ButtonHoverBg,
+            ))),
             radius: Some(StyleNumber::Token(ThemeToken::ButtonRadius)),
             border: Some(Border {
                 width: StyleNumber::Token(ThemeToken::Gap),
@@ -3022,6 +3113,14 @@ mod tests {
             max_width: Some(StyleNumber::Literal(220.0)),
             min_height: Some(StyleNumber::Literal(330.0)),
             max_height: Some(StyleNumber::Literal(440.0)),
+            opacity: Some(StyleNumber::Literal(0.25)),
+            clip: Some(true),
+            shadow: Some(StyleShadow {
+                x: StyleNumber::Token(ThemeToken::Gap),
+                y: StyleNumber::Literal(22.0),
+                blur: StyleNumber::Literal(33.0),
+                color: StyleColor::Token(ThemeToken::Accent),
+            }),
         };
 
         let base_node = NodeStyle::from_static(base_resolved);
@@ -3048,7 +3147,7 @@ mod tests {
         assert_eq!(full_node, NodeStyle::from_static(full_resolved));
 
         // Overlaying each slot individually replaces only that slot and matches `ResolvedStyle`.
-        let singles: [ResolvedStyle; 17] = [
+        let singles: [ResolvedStyle; 20] = [
             ResolvedStyle {
                 padding_x: next_resolved.padding_x,
                 ..ResolvedStyle::default()
@@ -3117,6 +3216,18 @@ mod tests {
                 max_height: next_resolved.max_height,
                 ..ResolvedStyle::default()
             },
+            ResolvedStyle {
+                opacity: next_resolved.opacity,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                clip: next_resolved.clip,
+                ..ResolvedStyle::default()
+            },
+            ResolvedStyle {
+                shadow: next_resolved.shadow,
+                ..ResolvedStyle::default()
+            },
         ];
         for (slot_idx, patch) in singles.into_iter().enumerate() {
             let patch_node = NodeStyle::from_static(patch);
@@ -3145,6 +3256,9 @@ mod tests {
             None,
             None,
             Some(NodeLength::Binding(b0)),
+            None,
+            None,
+            None,
             None,
             None,
             None,

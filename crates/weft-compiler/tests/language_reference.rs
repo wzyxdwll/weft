@@ -9,7 +9,7 @@ const CHINESE_DOC: &str = include_str!("../../../docs/language.zh-CN.md");
 
 /// The examples the reference must contain, as (expected result, source). Pinning them makes the
 /// test fail when a required example is replaced, even by another valid example.
-const REQUIRED_EXAMPLES: [(&str, &str); 41] = [
+const REQUIRED_EXAMPLES: [(&str, &str); 42] = [
     (
         "ok",
         r#"component Counter {
@@ -484,6 +484,38 @@ component Task {
             .use(if done { finished } else { task })
             .use(if chosen { finished })
             .radius(6)
+    }
+}
+"#,
+    ),
+    (
+        "ok",
+        r#"theme night {
+    surface: #1e293b
+    accent: #38bdf8
+}
+
+style card {
+    padding: 16
+    bg: linear(180, theme.surface, #0f172a)
+    radius: 16
+    clip: true
+    shadow: (0, 8, 24, #00000066)
+}
+
+style dimmed { opacity: 0.5 }
+
+component Panel {
+    state busy: bool = false
+    theme = night
+
+    view {
+        Column(gap: 8).use(card).use(if busy { dimmed }) {
+            Button(if busy { "Saving" } else { "Save" }, on_click: { busy = !busy })
+                .bg(linear(90, theme.accent, #6366f1))
+                .hover_bg(radial(#7dd3fc, theme.accent))
+                .shadow(0, 2, 6, theme.surface)
+        }
     }
 }
 "#,

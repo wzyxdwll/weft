@@ -97,7 +97,7 @@ All five items are implemented and pass the local validation matrix on Windows x
 
 ### M4 — 2D Visual Pipeline, Media, Animation & Early Frame Telemetry
 - [x] **Conditional Expressions & Styles**: `if` expressions and conditional `.use(...)`, so one element can change its label and style with state and keep focus ([RFC 0012](docs/rfcs/0012-conditional-expressions.md))
-- [ ] **Visual Effects**: `clip` / `overflow: hidden`, `opacity` layers, linear/radial `Gradient`, and Gaussian box shadows (`draw_blurred_rounded_rect`)
+- [x] **Visual Effects**: `clip` (as CSS `overflow: clip`), `opacity` layers, linear/radial `Gradient`, and Gaussian box shadows (`draw_blurred_rounded_rect`) ([RFC 0014](docs/rfcs/0014-static-visual-effects.md))
 - [ ] **Media & Vector Assets**: Async PNG / JPEG / WebP decoding with GPU texture caching and SVG vector icons
 - [ ] **Custom `Canvas` Escape Hatch**: Direct 2D vector drawing API into `DisplayList` / Vello paths for charts and node graphs
 - [ ] **Animation**: VSync-driven `.animate(duration, easing)` transitions and spring physics

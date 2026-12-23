@@ -58,14 +58,85 @@ pub struct Border {
     pub color: StyleColor,
 }
 
+/// The most colors a gradient takes (RFC 0014).
+pub const MAX_GRADIENT_COLORS: usize = 8;
+
+/// The fixed value of the unused color places of a [`StyleGradient`], so that equality compares
+/// what is visible.
+const UNUSED_COLOR: StyleColor = StyleColor::Literal(Rgba8([0; 4]));
+
+/// Shape of a [`StyleGradient`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StyleGradientKind {
+    /// `linear(angle, ...)`, with the angle in CSS degrees.
+    Linear { angle: StyleNumber },
+    /// `radial(...)`.
+    Radial,
+}
+
+/// A gradient of 2 to [`MAX_GRADIENT_COLORS`] evenly spaced colors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StyleGradient {
+    kind: StyleGradientKind,
+    colors: [StyleColor; MAX_GRADIENT_COLORS],
+    len: u8,
+}
+
+impl StyleGradient {
+    /// `colors` holds at most [`MAX_GRADIENT_COLORS`] entries.
+    fn new(kind: StyleGradientKind, colors: impl Iterator<Item = StyleColor>) -> Self {
+        let mut gradient = Self {
+            kind,
+            colors: [UNUSED_COLOR; MAX_GRADIENT_COLORS],
+            len: 0,
+        };
+        for (place, color) in gradient.colors.iter_mut().zip(colors) {
+            *place = color;
+            gradient.len += 1;
+        }
+        gradient
+    }
+
+    pub const fn kind(&self) -> StyleGradientKind {
+        self.kind
+    }
+
+    /// The colors from first to last.
+    pub fn colors(&self) -> &[StyleColor] {
+        &self.colors[..usize::from(self.len)]
+    }
+}
+
+/// What a background slot holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StyleFill {
+    Color(StyleColor),
+    Gradient(StyleGradient),
+}
+
+impl From<StyleColor> for StyleFill {
+    fn from(color: StyleColor) -> Self {
+        Self::Color(color)
+    }
+}
+
+/// `shadow: (x, y, blur, color)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StyleShadow {
+    pub x: StyleNumber,
+    pub y: StyleNumber,
+    pub blur: StyleNumber,
+    pub color: StyleColor,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ResolvedStyle {
     pub padding_x: Option<StyleLength>,
     pub padding_y: Option<StyleLength>,
     pub width: Option<StyleLength>,
     pub height: Option<StyleLength>,
-    pub bg: Option<StyleColor>,
-    pub hover_bg: Option<StyleColor>,
+    pub bg: Option<StyleFill>,
+    pub hover_bg: Option<StyleFill>,
     pub radius: Option<StyleNumber>,
     pub border: Option<Border>,
     pub size: Option<StyleLength>,
@@ -77,6 +148,9 @@ pub struct ResolvedStyle {
     pub max_width: Option<StyleNumber>,
     pub min_height: Option<StyleNumber>,
     pub max_height: Option<StyleNumber>,
+    pub opacity: Option<StyleNumber>,
+    pub clip: Option<bool>,
+    pub shadow: Option<StyleShadow>,
 }
 
 impl ResolvedStyle {
@@ -98,6 +172,9 @@ impl ResolvedStyle {
         self.max_width = next.max_width.or(self.max_width);
         self.min_height = next.min_height.or(self.min_height);
         self.max_height = next.max_height.or(self.max_height);
+        self.opacity = next.opacity.or(self.opacity);
+        self.clip = next.clip.or(self.clip);
+        self.shadow = next.shadow.or(self.shadow);
     }
 }
 
@@ -128,6 +205,9 @@ impl StyleProperty {
             "max_width",
             "min_height",
             "max_height",
+            "opacity",
+            "clip",
+            "shadow",
         ]
         .into_iter()
         .find(|&slot| slot == name)
@@ -485,24 +565,51 @@ pub(crate) fn resolve_definitions(
     scope
 }
 
-/// The bounds match the native layout and font engines, including narrowing underflow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PixelRange {
+/// Declares [`PixelRange`] and the list of all its variants from one list.
+macro_rules! pixel_ranges {
+    ($($range:ident),+) => {
+        /// The bounds match the native layout and font engines, including narrowing underflow.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum PixelRange {
+            $($range),+
+        }
+
+        impl PixelRange {
+            /// Every range, in the order of the variants.
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$range),+];
+        }
+    };
+}
+
+pixel_ranges!(
     Dimension,
     Factor,
     FontSize,
-}
+    Opacity,
+    Angle,
+    ShadowOffset,
+    ShadowBlur
+);
+
 impl PixelRange {
     pub fn check(self, value: f64) -> Result<f32, &'static str> {
         let px = if value == 0.0 { 0.0 } else { value as f32 };
         match self {
             Self::Dimension | Self::Factor if (0.0..=MAX_LAYOUT_DIM).contains(&value) => Ok(px),
             Self::FontSize if px > 0.0 && value <= MAX_FONT_SIZE => Ok(px),
+            Self::Opacity if (0.0..=1.0).contains(&value) => Ok(px),
+            Self::Angle if (-360.0..=360.0).contains(&value) => Ok(px),
+            Self::ShadowOffset if (-1000.0..=1000.0).contains(&value) => Ok(px),
+            Self::ShadowBlur if (0.0..=200.0).contains(&value) => Ok(px),
             Self::Dimension => Err("dimension must be finite and in [0, 1000000]"),
             Self::Factor => Err("flex factor must be finite and in [0, 1000000]"),
             Self::FontSize => {
                 Err("font size must be in (0, 10000] and representable as positive f32")
             }
+            Self::Opacity => Err("opacity must be in [0, 1]"),
+            Self::Angle => Err("gradient angle must be in [-360, 360] degrees"),
+            Self::ShadowOffset => Err("shadow offset must be in [-1000, 1000]"),
+            Self::ShadowBlur => Err("shadow blur must be in [0, 200]"),
         }
     }
     fn for_property(name: &str) -> Self {
@@ -592,10 +699,108 @@ fn write_number(style: &mut ResolvedStyle, name: &str, value: StyleNumber) {
 
 fn write_color(style: &mut ResolvedStyle, name: &str, value: StyleColor) {
     match name {
-        "bg" => style.bg = Some(value),
-        "hover_bg" => style.hover_bg = Some(value),
+        "bg" => style.bg = Some(value.into()),
+        "hover_bg" => style.hover_bg = Some(value.into()),
         "color" => style.color = Some(value),
         _ => unreachable!("color style property"),
+    }
+}
+
+fn is_number(value: &StyleValue) -> bool {
+    matches!(value, StyleValue::Number(_) | StyleValue::Token { .. })
+}
+
+fn is_color(value: &StyleValue) -> bool {
+    matches!(value, StyleValue::Color(_) | StyleValue::Token { .. })
+}
+
+/// Where a property's arguments are checked.
+struct ArgumentContext<'a> {
+    property_name: &'a str,
+    span: Span,
+    file: Option<&'a Arc<Path>>,
+    token_refs: &'a mut Vec<TokenRangeRef>,
+    diagnostics: &'a mut Vec<Diagnostic>,
+}
+
+impl ArgumentContext<'_> {
+    /// A number literal or number token within `range`; `None` after a diagnostic. `value` has
+    /// passed [`is_number`].
+    fn number(&mut self, value: &StyleValue, range: PixelRange) -> Option<StyleNumber> {
+        match value {
+            StyleValue::Number(n) => match range.check(*n) {
+                Ok(px) => Some(StyleNumber::Literal(px)),
+                Err(msg) => {
+                    self.diagnostics
+                        .push(Diagnostic::coded("style.value", msg, self.span));
+                    None
+                }
+            },
+            StyleValue::Token { name, span } => check_number_token(
+                name,
+                *span,
+                self.property_name,
+                range,
+                self.file,
+                self.token_refs,
+                self.diagnostics,
+            )
+            .map(StyleNumber::Token),
+            _ => unreachable!("argument shape is checked"),
+        }
+    }
+
+    /// A color literal or color token; `None` after a diagnostic. `value` has passed
+    /// [`is_color`].
+    fn color(&mut self, value: &StyleValue) -> Option<StyleColor> {
+        match value {
+            StyleValue::Color(rgba) => Some(StyleColor::Literal(*rgba)),
+            StyleValue::Token { name, span } => {
+                check_color_token(name, *span, self.property_name, self.diagnostics)
+                    .map(StyleColor::Token)
+            }
+            _ => unreachable!("argument shape is checked"),
+        }
+    }
+
+    fn signature(&mut self, expected: &str) {
+        self.diagnostics.push(Diagnostic::coded(
+            "style.signature",
+            format!("style property `{}` expects {expected}", self.property_name),
+            self.span,
+        ));
+    }
+
+    /// `linear(angle, colors...)` or `radial(colors...)`. One wrong shape gives one diagnostic.
+    fn gradient(&mut self, name: &str, args: &[StyleValue]) -> Option<StyleGradient> {
+        let (angle, colors) = match name {
+            "linear" => match args.split_first() {
+                Some((angle, colors)) if is_number(angle) => (Some(angle), colors),
+                _ => {
+                    self.signature("an angle before the colors of `linear`");
+                    return None;
+                }
+            },
+            "radial" => (None, args),
+            _ => {
+                self.signature("one hex color, `linear(...)` or `radial(...)`");
+                return None;
+            }
+        };
+        if !(2..=MAX_GRADIENT_COLORS).contains(&colors.len()) || !colors.iter().all(is_color) {
+            self.signature("2 to 8 colors in a gradient");
+            return None;
+        }
+        let kind = match angle {
+            Some(angle) => self
+                .number(angle, PixelRange::Angle)
+                .map(|angle| StyleGradientKind::Linear { angle }),
+            None => Some(StyleGradientKind::Radial),
+        };
+        let resolved: Vec<_> = colors.iter().filter_map(|c| self.color(c)).collect();
+        (resolved.len() == colors.len())
+            .then_some(kind?)
+            .map(|kind| StyleGradient::new(kind, resolved.into_iter()))
     }
 }
 
@@ -607,11 +812,19 @@ fn property(
     token_refs: &mut Vec<TokenRangeRef>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> ResolvedStyle {
-    use StyleValue::{Bool, Color, Error, Name, Number, Token};
+    use StyleValue::{Bool, Call, Color, Error, Name, Number, Token};
     if entry.args.iter().any(|arg| matches!(arg, Error)) {
         return ResolvedStyle::default();
     }
     let mut style = ResolvedStyle::default();
+    // For the effect properties; the borrows of the other arms end before theirs begin.
+    let mut context = ArgumentContext {
+        property_name: &entry.name,
+        span: entry.span,
+        file,
+        token_refs: &mut *token_refs,
+        diagnostics: &mut *diagnostics,
+    };
     match (entry.name.as_str(), entry.args.as_slice()) {
         ("padding" | "padding_x" | "padding_y" | "width" | "height" | "size", [Number(n)]) => {
             match PixelRange::for_property(&entry.name).check(*n) {
@@ -692,6 +905,32 @@ fn property(
                 style.border = Some(Border { width, color });
             }
         }
+        ("bg" | "hover_bg", [Call { name, args, .. }]) => {
+            if let Some(gradient) = context.gradient(name, args) {
+                let fill = Some(StyleFill::Gradient(gradient));
+                if entry.name == "bg" {
+                    style.bg = fill;
+                } else {
+                    style.hover_bg = fill;
+                }
+            }
+        }
+        ("opacity", [n]) if is_number(n) => {
+            style.opacity = context.number(n, PixelRange::Opacity);
+        }
+        ("clip", []) if modifier => style.clip = Some(true),
+        ("clip", [Bool(b)]) if !modifier => style.clip = Some(*b),
+        ("shadow", [x, y, blur, color])
+            if is_number(x) && is_number(y) && is_number(blur) && is_color(color) =>
+        {
+            let x = context.number(x, PixelRange::ShadowOffset);
+            let y = context.number(y, PixelRange::ShadowOffset);
+            let blur = context.number(blur, PixelRange::ShadowBlur);
+            let color = context.color(color);
+            if let (Some(x), Some(y), Some(blur), Some(color)) = (x, y, blur, color) {
+                style.shadow = Some(StyleShadow { x, y, blur, color });
+            }
+        }
         ("bg" | "hover_bg" | "color", [Color(c)]) => {
             write_color(&mut style, &entry.name, StyleColor::Literal(*c));
         }
@@ -722,7 +961,12 @@ fn property(
                 | "grow" | "shrink" | "min_width" | "max_width" | "min_height" | "max_height" => {
                     "one number"
                 }
-                "bg" | "hover_bg" | "color" => "one hex color",
+                "bg" | "hover_bg" => "one hex color or gradient",
+                "color" => "one hex color",
+                "opacity" => "one number",
+                "clip" if modifier => "zero arguments",
+                "clip" => "one boolean",
+                "shadow" => "two offsets, a blur and a hex color",
                 "border" => "a width and a hex color",
                 "bold" if modifier => "zero arguments",
                 "bold" => "one boolean",
@@ -849,6 +1093,16 @@ fn check_style_target(
         diagnostics.push(Diagnostic::coded(
             "style.target",
             "hover_bg requires a Button",
+            span,
+        ));
+    }
+    if kind.is_some()
+        && !matches!(kind, Some(BuiltinElement::Column | BuiltinElement::Row))
+        && patch.clip.is_some()
+    {
+        diagnostics.push(Diagnostic::coded(
+            "style.target",
+            "clip requires a Column or Row",
             span,
         ));
     }

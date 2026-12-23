@@ -17,3 +17,4 @@ Design notes for changes affecting `.wf` grammar, module resolution, style seman
 | [0011](0011-focus-keyboard-textinput-scrollview.md) | Focus, keyboard input, TextInput and ScrollView | Implemented | M3c |
 | [0012](0012-conditional-expressions.md) | Conditional expressions and conditional styles | Implemented | M4 |
 | [0013](0013-frame-timing-and-headless-scripts.md) | Frame timing and headless interaction scripts | Implemented | M4 |
+| [0014](0014-static-visual-effects.md) | Static visual effects: gradients, opacity, clip and shadow | Implemented | M4 |

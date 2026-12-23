@@ -2,7 +2,7 @@
 
 [English](threat-model.md) | **简体中文**
 
-本文档描述当前已实现的资源预算与防护机制（M0–M3c 以及 M4 的前两个工作包），不构成安全保证。疑似安全问题请通过 [SECURITY.md](../SECURITY.md) 报告。
+本文档描述当前已实现的资源预算与防护机制（M0–M3c 以及 M4 的前三个工作包），不构成安全保证。疑似安全问题请通过 [SECURITY.md](../SECURITY.md) 报告。
 
 ## 一、范围
 
@@ -53,7 +53,7 @@
 - **UTF-8 与常规文件检查。** 入口文件和导入依赖都必须是常规 UTF-8 文件。无效 UTF-8 内容和部分读取同样计入单次分析的总字节预算。
 - **经校验的可执行程序边界。** `weft-compiler` 仅在整个可达模块图零诊断时才构造 `ExecutableProgram`。`weft ir`、`weft run`、`weft dev`、`weft snapshot`、`weft play` 和 `Program::load` 会拒绝存在诊断的模块图。
 - **带显式错误的确定性算术。** 整数运算与一元取负在 `i64` 边界饱和，除法向零截断。整数或浮点数除以零以及非有限浮点结果均返回显式错误，不会静默回绕或传播 `NaN` 与无穷大。
-- **值、字符串、实例、动作、输入与帧预算。** 样式尺寸、内边距、圆角、边框宽度、弹性系数与尺寸边界（`grow`、`shrink`、`min_*`、`max_*`）、字号以及主题令牌声明与引用均有范围检查。`weft-engine` 将单个列表限制在 65,536 个元素，单个值在所有嵌套层级上的列表元素、记录字段与 `some` 值总数限制在 65,536，单个世代的各实例与存储的记录和上下文默认值合计保留的列表元素、记录字段与 `some` 值总数限制在 1,048,576，单个求值后的字符串字面量或模板限制在 1 MiB，保留字符串限制在单个组件实例 4 MiB 与单个世代所有实例及存储的默认值合计 16 MiB，存活组件实例限制在 10,000 个且嵌套深度限制在 256 层，回调调用深度限制在 64 层且单次外层动作或钩子中的调用次数限制在 65,536 次，`TextInput` 编辑提议限制在 1 MiB（复制前排除 `Cc` 控制字符检查），IME 预编辑文本限制在 64 KiB，指针按压光标定位查询限制在 512 KiB 编辑文本，单次构帧的循环迭代限制在 100,000 次，单帧渲染内置元素限制在 20,000 个（同时约束焦点、编辑状态与滚动偏移状态规模）且嵌套深度限制在 256 层，在 `weft run`、`weft dev`、`weft snapshot`、`weft play` 与 `weft-host` 中单帧标签与 `TextInput` 显示文本限制在 512 KiB（标签在求值之后、测量之前计费，输入框在构造或查询其显示行之前计费），测量得到的标签尺寸与 `TextInput` 文本查询几何在每条轴/每项指标上限制在 `[0, 1,000,000]` 逻辑像素（预编辑区间须满足 `end >= start`，滚动范围须有限且非负），且单次构帧中每个标签出现执行两次预测量（自然尺寸与零宽）并在布局期最多缓存 16 个不同正换行宽度（宿主调用总次数封顶在 18 次）。每次宿主测量与文本查询结果均经校验，首个非法标签测量或超限标签会在本次构帧中立即停止后续宿主调用。
+- **值、字符串、实例、动作、输入与帧预算。** 样式尺寸、内边距、圆角、边框宽度、弹性系数与尺寸边界（`grow`、`shrink`、`min_*`、`max_*`）、字号、`opacity`、渐变角度、阴影偏移与模糊以及主题令牌声明与引用均有范围检查。`weft-engine` 将单个列表限制在 65,536 个元素，单个值在所有嵌套层级上的列表元素、记录字段与 `some` 值总数限制在 65,536，单个世代的各实例与存储的记录和上下文默认值合计保留的列表元素、记录字段与 `some` 值总数限制在 1,048,576，单个求值后的字符串字面量或模板限制在 1 MiB，保留字符串限制在单个组件实例 4 MiB 与单个世代所有实例及存储的默认值合计 16 MiB，存活组件实例限制在 10,000 个且嵌套深度限制在 256 层，回调调用深度限制在 64 层且单次外层动作或钩子中的调用次数限制在 65,536 次，`TextInput` 编辑提议限制在 1 MiB（复制前排除 `Cc` 控制字符检查），IME 预编辑文本限制在 64 KiB，指针按压光标定位查询限制在 512 KiB 编辑文本，单次构帧的循环迭代限制在 100,000 次，单帧渲染内置元素限制在 20,000 个（同时约束焦点、编辑状态与滚动偏移状态规模）且嵌套深度限制在 256 层，不透明度介于 0 与 1 之间的元素嵌套限制在 3 层，在 `weft run`、`weft dev`、`weft snapshot`、`weft play` 与 `weft-host` 中单帧标签与 `TextInput` 显示文本限制在 512 KiB（标签在求值之后、测量之前计费，输入框在构造或查询其显示行之前计费），测量得到的标签尺寸与 `TextInput` 文本查询几何在每条轴/每项指标上限制在 `[0, 1,000,000]` 逻辑像素（预编辑区间须满足 `end >= start`，滚动范围须有限且非负），且单次构帧中每个标签出现执行两次预测量（自然尺寸与零宽）并在布局期最多缓存 16 个不同正换行宽度（宿主调用总次数封顶在 18 次）。每次宿主测量与文本查询结果均经校验，首个非法标签测量或超限标签会在本次构帧中立即停止后续宿主调用。
 - **宿主边界校验与有界队列。** 在 `weft-host` 与 `weft-engine` 中，每个 `HostValue` 与 `PatchOp` 均按目标根 `prop` 声明的类型与上限（`MAX_LIST_LEN` = 65,536、`MAX_VALUE_SIZE` = 65,536、单字符串 1 MiB、每个传入值的字符串总量 4 MiB（不含共享的存储默认值；一个值指一次整体写入，或一个补丁操作携带的值）、浮点数必须有限）校验，绝不深入超过声明类型层级。被拒绝的值以非递归迭代方式释放（`release_host_value` / `release_host_write`），确保任意深层嵌套的输入不会耗尽调用栈；被接受的值嵌套深度不超过其声明类型，最多 32 层（`MAX_TYPE_DEPTH`）。`run` 之前设置的初始值在创建根实例时计费，若在此失败，`run` 以致命错误结束。`weft-host` 中的待处理写入队列限制在 65,536 次调用、16 MiB 字符串字节（计入 `prop` 名、值内字符串、记录字段名与路径字段名，经 `shrink_to_fit` 后按长度计）与 1,048,576 个条目（超限返回 `HostError::QueueFull`）；该上限针对共享队列中等待的写入，排空时会先将其取出再应用。`weft-engine` 中待投递的 `HostEvent` 队列限制在 65,536 条事件、16 MiB 复制字符串字节（回调名、字符串实参与记录字段名）与 1,048,576 个单元，在分配或复制前检查。某根 `prop` 的写入在应用阶段失败后，后续指向该 `prop` 的补丁均直接失败而不应用（跨重载亦保持），直至有一次整体写入成功应用为止。
 - **暂存构帧与放弃。** 构帧以暂存方式协调组件实例与循环/模式绑定，并暂存焦点丢失、编辑文本刷新、组合取消、文本偏移、滚动偏移与滚入视口。构帧失败时由 `prepare_frame` 放弃本次准备；帧已准备但未提交时（`Occluded`、`Skipped`、`NeedsRedraw` 或呈现错误），由 `FrameCoordinator` 放弃。`LiveComponent::abandon_preparation` 会销毁暂存实例并恢复被修改的存活循环/模式绑定，从而释放仅由被放弃的准备持有的费用，且不运行任何钩子。依据暂存绑定完成计算的存活 memo 会保留其值与费用，直到重新计算或所属实例被销毁。不经 `FrameCoordinator` 处理的成功准备（例如 `weft snapshot` 退出前所做的那次）会一直保持打开，直到下一次构帧将其放弃或世代被丢弃。
 - **预期失败以错误形式报告。** 预期的求值失败和受保护的启动失败通过诊断、标准错误输出、`weft_host::Error` 或非零退出码报告。`weft-host` 事件处理器与错误处理器中发生栈展开的 panic 会被捕获并关闭窗口、返回致命 `Error`（在 `panic = "abort"` 下按 Rust 规范直接中止进程）。内部不变量仍可能触发 panic，详见第六节。
@@ -73,6 +73,8 @@
 | 模块 | 单个导入路径字节数 | 1,024 | `weft-compiler/src/modules.rs`（`PATH_BYTES`、`import_path`） | `module.import` |
 | 样式值 | 尺寸、内边距、圆角、边框宽度、弹性系数（`grow`、`shrink`）与尺寸边界（`min_*`、`max_*`） | 有限数，`0..=1,000,000`（尺寸/边界为逻辑像素；`grow`/`shrink` 为系数） | `weft-compiler/src/style.rs`（`MAX_LAYOUT_DIM`、`PixelRange::check`）、`weft-compiler/src/theme.rs`（`lower_themes`、`check_token_ranges`）、`weft-compiler/src/numeric.rs`（`Number::fold_conditional_values`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 静态字面量、主题令牌、令牌引用或编译器可折叠的常量（包括条件表达式参数的每个值）：`style.value`；其他表达式（包括编译器不折叠的常量）：引擎求值时构帧错误，而引擎只求值未被样式条目、修饰符或选中的条件样式覆盖的参数 |
 | 样式值 | 字号 | 有限数，转为 `f32` 后 `> 0`，`<= 10,000` 逻辑像素 | `weft-compiler/src/style.rs`（`MAX_FONT_SIZE`、`PixelRange::check`）、`weft-compiler/src/theme.rs`（`lower_themes`、`check_token_ranges`）、`weft-compiler/src/numeric.rs`（`Number::fold_conditional_values`）；运行时参数：`weft-engine/src/frame.rs`（`checked_f32_value`） | 静态字面量、主题令牌、令牌引用或编译器可折叠的常量（包括条件表达式参数的每个值）：`style.value`；其他表达式（包括编译器不折叠的常量，如 `[1].len() - 1`）：引擎求值时构帧错误，而引擎只求值未被样式条目、修饰符或选中的条件样式覆盖的参数 |
+| 样式值 | 渐变颜色数 | 2 到 8 | `weft-compiler/src/style.rs`（`MAX_GRADIENT_COLORS`、`ArgumentContext::gradient`） | `style.signature` |
+| 样式值 | 渐变角度；`opacity`；阴影 `x` 与 `y`；阴影 `blur` | 有限数，`-360..=360` 度；`0..=1`；`-1,000..=1,000` 与 `0..=200` 逻辑像素 | `weft-compiler/src/style.rs`（`PixelRange::check`）、`weft-compiler/src/theme.rs`（`check_token_ranges`） | 字面量越界，或令牌引用在内置主题或任意可达主题中越界时报 `style.value` |
 | 类型 | 列表、可选值与记录相互嵌套的层数 | 32 层 | `weft-compiler/src/types.rs`（`MAX_TYPE_DEPTH`、`TypeTable::depth`）、`weft-compiler/src/records.rs`（`resolve_annotation`、`lower_records`）、`weft-compiler/src/data.rs`（`infer_list`、`check_some`） | 在首个超限的类型标注、记录声明或推导表达式处报 `type.depth` |
 | 值 | 单个列表的元素个数 | 65,536 | `weft-engine/src/value.rs`（`MAX_LIST_LEN`、`check_list_len`）、`weft-engine/src/live.rs`（`eval_expr`） | 求值错误，在构造列表前检查 |
 | 值 | 单个值在所有嵌套层级上的列表元素、记录字段与 `some` 值总数 | 65,536 | `weft-engine/src/value.rs`（`MAX_VALUE_SIZE`、`check_value_size`）、`weft-engine/src/live.rs`（`eval_expr`、`default_value`） | 求值错误；列表字面量逐个元素检查，记录构造、记录默认值、`.with` 与 `some(...)` 在其字段或参数求值后检查 |
@@ -93,6 +95,7 @@
 | 帧 | 单次构帧的循环迭代次数（包括不渲染任何内容的迭代） | 100,000 | `weft-engine/src/frame.rs`（`MAX_LOOP_ITERATIONS_PER_FRAME`、`FrameBuilder::build`） | 构帧错误；`for` 列表求值后，先按整个列表长度计费，再计算首个键或进入首个循环体 |
 | 帧 | 单帧渲染的内置元素数（同时约束焦点、编辑状态与滚动偏移条目规模，以及 `weft play` 为最近提交帧保留的节点列表） | 20,000 | `weft-engine/src/frame.rs`（`MAX_RENDERED_ELEMENTS`、`FrameBuilder::build`） | 构帧错误，在构建元素前检查 |
 | 帧 | 单帧渲染的内置元素嵌套深度（根元素深度为 1） | 256 | `weft-engine/src/frame.rs`（`MAX_RENDERED_ELEMENT_DEPTH`、`FrameBuilder::build`） | 构帧错误，在构建元素前检查 |
+| 帧 | 相互嵌套的、不透明度大于 0 且小于 1 的元素数（含自身，无论是否可见） | 3 | `weft-engine/src/frame.rs`（`MAX_NESTED_TRANSLUCENT_ELEMENTS`、`FrameBuilder::build`） | 构帧错误，指明元素及其组件（``more than 3 nested elements have an opacity between 0 and 1``），在布局之前检查 |
 | 帧 | 单帧标签与 `TextInput` 显示文本总量 | `weft run`、`weft dev`、`weft snapshot`、`weft play` 与 `weft-host` 中为 512 KiB；`prepare_frame` 使用调用方传入的上限。每个 `Text` 与 `Button` 标签在求值之后、测量之前计费一次。`TextInput` 在构帧时按规范化后的值计费，值为空时按占位文字计费；绘制显示预编辑的聚焦输入框时，在构造或查询该行之前改按组合后的行计费。焦点顺序中每个输入值的副本最多为其计费长度的三倍（最长 3 字节的换行符显示为一个空格） | `weft-engine/src/frame.rs`（`DEFAULT_MAX_FRAME_TEXT_BYTES`、`charge_frame_text_bytes`、`replace_frame_text_bytes`、`FrameBuilder::build`） | 构帧错误 |
 | 帧 | 测量得到的标签尺寸、`TextInput` 文本查询几何与滚动范围 | 有限数，每轴/每项指标 `0..=1,000,000` 逻辑像素；预编辑区间须满足 `end >= start`；滚动范围须有限且 `>= 0`，在绘制帧时检查（`weft snapshot` 不绘制，也不报告滚动范围） | `weft-engine/src/frame.rs`（`MAX_LAYOUT_DIM`、`validate_measured_size`、`validate_text_metric`、`validate_text_span`、`validate_scroll_range`、`FrameBuilder::build`、`LabelHeightCache::measure_height`、`LabelHeightCache::finish`） | 构帧错误（标签预测量阶段在布局前立即失败；布局期间停止后续宿主调用直至布局结束再报首个错误；非法的 `TextInput` 查询或非有限、负的滚动范围令正在绘制的帧失败） |
 | 帧 | 单次构帧中每个标签出现测量的不同正换行宽度数 | 16（加自然宽与零宽 2 次预测量，单次构帧每个标签出现最多 18 次宿主调用） | `weft-engine/src/frame.rs`（`MAX_MEASURE_WIDTHS_PER_LABEL`、`LabelHeightCache::measure_height`、`LabelHeightCache::finish`） | 构帧错误；在本次构帧中停止后续宿主调用：此后在小于标签自然宽度的正宽度上的高度请求返回其缓存的自然高度，直到布局结束，再以首个错误令构帧失败 |
@@ -156,6 +159,19 @@
 - **存储的默认值。** 记录字段默认值与上下文默认值在求值时计入世代的保留值预算（见第五节）。这些预算约束默认值保留的字符串字节、列表元素与记录字段。默认值槽位与上下文信号的数量只受源码上限约束，不含可计费内容的默认值（如空列表或数字）同样占用一个槽位。对默认值求值没有时间预算：与任何表达式一样，默认值每调用一次列表方法，都可能复制一个不超过单个值大小上限的值，而每次程序启动和热重载都会重新对所有默认值求值。
 - **过长的 `type` 步骤。** `weft play` 的步骤预算按脚本行计数，不按字符计数。`type` 步骤为每个字符发送一次按键，而每次按键都会复制编辑中的文本，因此单个步骤的工作量随其长度的平方增长，直至脚本大小上限，`--repeat` 会成倍放大它。
 - **钩子驱动的重绘循环。** 写入状态的 `on_mount` 或 `on_unmount` 钩子会在无用户输入的情况下请求绘制新帧（`FrameCoordinator::finish_present`），因此持续挂载/卸载组件并写入状态的钩子可以让窗口不断重绘。每一帧自身仍受单帧预算约束，但没有时间预算。`weft snapshot` 不运行任何钩子。`weft play` 会运行钩子：每个步骤以及启动阶段限 100 帧（`play.limit`），整个脚本没有时间预算。
+
+### GPU 缓冲区写满时画出空白帧
+
+Vello 0.12 使用固定大小的 GPU 缓冲区。当一帧所需超出时，它什么也不画且不报告错误：窗口变为空白。Weft 目前还不检测这种情况。阴影模糊与不透明度嵌套的上限（[RFC 0014](rfcs/0014-static-visual-effects.md) 第 2.6 节）使普通程序远离缓冲区上限，裁剪范围之外的行也不会编码，但这些并非保证。以下结果来自搭载 NVIDIA GeForce RTX 3080 Laptop GPU 的 Windows x64（Vulkan，无窗口）：
+
+| 帧内容 | 1920 × 1080 | 3840 × 2160 |
+| --- | --- | --- |
+| 窗口大小的不透明度层相互嵌套 | 4 层正常，5 层为空白帧 | 相同 |
+| 200 个 100 × 100 的不透明度层并排，各嵌套 4 层 | 正常 | 正常 |
+| 围绕 200 × 40 盒、模糊 200 的阴影 | 1,000 个正常，2,000 个空白 | 100 个正常，300 个空白 |
+| 围绕同样的盒、模糊 40 的阴影 | 5,000 个正常，10,000 个空白 | 1,000 个正常，2,000 个空白 |
+
+Vello 在快速内存中为每个 16 像素瓦片保留 4 层，整帧另有 4,096 个瓦片层的余量；3 层不透明度把第 4 层留给裁剪边缘。没有这些效果的程序同样可能得到空白帧：24 个相互嵌套、每个都几乎与窗口同大的圆角滚动视图，或 300 个相互叠放的窗口大小背景，会使 1920 × 1080 的窗口变为空白；在 3840 × 2160 下，16 个这样的滚动视图或 50 个这样的背景即可。带 `clip` 的元素在这里与滚动视图相同。检测缓冲区写满需要在渲染器中做工作，计划在 `Canvas` 之前作为单独的改动完成，因为 `Canvas` 更容易写满缓冲区。
 
 ### 无模糊测试与沙箱隔离
 

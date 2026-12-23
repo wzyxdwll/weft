@@ -235,6 +235,19 @@ pub(super) fn serialize_frame(list: &DisplayList, hit_buttons: &[HitButton]) -> 
             PaintCommand::PopClip => {
                 let _ = writeln!(out, "paint pop_clip");
             }
+            // No program paints these yet, so no golden frame contains them.
+            PaintCommand::FillGradient { rect, .. } => {
+                let _ = writeln!(out, "paint fill_gradient rect={}", format_rect(*rect));
+            }
+            PaintCommand::DrawShadow { rect, .. } => {
+                let _ = writeln!(out, "paint draw_shadow rect={}", format_rect(*rect));
+            }
+            PaintCommand::PushOpacity { opacity } => {
+                let _ = writeln!(out, "paint push_opacity opacity={opacity:.2}");
+            }
+            PaintCommand::PopOpacity => {
+                let _ = writeln!(out, "paint pop_opacity");
+            }
         }
     }
     for button in hit_buttons {
@@ -321,7 +334,11 @@ fn counter_frame_goldens_match_baseline() {
         | PaintCommand::DrawText { .. }
         | PaintCommand::DrawTextLine { .. }
         | PaintCommand::PushClip { .. }
-        | PaintCommand::PopClip => None,
+        | PaintCommand::PopClip
+        | PaintCommand::FillGradient { .. }
+        | PaintCommand::DrawShadow { .. }
+        | PaintCommand::PushOpacity { .. }
+        | PaintCommand::PopOpacity => None,
     });
     if hit1_fill.as_deref() != Some("#38bdf8ff") {
         panic!(
@@ -535,7 +552,11 @@ fn outcome(src: &str, fields: &[&str], click_button: Option<usize>) -> Outcome {
             | PaintCommand::FillRoundedBorder { .. }
             | PaintCommand::DrawTextLine { .. }
             | PaintCommand::PushClip { .. }
-            | PaintCommand::PopClip => None,
+            | PaintCommand::PopClip
+            | PaintCommand::FillGradient { .. }
+            | PaintCommand::DrawShadow { .. }
+            | PaintCommand::PushOpacity { .. }
+            | PaintCommand::PopOpacity => None,
         })
         .collect();
 
@@ -1030,7 +1051,11 @@ fn action_failure_commits_preceding_write_returns_error_and_allows_later_clicks(
         | PaintCommand::FillRoundedBorder { .. }
         | PaintCommand::DrawTextLine { .. }
         | PaintCommand::PushClip { .. }
-        | PaintCommand::PopClip => false,
+        | PaintCommand::PopClip
+        | PaintCommand::FillGradient { .. }
+        | PaintCommand::DrawShadow { .. }
+        | PaintCommand::PushOpacity { .. }
+        | PaintCommand::PopOpacity => false,
     });
     assert!(
         has_summary,

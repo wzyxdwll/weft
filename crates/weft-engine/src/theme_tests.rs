@@ -232,7 +232,7 @@ fn token_references_render_with_builtin_values_and_preserve_unresolved_style() {
         .expect("prepare frame");
 
     let col = frame.node_at(&[0]).expect("Column");
-    assert_eq!(col.style().bg(), Some(ThemeValues::BUILTIN.surface));
+    assert_eq!(col.style().bg(), Some(ThemeValues::BUILTIN.surface.into()));
     assert_eq!(col.padding(), (8.0, 8.0));
     assert_eq!(col.style().radius(), Some(0.0));
     assert_eq!(
@@ -245,7 +245,7 @@ fn token_references_render_with_builtin_values_and_preserve_unresolved_style() {
     assert_eq!(col.min_width(), Some(10.0));
     assert_eq!(
         col.unresolved_style().bg(),
-        Some(StyleColor::Token(ThemeToken::Surface))
+        Some(StyleColor::Token(ThemeToken::Surface).into())
     );
     assert_eq!(
         col.unresolved_style().padding_x(),
@@ -281,23 +281,23 @@ fn token_references_render_with_builtin_values_and_preserve_unresolved_style() {
     );
 
     let btn = frame.node_at(&[0, 1]).expect("Button");
-    assert_eq!(btn.style().bg(), Some(ThemeValues::BUILTIN.danger));
+    assert_eq!(btn.style().bg(), Some(ThemeValues::BUILTIN.danger.into()));
     assert_eq!(
         btn.style().hover_bg(),
-        Some(ThemeValues::BUILTIN.button_hover_bg)
+        Some(ThemeValues::BUILTIN.button_hover_bg.into())
     );
-    assert_eq!(btn.background(), Some(ThemeValues::BUILTIN.danger));
+    assert_eq!(btn.background(), Some(ThemeValues::BUILTIN.danger.into()));
     assert_eq!(
         btn.hover_background(),
-        Some(ThemeValues::BUILTIN.button_hover_bg)
+        Some(ThemeValues::BUILTIN.button_hover_bg.into())
     );
     assert_eq!(
         btn.unresolved_style().bg(),
-        Some(StyleColor::Token(ThemeToken::Danger))
+        Some(StyleColor::Token(ThemeToken::Danger).into())
     );
     assert_eq!(
         btn.unresolved_style().hover_bg(),
-        Some(StyleColor::Token(ThemeToken::ButtonHoverBg))
+        Some(StyleColor::Token(ThemeToken::ButtonHoverBg).into())
     );
     live.commit_preparation();
 
@@ -650,7 +650,10 @@ fn theme_switch_updates_tokens_and_defaults_while_preserving_instances_and_scope
     let fix_txt_light = frame_light.node_at(&[0, 1, 0]).expect("FixedChild Text");
     let fix_btn_light = frame_light.node_at(&[0, 1, 1]).expect("FixedChild Button");
 
-    assert_eq!(root_col_light.style().bg(), Some(rgba(0xfa, 0xfa, 0xfa)));
+    assert_eq!(
+        root_col_light.style().bg(),
+        Some(rgba(0xfa, 0xfa, 0xfa).into())
+    );
     assert_eq!(
         root_col_light.style().border(),
         Some(ResolvedBorder {
@@ -658,12 +661,18 @@ fn theme_switch_updates_tokens_and_defaults_while_preserving_instances_and_scope
             color: rgba(0xcc, 0xcc, 0xcc),
         })
     );
-    assert_eq!(inh_col_light.style().bg(), Some(rgba(0xfa, 0xfa, 0xfa)));
+    assert_eq!(
+        inh_col_light.style().bg(),
+        Some(rgba(0xfa, 0xfa, 0xfa).into())
+    );
     assert_eq!(inh_txt_light.label_color(), Some(rgba(0x11, 0x11, 0x11)));
     assert_eq!(inh_txt_light.font_size(), Some(14.0));
     assert_eq!(inh_btn_light.padding(), (5.0, 5.0));
     assert_eq!(inh_btn_light.radius(), 3.0);
-    assert_eq!(inh_btn_light.background(), Some(rgba(0xd0, 0xd1, 0xd2)));
+    assert_eq!(
+        inh_btn_light.background(),
+        Some(rgba(0xd0, 0xd1, 0xd2).into())
+    );
     let inh_gap_light = inh_btn_light.validated_rect().unwrap().y
         - (inh_txt_light.validated_rect().unwrap().y
             + inh_txt_light.validated_rect().unwrap().height);
@@ -678,7 +687,10 @@ fn theme_switch_updates_tokens_and_defaults_while_preserving_instances_and_scope
     assert_eq!(fix_txt_light.font_size(), Some(18.0));
     assert_eq!(fix_btn_light.padding(), (11.0, 11.0));
     assert_eq!(fix_btn_light.radius(), 7.0);
-    assert_eq!(fix_btn_light.background(), Some(rgba(0x12, 0x34, 0x56)));
+    assert_eq!(
+        fix_btn_light.background(),
+        Some(rgba(0x12, 0x34, 0x56).into())
+    );
     let fix_gap_light = fix_btn_light.validated_rect().unwrap().y
         - (fix_txt_light.validated_rect().unwrap().y
             + fix_txt_light.validated_rect().unwrap().height);
@@ -744,7 +756,10 @@ fn theme_switch_updates_tokens_and_defaults_while_preserving_instances_and_scope
     let fix_btn_dark = frame_dark.node_at(&[0, 1, 1]).expect("FixedChild Button");
 
     // Root and inheriting child switched all token-derived colors, gap, padding, font size, radius.
-    assert_eq!(root_col_dark.style().bg(), Some(rgba(0x22, 0x22, 0x22)));
+    assert_eq!(
+        root_col_dark.style().bg(),
+        Some(rgba(0x22, 0x22, 0x22).into())
+    );
     assert_eq!(
         root_col_dark.style().border(),
         Some(ResolvedBorder {
@@ -752,7 +767,10 @@ fn theme_switch_updates_tokens_and_defaults_while_preserving_instances_and_scope
             color: rgba(0x55, 0x55, 0x55),
         })
     );
-    assert_eq!(inh_col_dark.style().bg(), Some(rgba(0x22, 0x22, 0x22)));
+    assert_eq!(
+        inh_col_dark.style().bg(),
+        Some(rgba(0x22, 0x22, 0x22).into())
+    );
     assert_eq!(inh_txt_dark.label_text(), Some("inh:1"));
     assert_eq!(inh_txt_dark.label_color(), Some(rgba(0xee, 0xee, 0xee)));
     assert_eq!(inh_txt_dark.font_size(), Some(20.0));
@@ -760,7 +778,10 @@ fn theme_switch_updates_tokens_and_defaults_while_preserving_instances_and_scope
     assert_eq!(inh_btn_dark.radius(), 9.0);
     assert_eq!(inh_btn_dark.font_size(), Some(20.0));
     assert_eq!(inh_btn_dark.label_color(), Some(rgba(0xee, 0xee, 0xee)));
-    assert_eq!(inh_btn_dark.background(), Some(rgba(0x30, 0x31, 0x32)));
+    assert_eq!(
+        inh_btn_dark.background(),
+        Some(rgba(0x30, 0x31, 0x32).into())
+    );
     let inh_gap_dark = inh_btn_dark.validated_rect().unwrap().y
         - (inh_txt_dark.validated_rect().unwrap().y
             + inh_txt_dark.validated_rect().unwrap().height);
@@ -776,7 +797,10 @@ fn theme_switch_updates_tokens_and_defaults_while_preserving_instances_and_scope
     assert_eq!(fix_txt_dark.font_size(), Some(18.0));
     assert_eq!(fix_btn_dark.padding(), (11.0, 11.0));
     assert_eq!(fix_btn_dark.radius(), 7.0);
-    assert_eq!(fix_btn_dark.background(), Some(rgba(0x12, 0x34, 0x56)));
+    assert_eq!(
+        fix_btn_dark.background(),
+        Some(rgba(0x12, 0x34, 0x56).into())
+    );
     let fix_gap_dark = fix_btn_dark.validated_rect().unwrap().y
         - (fix_txt_dark.validated_rect().unwrap().y
             + fix_txt_dark.validated_rect().unwrap().height);
@@ -1163,8 +1187,8 @@ fn button_backgrounds_cover_all_three_states_with_and_without_bg_and_hover_bg() 
     ];
     for (idx, (exp_idle, exp_hover)) in expected_prepared.into_iter().enumerate() {
         let node = prepared.node_at(&[0, idx]).expect("button node");
-        assert_eq!(node.background(), Some(exp_idle));
-        assert_eq!(node.hover_background(), Some(exp_hover));
+        assert_eq!(node.background(), Some(exp_idle.into()));
+        assert_eq!(node.hover_background(), Some(exp_hover.into()));
     }
     live.commit_preparation();
 

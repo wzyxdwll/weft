@@ -132,8 +132,19 @@ pub enum StyleValue {
     Color(Rgba8),
     Name(String),
     Bool(bool),
-    Token { name: String, span: Span },
+    Token {
+        name: String,
+        span: Span,
+    },
     If(Box<IfStyle>),
+    /// `name(atom, ...)`, such as a gradient. `args` holds atoms only: a call does not contain
+    /// another one. Which names exist is the compiler's business.
+    Call {
+        name: String,
+        name_span: Span,
+        args: Vec<StyleValue>,
+        span: Span,
+    },
     Error,
 }
 

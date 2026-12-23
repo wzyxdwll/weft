@@ -4,14 +4,15 @@ use std::sync::Arc;
 
 use weft_compiler::program::{ComponentId, NodeLength};
 use weft_compiler::{
-    ExecutableProgram, StyleColor, StyleNumber, StyleProperty, StyleSource, StyleSources,
-    ThemeToken,
+    ExecutableProgram, StyleColor, StyleFill, StyleGradient, StyleGradientKind, StyleNumber,
+    StyleProperty, StyleShadow, StyleSource, StyleSources, ThemeToken,
 };
 use weft_engine::{
-    prepare_frame, LiveComponent, PreparedNode, ThemeIdentity, DEFAULT_MAX_FRAME_TEXT_BYTES,
+    prepare_frame, LiveComponent, PreparedNode, ResolvedFill, ThemeIdentity,
+    DEFAULT_MAX_FRAME_TEXT_BYTES,
 };
 use weft_layout::{Rect, Size};
-use weft_render::{run_with_suppressed_panic_hook, FontWeight, TextEngine};
+use weft_render::{run_with_suppressed_panic_hook, FontWeight, GradientKind, TextEngine};
 use weft_syntax::Rgba8;
 
 use crate::args::SnapshotOptions;
@@ -70,6 +71,11 @@ fn explanation_token_json(node: PreparedNode<'_>, property: StyleProperty) -> St
         Some(StyleColor::Literal(_)) => "null".into(),
         None => opt_token_json(default),
     };
+    let fill_token = |fill: Option<StyleFill>, default: Option<ThemeToken>| match fill {
+        Some(StyleFill::Color(color)) => color_token(Some(color), default),
+        Some(StyleFill::Gradient(gradient)) => gradient_token_json(&gradient),
+        None => opt_token_json(default),
+    };
     let number_token = |num: Option<StyleNumber>, default: Option<ThemeToken>| match num {
         Some(StyleNumber::Token(token)) => opt_token_json(Some(token)),
         Some(StyleNumber::Literal(_)) => "null".into(),
@@ -86,7 +92,7 @@ fn explanation_token_json(node: PreparedNode<'_>, property: StyleProperty) -> St
         ),
         "width" => length_token(style.width(), None),
         "height" => length_token(style.height(), None),
-        "bg" => color_token(
+        "bg" => fill_token(
             style.bg(),
             if is_button {
                 Some(ThemeToken::ButtonBg)
@@ -97,15 +103,14 @@ fn explanation_token_json(node: PreparedNode<'_>, property: StyleProperty) -> St
             },
         ),
         "hover_bg" => match style.hover_bg() {
-            Some(StyleColor::Token(token)) => opt_token_json(Some(token)),
-            Some(StyleColor::Literal(_)) => "null".into(),
-            None if is_button => match style.bg() {
-                Some(StyleColor::Token(token)) => opt_token_json(Some(token)),
-                Some(StyleColor::Literal(_)) => "null".into(),
-                None => opt_token_json(Some(ThemeToken::ButtonHoverBg)),
-            },
+            Some(fill) => fill_token(Some(fill), None),
+            None if is_button => fill_token(style.bg(), Some(ThemeToken::ButtonHoverBg)),
             None => "null".into(),
         },
+        "opacity" => number_token(style.opacity(), None),
+        "shadow" => style
+            .shadow()
+            .map_or_else(|| "null".into(), |shadow| shadow_token_json(&shadow)),
         "radius" => number_token(
             style.radius(),
             (is_button || is_text_input).then_some(ThemeToken::ButtonRadius),
@@ -143,6 +148,75 @@ fn explanation_token_json(node: PreparedNode<'_>, property: StyleProperty) -> St
         "max_height" => number_token(style.max_height(), None),
         _ => "null".into(),
     }
+}
+
+fn number_token_of(number: StyleNumber) -> Option<ThemeToken> {
+    match number {
+        StyleNumber::Token(token) => Some(token),
+        StyleNumber::Literal(_) => None,
+    }
+}
+
+fn color_token_of(color: StyleColor) -> Option<ThemeToken> {
+    match color {
+        StyleColor::Token(token) => Some(token),
+        StyleColor::Literal(_) => None,
+    }
+}
+
+/// `{"angle":TOKEN,"colors":[TOKEN,...]}`, without the angle for a radial gradient, or `null` when
+/// no token is used.
+fn gradient_token_json(gradient: &StyleGradient) -> String {
+    let angle = match gradient.kind() {
+        StyleGradientKind::Linear { angle } => Some(number_token_of(angle)),
+        StyleGradientKind::Radial => None,
+    };
+    let colors: Vec<_> = gradient
+        .colors()
+        .iter()
+        .map(|&color| color_token_of(color))
+        .collect();
+    if angle.flatten().is_none() && colors.iter().all(Option::is_none) {
+        return "null".into();
+    }
+    let angle = angle.map_or_else(String::new, |token| {
+        format!(r#""angle":{},"#, opt_token_json(token))
+    });
+    let colors: Vec<_> = colors.into_iter().map(opt_token_json).collect();
+    format!(r#"{{{angle}"colors":[{}]}}"#, colors.join(","))
+}
+
+fn shadow_token_json(shadow: &StyleShadow) -> String {
+    let tokens = [
+        number_token_of(shadow.x),
+        number_token_of(shadow.y),
+        number_token_of(shadow.blur),
+        color_token_of(shadow.color),
+    ];
+    if tokens.iter().all(Option::is_none) {
+        return "null".into();
+    }
+    let [x, y, blur, color] = tokens.map(opt_token_json);
+    format!(r#"{{"x":{x},"y":{y},"blur":{blur},"color":{color}}}"#)
+}
+
+/// A color as a string, or a gradient as an object.
+fn fill_json(fill: Option<ResolvedFill>) -> String {
+    let gradient = match fill {
+        None => return "null".into(),
+        Some(ResolvedFill::Color(color)) => return color_json(Some(color)),
+        Some(ResolvedFill::Gradient(gradient)) => gradient,
+    };
+    let kind = match gradient.kind() {
+        GradientKind::Linear { angle } => format!(r#""linear","angle":{angle}"#),
+        GradientKind::Radial => r#""radial""#.into(),
+    };
+    let colors: Vec<_> = gradient
+        .colors()
+        .iter()
+        .map(|&color| color_json(Some(color)))
+        .collect();
+    format!(r#"{{"kind":{kind},"colors":[{}]}}"#, colors.join(","))
 }
 
 fn source_json(source: Option<&StyleSource>) -> String {
@@ -218,14 +292,15 @@ fn style_json(node: PreparedNode<'_>) -> String {
         concat!(
             r#"{{"padding_x":{},"padding_y":{},"width":{},"height":{},"bg":{},"hover_bg":{},"#,
             r#""radius":{},"border":{},"size":{},"weight":{},"color":{},"#,
-            r#""grow":{},"shrink":{},"min_width":{},"max_width":{},"min_height":{},"max_height":{}}}"#
+            r#""grow":{},"shrink":{},"min_width":{},"max_width":{},"min_height":{},"max_height":{},"#,
+            r#""opacity":{},"clip":{},"shadow":{}}}"#
         ),
         padding.0,
         padding.1,
         pixels(node.requested_width()),
         pixels(node.requested_height()),
-        color_json(style.bg()),
-        color_json(style.hover_bg()),
+        fill_json(style.bg()),
+        fill_json(style.hover_bg()),
         node.radius(),
         border,
         size,
@@ -237,6 +312,28 @@ fn style_json(node: PreparedNode<'_>) -> String {
         pixels(node.max_width()),
         pixels(node.min_height()),
         pixels(node.max_height()),
+        style.opacity(),
+        match node.tag() {
+            "Column" | "Row" =>
+                if style.clip() {
+                    "true"
+                } else {
+                    "false"
+                },
+            _ => "null",
+        },
+        style.shadow().map_or_else(
+            || "null".into(),
+            |shadow| {
+                format!(
+                    r#"{{"x":{},"y":{},"blur":{},"color":{}}}"#,
+                    shadow.x,
+                    shadow.y,
+                    shadow.blur,
+                    color_json(Some(shadow.color))
+                )
+            },
+        ),
     )
 }
 
@@ -317,8 +414,8 @@ pub(crate) fn capture(
             write!(
                 out,
                 r#","paint":{{"background":{},"hover_background":{}}}}}"#,
-                color_json(node.background()),
-                color_json(node.hover_background())
+                fill_json(node.background()),
+                fill_json(node.hover_background())
             )
             .expect("writing to a String");
             if let Some(property) = options.property {
@@ -354,7 +451,11 @@ pub(crate) fn capture(
 mod tests {
     use super::*;
     use crate::args::NodeSelector;
-    use weft_compiler::{analyze_entry_with_style_sources, FileResolver, StyleProperty};
+    use std::path::PathBuf;
+    use weft_compiler::{
+        analyze_entry, analyze_entry_with_style_sources, FileResolver, MemoryResolver,
+        StyleProperty,
+    };
     use weft_engine::build_frame;
     use weft_render::{Color, PaintCommand};
 
@@ -467,6 +568,146 @@ mod tests {
         )
         .unwrap();
         assert!(index.contains(r#""path":"view[0].3.2","tag":"Button","text":"Reset""#));
+    }
+
+    fn report(source: &str, path: &[usize], property: Option<&str>) -> String {
+        let property = property.map(|name| StyleProperty::parse(name).expect("property"));
+        let resolver = MemoryResolver {
+            files: [(PathBuf::from("app.wf"), source.to_owned())]
+                .into_iter()
+                .collect(),
+        };
+        let entry = Path::new("app.wf");
+        let (analysis, sources) = match property {
+            Some(property) => {
+                let (analysis, sources) =
+                    analyze_entry_with_style_sources(&resolver, entry, property).unwrap();
+                (analysis, Some(sources))
+            }
+            None => (analyze_entry(&resolver, entry).unwrap(), None),
+        };
+        assert!(analysis.diagnostics.is_empty());
+        let program = Arc::new(analysis.program.unwrap());
+        let component = program.runnable_component().unwrap();
+        let options = SnapshotOptions {
+            node: Some(NodeSelector {
+                label: "node",
+                indices: path.to_vec(),
+            }),
+            property,
+            ..SnapshotOptions::default()
+        };
+        capture(program, component, entry, &options, sources.as_ref()).unwrap()
+    }
+
+    #[test]
+    fn snapshot_reports_the_values_of_the_effects_exactly() {
+        let source = r#"component C { view { Column {
+            Row(width: 10, height: 10).opacity(0.25).clip().shadow(0, 8, 24, #00000066)
+                .bg(linear(180, #1e293b, #0f172a)) {}
+            Button("b").bg(radial(#000, #ffffff80)).shadow(1, -2, 3, #00000000)
+            Text("t")
+        } } }"#;
+        let row = report(source, &[0, 0], None);
+        let linear = r##"{"kind":"linear","angle":180,"colors":["#1e293bff","#0f172aff"]}"##;
+        for field in [
+            r##","opacity":0.25,"clip":true,"shadow":{"x":0,"y":8,"blur":24,"color":"#00000066"}}"##
+                .to_owned(),
+            format!(r#""bg":{linear},"hover_bg":null"#),
+            format!(r#""paint":{{"background":{linear},"hover_background":null}}"#),
+        ] {
+            assert!(row.contains(&field), "{row}");
+        }
+        let button = report(source, &[0, 1], None);
+        let radial = r##"{"kind":"radial","colors":["#000000ff","#ffffff80"]}"##;
+        for field in [
+            r##","opacity":1,"clip":null,"shadow":{"x":1,"y":-2,"blur":3,"color":"#00000000"}}"##
+                .to_owned(),
+            format!(r#""bg":{radial},"hover_bg":null"#),
+            format!(r#""paint":{{"background":{radial},"#),
+        ] {
+            assert!(button.contains(&field), "{button}");
+        }
+        let text = report(source, &[0, 2], None);
+        assert!(
+            text.contains(r#","opacity":1,"clip":null,"shadow":null}"#),
+            "{text}"
+        );
+        let column = report(source, &[0], None);
+        assert!(
+            column.contains(r#","opacity":1,"clip":false,"shadow":null}"#),
+            "{column}"
+        );
+    }
+
+    #[test]
+    fn snapshot_fails_on_a_fourth_translucent_element() {
+        let out = weft_compiler::analyze_source(
+            "component C { view { Column.opacity(0.5) { Column.opacity(0.5) {\
+             Column.opacity(0.5) { Text(\"x\").opacity(0.5) } } } } }",
+        );
+        assert!(out.diagnostics.is_empty());
+        let program = Arc::new(out.program.unwrap());
+        let component = program.runnable_component().unwrap();
+        let options = SnapshotOptions::default();
+        let failure = capture(program, component, Path::new("app.wf"), &options, None).unwrap_err();
+        assert_eq!(failure.0, "snapshot.frame");
+        assert_eq!(
+            failure.1,
+            "unable to build snapshot: element `Text` in component `C`: \
+             more than 3 nested elements have an opacity between 0 and 1"
+        );
+    }
+
+    #[test]
+    fn snapshot_reports_the_visible_part_of_a_control_inside_a_clip() {
+        // Every size is fixed, so that the result does not depend on the system font.
+        let source = r#"component C { view { Row(gap: 10, width: 10, height: 10, padding: 0).clip() {
+            Button("aaaa").width(36).height(10).padding_x(0).padding_y(0).shrink(0)
+            Button("b").width(24).shrink(0)
+        } } }"#;
+        let first = report(source, &[0, 0], None);
+        for field in [
+            r#""rect":{"x":245,"y":185,"width":36,"height":10}"#,
+            r#""hit_rect":{"x":275,"y":185,"width":6,"height":10}"#,
+        ] {
+            assert!(first.contains(field), "{first}");
+        }
+        let second = report(source, &[0, 1], None);
+        assert!(second.contains(r#""hit_rect":null"#), "{second}");
+    }
+
+    #[test]
+    fn snapshot_explains_the_tokens_of_the_effects() {
+        let source = r#"component C { view { Column {
+            Row.bg(linear(theme.gap, theme.accent, #000)).shadow(#000000) {}
+            Row.bg(radial(theme.accent, #000)) {}
+            Row.bg(linear(90, #fff, #000)).opacity(theme.gap) {}
+            Button("b").bg(radial(#000, theme.accent))
+            Button("c").bg(linear(0, #000, #fff)).shadow(theme.gap, 1, theme.gap, theme.accent)
+        } } }"#
+            .replace(".shadow(#000000)", ".shadow(1, 2, 3, #000000)")
+            .replace("opacity(theme.gap)", "opacity(theme.button_radius)");
+        for (node, property, token) in [
+            (0, "bg", r#"{"angle":"gap","colors":["accent",null]}"#),
+            (0, "shadow", "null"),
+            (1, "bg", r#"{"colors":["accent",null]}"#),
+            (2, "bg", "null"),
+            (2, "opacity", r#""button_radius""#),
+            (3, "bg", r#"{"colors":[null,"accent"]}"#),
+            (3, "hover_bg", r#"{"colors":[null,"accent"]}"#),
+            (4, "hover_bg", "null"),
+            (
+                4,
+                "shadow",
+                r#"{"x":"gap","y":null,"blur":"gap","color":"accent"}"#,
+            ),
+            (4, "clip", "null"),
+        ] {
+            let out = report(&source, &[0, node], Some(property));
+            let expected = format!(r#""token":{token}}}"#);
+            assert!(out.contains(&expected), "{node} {property}: {out}");
+        }
     }
 
     #[test]

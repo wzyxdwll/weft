@@ -781,7 +781,7 @@ fn shadowing_cross_file_equality_private_theme_prop_and_token_style_overlay_succ
     let col = app.node(app.view_roots()[0]).as_element().expect("Column");
     assert_eq!(
         col.style().bg(),
-        Some(StyleColor::Token(ThemeToken::Accent))
+        Some(StyleColor::Token(ThemeToken::Accent).into())
     );
     assert_eq!(
         col.style().padding_x(),
