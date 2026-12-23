@@ -125,7 +125,8 @@ pub enum PaintCommand {
         width: f32,
         color: Color,
     },
-    /// Shape and paint the label inside its content rectangle, clipping any glyph overflow.
+    /// Shape and paint the label inside its content rectangle. Overflow is clipped at the
+    /// rectangle; on an axis where the text fits, the clip is one logical pixel larger on each side.
     DrawText {
         rect: Rect,
         /// Unrounded content width used to break and align lines identically to measurement.
@@ -1141,11 +1142,34 @@ fn line_left_offset(layout: &Layout<()>) -> f32 {
     })
 }
 
+/// Logical pixels by which the clip of a [`PaintCommand::DrawText`] reaches past each side of its
+/// rectangle, on an axis where the text fits. Parley rounds a font's ascent and descent to whole
+/// pixels and a glyph may have a negative side bearing, so the ink of text that fits its layout box
+/// can lie just outside the box.
+#[cfg(feature = "gpu")]
+const TEXT_CLIP_MARGIN: f32 = 1.0;
+
+/// The clip of a [`PaintCommand::DrawText`]: `rect`, larger by [`TEXT_CLIP_MARGIN`] on both sides
+/// of each axis on which `layout` fits it. Overflow is cut at `rect` itself.
+#[cfg(feature = "gpu")]
+fn text_clip(layout: &Layout<()>, rect: Rect) -> Rect {
+    let margin = |fits: bool| if fits { TEXT_CLIP_MARGIN } else { 0.0 };
+    // `width` excludes hanging whitespace, which has no ink.
+    let x = margin(layout.width() <= rect.width);
+    let y = margin(layout.height() <= rect.height);
+    Rect {
+        x: rect.x - x,
+        y: rect.y - y,
+        width: rect.width + 2.0 * x,
+        height: rect.height + 2.0 * y,
+    }
+}
+
 #[cfg(feature = "gpu")]
 fn encode_layout_glyphs(
     scene: &mut Scene,
     layout: &Layout<()>,
-    rect: Rect,
+    clip: Rect,
     origin_x: f32,
     origin_y: f32,
     color: Color,
@@ -1155,7 +1179,7 @@ fn encode_layout_glyphs(
     let base_transform = scale * Affine::translate((f64::from(origin_x), f64::from(origin_y)));
     let brush = color.to_peniko();
 
-    scene.push_clip_layer(Fill::NonZero, scale, &kurbo_rect(rect));
+    scene.push_clip_layer(Fill::NonZero, scale, &kurbo_rect(clip));
     for line in layout.lines() {
         for item in line.items() {
             if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
@@ -1460,7 +1484,7 @@ impl TextEngine {
         encode_layout_glyphs(
             scene,
             layout,
-            *rect,
+            text_clip(layout, *rect),
             rect.x,
             rect.y + y_offset,
             *color,
@@ -2444,8 +2468,11 @@ fn command_bounds(cmd: &PaintCommand) -> Option<Bounds> {
     let bounds = match cmd {
         PaintCommand::FillRoundedRect { rect, .. }
         | PaintCommand::FillGradient { rect, .. }
-        | PaintCommand::DrawText { rect, .. }
         | PaintCommand::DrawTextLine { rect, .. } => Bounds::of(*rect).sorted(),
+        // The largest clip the text can get; whether it fits is only known once it is shaped.
+        PaintCommand::DrawText { rect, .. } => Bounds::of(*rect)
+            .sorted()
+            .extended(f64::from(TEXT_CLIP_MARGIN)),
         PaintCommand::StrokeRoundedRect {
             rect, stroke_width, ..
         } => Bounds::of(*rect)
@@ -2781,6 +2808,155 @@ mod tests {
             };
             engine.encode_text_line(&mut scene, &hidden, scale);
             assert!(scene.encoding().is_empty());
+        }
+    }
+
+    /// A left-aligned text whose wrap width, and so whose layout, does not depend on `rect`.
+    #[cfg(feature = "gpu")]
+    fn unwrapped_text(rect: Rect) -> PaintCommand {
+        PaintCommand::DrawText {
+            rect,
+            wrap_width: 10_000.0,
+            text: Arc::from("jumping group"),
+            font_size: 16.0,
+            weight: FontWeight::Regular,
+            color: Color::WHITE,
+            align: TextAlign::Left,
+        }
+    }
+
+    /// Checks the encoding of an [`unwrapped_text`] whose rectangle is `extra` larger than its
+    /// layout: its clip is the rectangle grown by `grown` on both sides of each axis.
+    #[cfg(feature = "gpu")]
+    fn assert_text_clip(engine: &mut TextEngine, extra: (f32, f32), grown: (f32, f32)) {
+        let layout = engine
+            .layout_for_draw_text(&unwrapped_text(area(0.0, 0.0, 1.0, 1.0)))
+            .expect("text layout")
+            .clone();
+        let rect = area(
+            11.0,
+            13.0,
+            layout.width() + extra.0,
+            layout.height() + extra.1,
+        );
+        let mut actual = Scene::new();
+        engine.encode_text(&mut actual, &unwrapped_text(rect), 2.0);
+
+        let clip = area(
+            rect.x - grown.0,
+            rect.y - grown.1,
+            rect.width + 2.0 * grown.0,
+            rect.height + 2.0 * grown.1,
+        );
+        let mut expected = Scene::new();
+        encode_layout_glyphs(
+            &mut expected,
+            &layout,
+            clip,
+            rect.x,
+            rect.y + (rect.height - layout.height()).max(0.0) * 0.5,
+            Color::WHITE,
+            2.0,
+        );
+        assert!(!actual.encoding().resources.glyphs.is_empty());
+        assert!(
+            same_encoding(&actual, &expected),
+            "extra {extra:?}, grown {grown:?}"
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn text_that_fits_is_clipped_one_logical_pixel_outside_its_rect() {
+        let mut engine = TextEngine::new();
+        assert_text_clip(&mut engine, (0.0, 0.0), (1.0, 1.0));
+        assert_text_clip(&mut engine, (10.0, 6.0), (1.0, 1.0));
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn overflowing_text_is_clipped_exactly_on_the_overflowing_axis_only() {
+        let mut engine = TextEngine::new();
+        // Too high but not too wide, too wide but not too high, and both.
+        assert_text_clip(&mut engine, (4.0, -2.0), (1.0, 0.0));
+        assert_text_clip(&mut engine, (-2.0, 4.0), (0.0, 1.0));
+        assert_text_clip(&mut engine, (-2.0, -2.0), (0.0, 0.0));
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn draw_text_line_that_fits_is_still_clipped_to_its_rect() {
+        let mut engine = TextEngine::new();
+        let rect = area(11.0, 13.0, 1_000.0, 100.0);
+        let command = PaintCommand::DrawTextLine {
+            rect,
+            offset_x: 0.0,
+            text: Arc::from("jumping group"),
+            font_size: 16.0,
+            weight: FontWeight::Regular,
+            color: Color::WHITE,
+        };
+        let mut actual = Scene::new();
+        engine.encode_text_line(&mut actual, &command, 2.0);
+
+        let layout = engine
+            .line_layout("jumping group", 16.0, FontWeight::Regular)
+            .clone();
+        assert!(layout.width() <= rect.width && layout.height() <= rect.height);
+        let mut expected = Scene::new();
+        encode_layout_glyphs(
+            &mut expected,
+            &layout,
+            rect,
+            rect.x - line_left_offset(&layout),
+            rect.y + (rect.height - layout.height()) * 0.5,
+            Color::WHITE,
+            2.0,
+        );
+        assert!(same_encoding(&actual, &expected));
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn text_within_one_logical_pixel_of_a_clip_is_encoded() {
+        let mut engine = TextEngine::new();
+        let clip = area(100.0, 100.0, 100.0, 100.0);
+        // Left, right, above and below, at `gap` from the clip.
+        let around = |gap: f32| {
+            [
+                area(60.0 - gap, 120.0, 40.0, 20.0),
+                area(200.0 + gap, 120.0, 40.0, 20.0),
+                area(120.0, 80.0 - gap, 40.0, 20.0),
+                area(120.0, 200.0 + gap, 40.0, 20.0),
+            ]
+        };
+        for scale in [1.0, 2.0] {
+            for rect in around(1.0) {
+                let command = unwrapped_text(rect);
+                assert!(!is_culled(&mut engine, &[clip], &command, scale));
+            }
+            for rect in around(2.5) {
+                let command = unwrapped_text(rect);
+                assert!(is_culled(&mut engine, &[clip], &command, scale));
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn an_opacity_layer_covers_the_pixel_around_a_text() {
+        let text = unwrapped_text(area(10.0, 20.0, 30.0, 10.0));
+        let commands = group(0.5, std::slice::from_ref(&text));
+        for (scale, [x0, y0, x1, y1]) in [
+            (1.0, [9.0, 19.0, 41.0, 31.0]),
+            (2.0, [18.0, 38.0, 82.0, 62.0]),
+        ] {
+            assert_eq!(
+                effects::plan_layers(&commands, scale),
+                [effects::LayerPlan::Layer(vello::kurbo::Rect::new(
+                    x0, y0, x1, y1
+                ))]
+            );
         }
     }
 
@@ -3418,9 +3594,10 @@ mod tests {
                     .into_iter()
                     .enumerate()
                 {
-                    // A stroke also reaches out by its width, 1.0 here.
+                    // A stroke also reaches out by its width, 1.0 here, and a `DrawText` by
+                    // `TEXT_CLIP_MARGIN`, also 1.0.
                     let command = match command {
-                        PaintCommand::StrokeRoundedRect { .. } => {
+                        PaintCommand::StrokeRoundedRect { .. } | PaintCommand::DrawText { .. } => {
                             drawing_commands(around(pixel + 1.5)[side]).swap_remove(kind)
                         }
                         other => other,
